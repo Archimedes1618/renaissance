@@ -1,0 +1,200 @@
+# flux-train API-Server (FLUX.2-klein-base-4B auf den MI50)
+
+HTTP-Server für Bilderzeugung mit LoRAs. Die Endpunkte entsprechen denen von Unsloth Studio, die die
+APG-Testskripte nutzen (Vorgaben: `C:\adaptercheckpoint\apg_api_server_uebergabe.md`). Auf der Testseite genügt
+`STUDIO_HOST = "http://<dieser-rechner>:8888"` und der API-Schlüssel aus `config.json`.
+
+## Start
+
+```powershell
+C:\flux-train\api\start_api.ps1
+```
+
+- **Aus einem normalen PowerShell-Fenster starten, nicht als Administrator.** Admin-Rechte braucht nur das
+  einmalige Anlegen der Firewall-Regel; ein Netzwerkdienst sollte nicht mit Admin-Rechten laufen.
+- Der Qwen3-Tokenizer kommt aus `C:\flux-train\models\qwen3-4b-tokenizer` (`FT_QWEN3_TOKENIZER`), nicht aus dem
+  Hugging-Face-Cache des Kontos. Bis 24.11.2026 hing das am Cache von Archi; unter einem anderen Konto fehlte das
+  Chat-Template („tokenizer.chat_template is not set“).
+- Der Server selbst nutzt keine GPU. Er startet je MI50 einen Worker (`worker.py` über ZLUDA), nacheinander, um den
+  Arbeitsspeicher zu schonen. Ein Worker lädt in ca. 35 s und belegt danach ~22 GB auf seiner Karte.
+- Basismodell, Text-Encoder und VAE bleiben geladen. LoRAs werden je Bild dazugeschaltet, nicht ins Modell gemischt
+  (Wechsel ~1 s, keine Rundungsdrift). Je Worker bleiben die letzten 2 LoRAs im Speicher.
+- Strg+C beendet Server und Worker (Windows-Job-Objekt, keine Waisenprozesse).
+- Logs: `logs\server.log`, `logs\worker0.log`, `logs\worker1.log`. Zustand (Aufträge, Bilder): `state.json`.
+
+## Aufwärmen und ZLUDA-Kernel-Cache
+
+- Jeder Worker erzeugt vor „ready“ ein Mini-Bild (256 px, 2 Schritte, mit Referenzbild). Normal: ~9 s je Worker,
+  beide Karten nach ~40 s bereit (24.11.2026).
+- Steht in `logs\worker*.log` beim Aufwärmen viele Minuten lang „Compilation is in progress“, nutzt ZLUDA seinen
+  Kernel-Cache (`%LOCALAPPDATA%\ZLUDA\ComputeCache\zluda.db`) nicht. ZLUDA öffnet die Datenbank einmal je Prozess;
+  scheitert das (z. B. wegen verwaister `zluda.db-shm`/`-wal` nach einem abgebrochenen Prozess oder weil ein anderes
+  Programm die Datei geöffnet hat), läuft der Prozess ohne Fehlermeldung ganz ohne Cache und speichert auch nichts.
+  Abhilfe: Server beenden, prüfen, dass kein anderer ZLUDA-Prozess läuft, neu starten. `zluda.db` nicht mit
+  anderen Werkzeugen öffnen, solange der Server läuft.
+- Ein Worker gilt nur als hängend, wenn er 10 min weder Fortschritt meldet noch CPU-Zeit verbraucht (eine
+  Kernel-Übersetzung läuft auf der CPU und wird nicht mehr abgebrochen).
+
+## Einstellungen (`config.json`, wird beim ersten Start angelegt)
+
+| Schlüssel | Bedeutung |
+|---|---|
+| `host` | `127.0.0.1` = nur dieser Rechner; `0.0.0.0` = auch Heimnetz (siehe unten) |
+| `port` | Standard 8888 |
+| `api_key` | wird beim ersten Start zufällig erzeugt; Clients senden `Authorization: Bearer <api_key>` |
+| `gpus` | HIP-Indizes der Karten, `[0, 1]` = beide MI50 (0 = PCI-Bus 16, 1 = Bus 13) |
+| `precision` | `mixed` (Standard, fp32-Gewichte + fp16-Matmuls) oder `fp32`; steht in jedem PNG |
+| `lora_dirs` | Ordner mit Adaptern, rekursiv, nur lesend (Standard `C:\adaptercheckpoint`) |
+| `upload_dir` | Ziel für hochgeladene LoRAs (nur diese lassen sich per API löschen) |
+| `output_dir` | erzeugte Bilder, je Tag ein Unterordner |
+| `defaults` | Steps 20, Guidance 5.0, 1024×1024, Negativ-Prompt " " |
+
+Nach Änderungen den Server neu starten.
+
+## LoRAs
+
+Unterstützte Formate (Erkennung an den Schlüsseln, keine Umwandlung nötig):
+
+| Format | Beispiel | Herkunft |
+|---|---|---|
+| `aitoolkit` | `diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight` | ai-toolkit (APG_Actionsheet) |
+| `diffusers` | `transformer.transformer_blocks.0.attn.to_q.lora_A.weight` | Studio-Export (APG_S) |
+| `peft` | `transformer_blocks.0.attn.to_q.lora_A.default.weight` | Unsloth-Checkpoints (`checkpoint-N\adapter_model.safetensors`) |
+| `musubi` | `lora_unet_double_blocks_0_img_attn_qkv.lora_down.weight` | eigenes Training in `C:\flux-train` |
+
+- **id** = Dateiname ohne Endung, relativ zum Adapterordner; Unterordner werden mit `__` verbunden.
+  Bei Checkpoint-Ordnern entfällt `adapter_model`, z. B.
+  `train_walk3x3dru_v5test_z35_deosz_S32_512\checkpoint-1700\adapter_model.safetensors` → `train_walk3x3dru_v5test_z35_deosz_S32_512__checkpoint-1700`.
+- alpha: aus `.alpha`-Schlüsseln, sonst `adapter_config.json`/`trainer_state.json` (Unsloth), sonst alpha = rank.
+- Neue Dateien im Adapterordner sind sofort sichtbar (kein Neustart). Andere Dateien in Checkpoint-Ordnern
+  (`optimizer.pt` usw.) werden nie geöffnet.
+- Die Abbildung diffusers/PEFT → Modell ist gegen den offiziellen diffusers-Wandler geprüft (80 Module identisch).
+
+## Endpunkte
+
+Alle außer `GET /api/health` und den Bilddateien brauchen `Authorization: Bearer <api_key>`.
+
+### Studio-kompatibel
+
+| Methode | Pfad | Hinweis |
+|---|---|---|
+| GET | `/api/inference/images/status` | `{loaded, repo_id, device, dtype, supports_lora, workers, queue_length, ...}` |
+| POST | `/api/inference/images/generate` | wartet, bis alle Bilder fertig sind; Antwort `{images: [{id, url, seed, ...}]}` |
+| GET | `/api/inference/images/files/<id>.png` | PNG; Metadaten (JSON) im Textblock `unsloth` und `flux_train` |
+| GET | `/api/models/diffusion-loras` | `{loras: [{id, format, lora_rank, steps, size_bytes, source, deletable, ...}]}` |
+| POST | `/api/inference/images/load`, `/unload` | kosten nichts, Modell bleibt geladen (nur `repo_id` mit „base“ erlaubt) |
+| GET | `/api/inference/images/load-progress` | `{loading, loaded, progress, ...}` |
+| GET | `/api/inference/images/generate-progress` | `{active, step, total_steps, progress, running, queued}` |
+| POST | `/api/inference/images/generate/cancel` | bricht laufende Generate-Aufrufe ab |
+
+Body von `generate`:
+
+```json
+{"prompt": "...", "seed": 11, "width": 1024, "height": 1024, "steps": 20, "guidance": 5.0,
+ "loras": [{"id": "APG_Actionsheet_v1_000000500", "weight": 1.0}],
+ "init_image": "data:image/png;base64,...",
+ "negative_prompt": " ", "skip_existing": false}
+```
+
+- `prompts` / `seeds` als Listen: ein Bild je Paar (eine Liste darf auch Länge 1 haben). Mit zwei Workern
+  werden die Bilder eines Aufrufs parallel gerechnet.
+- `init_image` (auch `init_images` als Liste, max. 4) ist **Referenz** wie beim ai-toolkit-Edit-Training
+  (zusätzliche Latent-Sequenz), kein img2img. `strength`/`mask` werden mit 400 abgelehnt.
+- Ohne `seed` wird einer gewürfelt und in der Antwort zurückgegeben.
+- `skip_existing: true` liefert ein vorhandenes Bild mit exakt gleichen Einstellungen (gleiche LoRA-Datei, Seed,
+  Prompt, Referenzbild, Präzision) sofort zurück.
+
+### Erweiterungen
+
+| Methode | Pfad | Hinweis |
+|---|---|---|
+| POST | `/api/models/diffusion-loras/upload` | multipart: `file` + `id`; gleiche id und Größe vorhanden → `skipped: true` |
+| GET | `/api/models/diffusion-loras/<id>` | Info zu einer LoRA (404, wenn unbekannt; vor dem Upload prüfen spart 370 MB) |
+| DELETE | `/api/models/diffusion-loras/<id>` | nur hochgeladene; alternativ `POST .../<id>/delete` |
+| POST | `/api/jobs` | `{name, items: [<generate-body>, ...], skip_existing: true}`, kehrt sofort zurück |
+| GET | `/api/jobs`, `/api/jobs/<id>` | Status je Job bzw. je Bild (mit `image.url`) |
+| POST | `/api/jobs/<id>/cancel`, `/api/jobs/<id>/resume` | abbrechen / abgebrochene und fehlerhafte Bilder neu einreihen |
+| DELETE | `/api/jobs/<id>` | Job aus der Liste entfernen (Bilder bleiben) |
+| GET | `/api/images/<id>` | Metadaten eines Bildes |
+
+Jobs überleben einen Neustart des Servers (offene Bilder werden neu eingereiht). Ein erneut abgeschickter
+Job mit denselben Einträgen überspringt fertige Bilder (`skip_existing` ist bei Jobs Standard).
+
+## Beispiele
+
+PowerShell:
+
+```powershell
+$key = (Get-Content C:\flux-train\api\config.json -Raw | ConvertFrom-Json).api_key
+$h = @{ Authorization = "Bearer $key" }
+Invoke-RestMethod http://127.0.0.1:8888/api/inference/images/status -Headers $h
+```
+
+Python (Testclient): `python C:\flux-train\api\test_api.py status|lauf|gleich|aktion [http://host:8888]`
+
+## Messwerte (MI50, mixed, Flash-Attention, 20 Schritte, Guidance 5)
+
+| Auftrag | eine Karte | Durchsatz mit beiden Karten |
+|---|---|---|
+| Lauf-Sheet 512 px (Text-zu-Bild) | 42 s (erstes Bild 52 s: Text-Encoder, LoRA laden) | ~24 s je Bild |
+| Lauf-Sheet 1024 px (Text-zu-Bild) | 148 s (128 s Entrauschen, 6,4 s/Schritt) | ~74 s je Bild |
+| Aktions-Sheet 1024 px mit Referenzbild | 286 s (13,9 s/Schritt, doppelte Sequenzlänge) | ~143 s je Bild |
+
+Zum Vergleich: Studio laut Übergabe ~6 min je 1024er-Bild. Das erste 1024er-Bild nach dem Start dekodiert
+langsamer (ZLUDA kompiliert Kernel, ~18 statt ~6 s).
+
+- Gleicher Seed und gleiche Einstellungen ergeben pixelgleiche Bilder, auch zwischen den beiden Karten (geprüft).
+  Eine Checkpoint-Reihe darf also auf beide Karten verteilt werden. Mit Studio/CUDA sind die Bilder nicht
+  pixelgleich vergleichbar.
+- Fortschritt und Abbruch wirken je Schritt (der Worker wartet nach jedem Schritt auf die Karte).
+
+## Studio-Kompatibilität (geprüft mit `C:\adaptercheckpoint\studio_client.py`)
+
+`test_studio_client.py` importiert den APG-Client unverändert und prüft `check_studio_status`,
+`get_available_loras`, `reload_model`, `generate_spritesheet`, `generate_images`, `get_generate_progress` und
+`cancel_generation` (24.11.2026: alle 11 Prüfungen bestanden; Seed 11 über den Client pixelgleich zum direkten Lauf).
+
+- `url` in der Antwort ist ein relativer Pfad (`/api/inference/images/files/<id>.png`); der Client setzt `STUDIO_HOST` davor.
+- `status` liefert u. a. `loaded, repo_id, device, dtype, workflows, supports_lora`.
+- `generate-progress` liefert `active, step, total_steps, fraction, eta_seconds` (Restzeit ab Schritt 2); er zeigt
+  das am weitesten fortgeschrittene laufende Bild, auch aus Jobs.
+- `reload_model()` des Clients (unload + load mit `model_path`) kostet hier nichts.
+- **Standard-`lora_id` des Clients** (`pixel_4walk_small_flux2_klein_base_4b_v1`) gibt es hier nicht: entweder die Datei in
+  `C:\adaptercheckpoint` legen (id = Dateiname) oder die id ausdrücklich übergeben. Sonst Fehler „LoRA … nicht gefunden“.
+- `generate_spritesheet` wartet höchstens 600 s. Ein Aktions-Sheet braucht hier ~286 s; stehen auf beiden Karten
+  schon Aufträge an (z. B. ein laufender Job), kann das knapp werden. Lange Reihen besser als Job (`/api/jobs`).
+- Schlüssel auf dem Testrechner: Umgebungsvariable `UNSLOTH_API_KEY` oder Datei `.studio_key` neben `studio_client.py`.
+
+## Tests
+
+| Skript | Prüft |
+|---|---|
+| `test_lora_formate.py` | alle Adapter in `C:\adaptercheckpoint` und `C:\flux-train\output` lassen sich abbilden (ohne GPU) |
+| `test_api.py status/lauf/gleich/aktion` | Status, Lauf-Sheet, Reproduzierbarkeit, Aktions-Sheet mit Referenz |
+| `test_zwei_gpus.py` | 4 Bilder parallel, Pixelgleichheit zwischen den Karten |
+| `test_endpunkte.py` | Schlüssel, Ablehnungen, Upload/Löschen, Jobs, Abbruch/Fortsetzen (24 Prüfungen) |
+| `test_studio_client.py [http://host:8888]` | der echte APG-Client gegen den Server (11 Prüfungen) |
+
+Für lokale Tests ohne Heimnetz-Freigabe: `$env:FT_API_HOST='127.0.0.1'` vor dem Start setzen (überschreibt `host`).
+
+Testskripte über die venv starten: `C:\flux-train\venv-zluda\Scripts\python.exe C:\flux-train\api\<skript>`
+(`test_lora_formate.py` braucht die ZLUDA-Umgebung: `. C:\flux-train\scripts\zluda_env.ps1; zl python ...`).
+
+## Heimnetz
+
+1. `config.json` steht auf `"host": "0.0.0.0"` (seit 24.11.2026).
+2. Windows-Firewall öffnen (einmalig, **als Administrator**): nur dieses Python, nur Port 8888, nur privates Netz
+   und lokales Subnetz. Die Regel ist programmgebunden, damit Windows beim Start keinen Firewall-Dialog zeigt.
+   (Wird so ein Dialog abgebrochen, legt Windows eine Blockier-Regel für Python an, die Vorrang hat; dann
+   unter „Windows Defender Firewall → Erweiterte Einstellungen → Eingehende Regeln“ die Regel „python“ löschen.)
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "flux-train API 8888" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8888 -Program "C:\flux-train\python312\python.exe" -Profile Private -RemoteAddress LocalSubnet
+   ```
+
+3. Auf dem Testrechner `STUDIO_HOST = "http://192.168.0.98:8888"` und den `api_key` eintragen
+   (192.168.0.98 = Adresse am 24.11.2026; am besten im Router fest vergeben).
+4. Prüfen vom Testrechner: `http://192.168.0.98:8888/api/health` im Browser → `{"ok":true,...}`.
+
+Der Schlüssel schützt alle Endpunkte außer `/api/health` und den Bilddateien (deren Adressen sind zufällige
+128-Bit-IDs). Kein HTTPS: nur im eigenen Heimnetz betreiben, nicht ins Internet freigeben.

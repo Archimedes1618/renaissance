@@ -1,0 +1,41 @@
+# Technischer Pipeline-Test: kurzes FLUX.2-klein-base-4B-LoRA-Training auf einer MI60 ueber ZLUDA.
+# Testlaeufe hoechstens 30 Schritte (Vorgabe des Nutzers).
+param(
+    [ValidateRange(1, 30)][int]$Steps = 30,
+    [string]$OutputName = 'pipeline_test_lora',
+    [switch]$NoFlash,   # ohne gfx906-Flash-Attention (Standard: an, FT_FLASH=2)
+    [ValidateSet('zluda', 'rocm')][string]$Backend = 'zluda',   # rocm = natives AMD-PyTorch (venv-rocm, Phase B)
+    [ValidateSet('bf16', 'fp32', 'mixed')][string]$Dtype = 'mixed',   # mixed (Standard seit 24.11.2026) = fp32-Gewichte + fp16-Autocast (mit Grad-Scaler), ~20 % schneller als fp32; fp32 ~1,8x schneller als emuliertes bf16
+    [string]$DatasetConfig = 'C:\flux-train\dataset\pipeline_test.toml'
+)
+if ($Dtype -eq 'fp32') { $env:FT_TRAIN_DIT_DTYPE = 'float32'; $mp = 'no' }
+elseif ($Dtype -eq 'mixed') { $env:FT_TRAIN_DIT_DTYPE = 'float32'; $mp = 'fp16' }
+else { Remove-Item Env:FT_TRAIN_DIT_DTYPE -ErrorAction SilentlyContinue; $mp = 'bf16' }
+if ($Backend -eq 'rocm') {
+    . C:\flux-train\scripts\rocm_env.ps1
+    function zl { $cmd, $rest = $args; & $cmd @rest }   # nativ: ohne ZLUDA-Starter
+    $py = 'C:\flux-train\venv-rocm\Scripts\python.exe'
+} else {
+    . C:\flux-train\scripts\zluda_env.ps1
+    $py = 'C:\flux-train\venv-zluda\Scripts\python.exe'
+}
+$env:PYTHONUNBUFFERED = '1'
+$env:CUDA_VISIBLE_DEVICES = '0'   # erste MI60 (PCI-Bus 16; die GT 1030 ist unter ZLUDA ohnehin unsichtbar)
+$env:FT_FLASH = if ($NoFlash) { '0' } else { '2' }
+"{0:HH:mm:ss} START Training {1} Schritte, Flash={2}, Backend={3}, Dtype={4}, Ausgabe {5}" -f (Get-Date), $Steps, $env:FT_FLASH, $Backend, $Dtype, $OutputName
+Set-Location C:\flux-train\musubi-tuner
+zl $py src\musubi_tuner\flux_2_train_network.py `
+    --model_version klein-base-4b `
+    --dit C:\flux-train\models\flux-2-klein-base-4b.safetensors `
+    --vae C:\flux-train\models\flux2-ae-bfl.safetensors `
+    --text_encoder "C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\model-00001-of-00002.safetensors" `
+    --dataset_config $DatasetConfig `
+    --sdpa --mixed_precision $mp `
+    --timestep_sampling flux2_shift --weighting_scheme none `
+    --optimizer_type adamw --learning_rate 1e-4 --gradient_checkpointing `
+    --max_data_loader_n_workers 0 `
+    --network_module networks.lora_flux_2 --network_dim 16 --network_alpha 16 `
+    --max_train_steps $Steps --save_every_n_steps $Steps --seed 42 `
+    --output_dir C:\flux-train\output --output_name $OutputName `
+    *>&1 | Where-Object { "$_" -notmatch 'Compilation is in progress|zluda_env.ps1|^\s*\+|CategoryInfo|FullyQualified|RemoteException' } | ForEach-Object { "{0:HH:mm:ss} {1}" -f (Get-Date), "$_" }
+"{0:HH:mm:ss} ENDE" -f (Get-Date)

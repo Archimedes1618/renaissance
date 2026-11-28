@@ -1,0 +1,323 @@
+"""GPU-Worker des flux-train-API-Servers: haelt FLUX.2-klein-base-4B, Text-Encoder und VAE resident auf einer MI50
+und holt sich Auftraege vom Server (127.0.0.1). Wird vom Server ueber zluda.exe gestartet (ein Prozess je Karte,
+Kartenwahl per HIP_VISIBLE_DEVICES, im Prozess immer cuda:0).
+
+Rechnung wie musubi flux_2_generate_image.py (gleiche Funktionen aus flux2_utils): Startrauschen auf der CPU mit
+festem torch.Generator, CFG mit Negativ-Prompt " ", Referenzbilder als zusaetzliche Latent-Sequenz (FLUX.2-Edit,
+kein img2img). LoRAs werden nicht ins Modell gemischt, sondern per Forward-Hook dazugerechnet (schneller Wechsel,
+keine Rundungsdrift).
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from collections import OrderedDict
+
+sys.path.insert(0, r"C:\flux-train\musubi-tuner\src")
+sys.path.insert(0, r"C:\flux-train\scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import numpy as np
+import requests
+import torch
+import torch.nn.functional as F
+from PIL import Image, PngImagePlugin
+from safetensors.torch import load_file
+
+from musubi_tuner.flux_2 import flux2_utils
+import lora_formate
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+class Server:
+    def __init__(self, url, token, wid):
+        self.url, self.wid = url.rstrip("/"), wid
+        self.s = requests.Session()
+        self.s.headers["X-Internal-Token"] = token
+
+    def post(self, pfad, daten, timeout=60):
+        r = self.s.post(f"{self.url}/internal/{pfad}", json={"wid": self.wid, **daten}, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+
+
+class Abbruch(Exception):
+    pass
+
+
+class LoraSchalter:
+    """Rechnet aktive LoRAs per Forward-Hook auf die Ausgaben der nn.Linear-Module."""
+
+    def __init__(self, modell, dtype, device, cache_groesse):
+        self.dtype, self.device, self.cache_groesse = dtype, device, cache_groesse
+        self.module = {n: m for n, m in modell.named_modules() if isinstance(m, torch.nn.Linear)}
+        self.formen = {n: (m.out_features, m.in_features) for n, m in self.module.items()}
+        self.aktiv = {}
+        self.aktiv_sig = ()
+        self.cache = OrderedDict()  # sig -> {modul: [(A, B, skala, bereich)]}
+        for n, m in self.module.items():
+            m.register_forward_hook(self._hook(n))
+
+    def _hook(self, name):
+        def hook(mod, inp, out):
+            liste = self.aktiv.get(name)
+            if not liste:
+                return None
+            x = inp[0]
+            for A, B, skala, bereich in liste:
+                d = F.linear(F.linear(x, A), B)
+                if skala != 1.0:
+                    d = d * skala
+                if bereich is None:
+                    out = out + d
+                else:
+                    out = torch.cat((out[..., : bereich[0]], out[..., bereich[0]: bereich[1]] + d, out[..., bereich[1]:]), -1)
+            return out
+
+        return hook
+
+    def _lade(self, eintrag):
+        sig = eintrag["sig"]
+        if sig in self.cache:
+            self.cache.move_to_end(sig)
+            return self.cache[sig]
+        t0 = time.time()
+        sd = load_file(eintrag["path"])
+        alpha = lora_formate.standard_alpha(eintrag["path"]) if lora_formate.erkenne_format(sd.keys()) == "peft" else None
+        zuord = lora_formate.zuordnen(sd, self.formen, alpha)
+        gpu = {
+            ziel: [(A.to(self.device, self.dtype), B.to(self.device, self.dtype), s, b) for A, B, s, b in liste]
+            for ziel, liste in zuord.items()
+        }
+        del sd, zuord
+        self.cache[sig] = gpu
+        while len(self.cache) > self.cache_groesse:
+            alt, _ = self.cache.popitem(last=False)
+            log("LoRA aus dem Cache entfernt:", alt)
+        log(f"LoRA geladen: {eintrag['id']} ({len(gpu)} Module, {time.time() - t0:.1f} s)")
+        return gpu
+
+    def setze(self, loras):
+        sig = tuple((l["sig"], float(l["weight"])) for l in loras)
+        if sig == self.aktiv_sig:
+            return
+        aktiv = {}
+        for l in loras:
+            for ziel, liste in self._lade(l).items():
+                aktiv.setdefault(ziel, []).extend((A, B, s * float(l["weight"]), b) for A, B, s, b in liste)
+        self.aktiv, self.aktiv_sig = aktiv, sig
+
+    def cache_sigs(self):
+        return list(self.cache.keys())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wid", type=int, required=True)
+    ap.add_argument("--server", required=True)
+    ap.add_argument("--config", required=True)
+    a = ap.parse_args()
+    with open(a.config, encoding="utf-8-sig") as f:
+        cfg = json.load(f)
+    srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
+    praezision = cfg.get("precision", "mixed")
+    m = cfg["model"]
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    from flash_gfx906 import pruefe_geraet
+
+    bus = pruefe_geraet(device)
+    name = torch.cuda.get_device_name(device)
+    log(f"Worker {a.wid}: {name}, PCI-Bus {bus}, Praezision {praezision}")
+    srv.post("register", {"state": "loading", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
+
+    info = flux2_utils.FLUX2_MODEL_INFO[m["model_version"]]
+    t0 = time.time()
+    text_embedder = flux2_utils.load_text_embedder(info, m["text_encoder"], dtype=torch.bfloat16, device=device, disable_mmap=True)
+    text_embedder.eval()
+    ae = flux2_utils.load_ae(m["vae"], dtype=torch.float32, device=device, disable_mmap=True)
+    ae.eval()
+    dit_dtype = torch.float32  # mixed und fp32: Gewichte fp32 (mixed rechnet die Matmuls per Autocast in fp16)
+    modell = flux2_utils.load_flow_model(device, info, m["dit"], "torch", False, device, dit_dtype)
+    modell.to(device).eval().requires_grad_(False)
+    torch.cuda.empty_cache()
+    lora_dtype = torch.float16 if praezision == "mixed" else torch.float32
+    schalter = LoraSchalter(modell, lora_dtype, device, int(cfg.get("lora_cache_per_worker", 2)))
+    belegt = torch.cuda.memory_allocated(device) / 2**30
+    log(f"Modelle geladen in {time.time() - t0:.0f} s, belegt {belegt:.1f} GB")
+
+    text_cache = OrderedDict()
+
+    def kodiere(prompt):
+        if prompt in text_cache:
+            text_cache.move_to_end(prompt)
+            return text_cache[prompt]
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+            v = text_embedder([prompt]).cpu()
+        text_cache[prompt] = v
+        while len(text_cache) > 32:
+            text_cache.popitem(last=False)
+        return v
+
+    # Aufwaermen: ein Mini-Bild (256 px, 2 Schritte, mit Referenzbild) vor "ready". Fehlen Kernel im ZLUDA-Cache,
+    # werden sie jetzt uebersetzt (kann beim ersten Mal >10 min dauern) und nicht mitten in einem Auftrag.
+    srv.post("register", {"state": "warmup", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
+    t0 = time.time()
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    ref = os.path.join(log_dir, f"warmup_ref_{a.wid}.png")
+    Image.new("RGB", (256, 256), (255, 0, 255)).save(ref)
+    probe = {"task_id": "warmup", "prompt": "warmup", "negative_prompt": " ", "seed": 0, "width": 256, "height": 256,
+             "steps": 2, "guidance": 5.0, "loras": [], "ref_images": [ref],
+             "out_path": os.path.join(log_dir, f"warmup_{a.wid}.png"), "meta": {}}
+    erzeuge(probe, srv, schalter, kodiere, ae, modell, info, device, praezision, melden=False)
+    log(f"Aufgewaermt in {time.time() - t0:.0f} s")
+
+    srv.post("register", {"state": "ready", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid(),
+                                                      "vram_used_gb": round(belegt, 1), "precision": praezision}})
+
+    weg_seit = None
+    while True:
+        try:
+            antw = srv.post("next", {"lora_cache": schalter.cache_sigs()}, timeout=60)
+            weg_seit = None
+        except requests.RequestException as e:
+            weg_seit = weg_seit or time.time()
+            if time.time() - weg_seit > 120:
+                log("Server seit 2 min nicht erreichbar - Worker beendet sich")
+                return
+            log("Server nicht erreichbar:", e)
+            time.sleep(3)
+            continue
+        if antw.get("shutdown"):
+            log("Beenden auf Anweisung des Servers")
+            return
+        auftrag = antw.get("task")
+        if not auftrag:
+            continue
+        tid = auftrag["task_id"]
+        try:
+            ergebnis = erzeuge(auftrag, srv, schalter, kodiere, ae, modell, info, device, praezision)
+            srv.post("done", {"task_id": tid, **ergebnis})
+        except Abbruch:
+            log(f"Auftrag {tid} abgebrochen")
+            srv.post("failed", {"task_id": tid, "error": "abgebrochen", "cancelled": True})
+        except Exception as e:  # noqa: BLE001 - Fehler an den Server melden, Worker laeuft weiter
+            tb = traceback.format_exc()
+            log(f"Fehler bei {tid}:\n{tb}")
+            srv.post("failed", {"task_id": tid, "error": f"{type(e).__name__}: {e}"})
+            if isinstance(e, torch.cuda.OutOfMemoryError):
+                torch.cuda.empty_cache()
+            if "HIP" in str(e) or "CUDA error" in str(e):
+                log("GPU-Fehler - Worker beendet sich, der Server startet ihn neu")
+                sys.exit(3)
+
+
+def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, melden=True):
+    tid = t["task_id"]
+    zeiten = {}
+    t_start = time.time()
+
+    def fortschritt(schritt, gesamt, phase):
+        if not melden:
+            return
+        r = srv.post("progress", {"task_id": tid, "step": schritt, "total": gesamt, "phase": phase}, timeout=10)
+        if r.get("cancel"):
+            raise Abbruch()
+
+    fortschritt(0, t["steps"], "prepare")
+    schalter.setze(t["loras"])
+    zeiten["lora_s"] = round(time.time() - t_start, 2)
+
+    t0 = time.time()
+    fortschritt(0, t["steps"], "text")
+    ctx_vec = kodiere(t["prompt"])
+    neg_vec = kodiere(t.get("negative_prompt") or " ") if not info.guidance_distilled else None
+    zeiten["text_s"] = round(time.time() - t0, 2)
+    fortschritt(0, t["steps"], "reference" if t.get("ref_images") else "denoise")
+
+    # Referenzbilder (FLUX.2-Edit / ai-toolkit control_path): eigene Latent-Sequenz, kein img2img
+    t0 = time.time()
+    ref_tokens = ref_ids = None
+    if t.get("ref_images"):
+        grenze = (1024, 1024) if len(t["ref_images"]) > 1 else (2024, 2024)
+        latents = []
+        with torch.no_grad():
+            for pfad in t["ref_images"]:
+                bild, _, _ = flux2_utils.preprocess_control_image(pfad, grenze)
+                latents.append(ae.encode(bild.to(device, dtype=ae.dtype))[0].to(torch.bfloat16).cpu())
+        ref_tokens, ref_ids = flux2_utils.pack_control_latent(latents)
+        ref_tokens = ref_tokens.to(device, dtype=torch.float32)
+        ref_ids = ref_ids.to(device)
+    zeiten["ref_s"] = round(time.time() - t0, 2)
+
+    h, w = t["height"], t["width"]
+    ctx, ctx_ids = flux2_utils.prc_txt(ctx_vec.to(device, dtype=torch.float32))
+    if neg_vec is not None:
+        ctx_null, ctx_null_ids = flux2_utils.prc_txt(neg_vec.to(device, dtype=torch.float32))
+    g = torch.Generator(device="cpu")
+    g.manual_seed(int(t["seed"]))
+    rauschen = torch.randn(1, 128, h // 16, w // 16, dtype=torch.float32, generator=g, device="cpu").to(device)
+    x, x_ids = flux2_utils.prc_img(rauschen)
+    zeitplan = flux2_utils.get_schedule(t["steps"], x.shape[1], None)
+
+    # Entrauschen: identisch zu flux2_utils.denoise_cfg / denoise, mit Fortschritt und Abbruch je Schritt
+    t0 = time.time()
+    n = len(zeitplan) - 1
+    for i, (t_curr, t_prev) in enumerate(zip(zeitplan[:-1], zeitplan[1:])):
+        t_vec = torch.full((x.shape[0],), t_curr, dtype=x.dtype, device=x.device)
+        x_in, x_in_ids = x, x_ids
+        if ref_tokens is not None:
+            x_in = torch.cat((x, ref_tokens), dim=1)
+            x_in_ids = torch.cat((x_ids, ref_ids), dim=1)
+        with torch.no_grad(), flux2_utils._ft_autocast(x):
+            if info.guidance_distilled:
+                gvec = torch.full((x.shape[0],), t["guidance"], device=x.device, dtype=x.dtype)
+                pred = modell(x=x_in, x_ids=x_in_ids, timesteps=t_vec, ctx=ctx, ctx_ids=ctx_ids, guidance=gvec)
+                pred = pred[:, : x.shape[1]]
+            else:
+                p_c = modell(x=x_in, x_ids=x_in_ids, timesteps=t_vec, ctx=ctx, ctx_ids=ctx_ids, guidance=None)
+                p_u = modell(x=x_in, x_ids=x_in_ids, timesteps=t_vec, ctx=ctx_null, ctx_ids=ctx_null_ids, guidance=None)
+                p_c, p_u = p_c[:, : x.shape[1]], p_u[:, : x.shape[1]]
+                pred = p_u + t["guidance"] * (p_c - p_u)
+        x = x + (t_prev - t_curr) * pred
+        torch.cuda.synchronize(device)  # unter ZLUDA laeuft Python sonst allen Schritten voraus (Fortschritt/Abbruch)
+        fortschritt(i + 1, n, "denoise")
+    torch.cuda.synchronize(device)
+    zeiten["denoise_s"] = round(time.time() - t0, 2)
+
+    t0 = time.time()
+    latent = torch.cat(flux2_utils.scatter_ids(x, x_ids)).squeeze(2)
+    if latent.ndim == 3:
+        latent = latent.unsqueeze(0)
+    with torch.no_grad():
+        pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
+    if not torch.isfinite(pixel).all():
+        raise RuntimeError("Bild enthaelt NaN/Inf (Ueberlauf?)")
+    pixel = ((pixel + 1) / 2).clamp(0, 1)
+    arr = (pixel.permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+    bild = Image.fromarray(arr)
+    zeiten["decode_s"] = round(time.time() - t0, 2)
+    zeiten["total_s"] = round(time.time() - t_start, 2)
+
+    meta = dict(t["meta"])
+    meta.update({"duration_s": zeiten["total_s"], "timings": zeiten, "gpu_worker": srv.wid, "precision": praezision})
+    png = PngImagePlugin.PngInfo()
+    text = json.dumps(meta, ensure_ascii=False)
+    png.add_text("unsloth", text)
+    png.add_text("flux_train", text)
+    os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
+    tmp = t["out_path"] + ".tmp"
+    bild.save(tmp, format="PNG", pnginfo=png)
+    os.replace(tmp, t["out_path"])
+    log(f"Auftrag {tid} fertig: {zeiten}")
+    return {"meta": meta}
+
+
+if __name__ == "__main__":
+    main()

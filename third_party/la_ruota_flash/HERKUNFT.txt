@@ -1,0 +1,4 @@
+Quelle: https://github.com/2S-2Solution/la-ruota (Branch la-ruota-gfx906, Commit e288ad6124e5fc58df232e202b833b4799fa4dc5)
+Pfad: la-ruota/workspace/flash_gfx906/fa_gfx906.py
+Lizenz: BSD-3-Clause (siehe LICENSE-BSD3, NOTICE-la-ruota)
+Abgerufen: 2026-11-23, unveraendert.

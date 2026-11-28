@@ -1,0 +1,13 @@
+# Wie pipeline_test_1024.toml, aber Batchgroesse 2. num_repeats = 2, damit bei 3 Bildern jeder Batch voll ist
+# (6 Eintraege pro Epoche = 3 Batches zu je 2).
+[general]
+resolution = [1024, 1024]
+caption_extension = ".txt"
+batch_size = 2
+enable_bucket = true
+bucket_no_upscale = false
+
+[[datasets]]
+image_directory = "C:/flux-train/dataset/pipeline_test"
+cache_directory = "C:/flux-train/dataset/pipeline_test_cache_1024"
+num_repeats = 2

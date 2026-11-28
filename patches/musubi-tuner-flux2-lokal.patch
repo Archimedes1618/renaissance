@@ -1,0 +1,197 @@
+--- a/src/musubi_tuner/flux_2/flux2_models.py
++++ b/src/musubi_tuner/flux_2/flux2_models.py
+@@ -13,6 +13,18 @@
+ from musubi_tuner.modules.attention import attention as unified_attention
+ 
+ from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
++
++# Lokale Erweiterung (C:\flux-train): Residual-Strom unter fp16-Autocast in fp32 halten (Standard an; FT_RESIDUAL_FP32=0 aus)
++import os as _os
++
++_FT_RESIDUAL_FP32 = _os.environ.get("FT_RESIDUAL_FP32", "1") != "0"
++
++
++def _ft_gp(gate, out):
++    """gate * out fuer die Residual-Addition: unter fp16-Autocast in fp32 rechnen (das Produkt allein kann > 65504 werden)."""
++    if _FT_RESIDUAL_FP32 and torch.is_autocast_enabled():
++        return gate.float() * out.float()
++    return gate * out
+ 
+ # import logging
+ # logger = logging.getLogger(__name__)
+@@ -598,6 +610,11 @@
+         del x
+         txt = self.txt_in(ctx)
+         del ctx
++        if _FT_RESIDUAL_FP32 and torch.is_autocast_enabled():
++            # Lokale Erweiterung (C:\flux-train): unter fp16-Autocast liefern img_in/txt_in fp16; der Residual-Strom
++            # erreicht aber ~86.000 (> fp16-Maximum 65.504). In fp32 halten; Matmuls laufen weiter in fp16.
++            img = img.float()
++            txt = txt.float()
+         pe_x = self.pe_embedder(x_ids)
+         del x_ids
+         pe_ctx = self.pe_embedder(ctx_ids)
+@@ -749,7 +766,7 @@
+ 
+         # compute activation in mlp stream, cat again and run second linear layer
+         output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
+-        return x + mod_gate * output
++        return x + _ft_gp(mod_gate, output)
+ 
+     def forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, Tensor], attn_params: AttentionParams) -> Tensor:
+         if self.training and self.gradient_checkpointing:
+@@ -858,15 +875,15 @@
+         del attn
+ 
+         # calculate the img blocks
+-        img = img + img_mod1_gate * self.img_attn.proj(img_attn)
++        img = img + _ft_gp(img_mod1_gate, self.img_attn.proj(img_attn))
+         del img_mod1_gate, img_attn
+-        img = img + img_mod2_gate * self.img_mlp((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift)
++        img = img + _ft_gp(img_mod2_gate, self.img_mlp((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift))
+         del img_mod2_gate, img_mod2_scale, img_mod2_shift
+ 
+         # calculate the txt blocks
+-        txt = txt + txt_mod1_gate * self.txt_attn.proj(txt_attn)
++        txt = txt + _ft_gp(txt_mod1_gate, self.txt_attn.proj(txt_attn))
+         del txt_mod1_gate, txt_attn
+-        txt = txt + txt_mod2_gate * self.txt_mlp((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift)
++        txt = txt + _ft_gp(txt_mod2_gate, self.txt_mlp((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift))
+         del txt_mod2_gate, txt_mod2_scale, txt_mod2_shift
+         return img, txt
+ 
+--- a/src/musubi_tuner/flux_2/flux2_utils.py
++++ b/src/musubi_tuner/flux_2/flux2_utils.py
+@@ -327,6 +327,16 @@
+     return float(mu)
+ 
+ 
++def _ft_autocast(img: Tensor):
++    """Lokale Erweiterung (C:\\flux-train): FT_AUTOCAST=fp16 rechnet Matmuls in fp16, waehrend Gewichte und
++    Residual-Strom im Typ von img (z. B. fp32) bleiben. Ohne Variable: Original-Verhalten (autocast im Typ von img)."""
++    import os
++
++    if os.environ.get("FT_AUTOCAST") == "fp16":
++        return torch.autocast(device_type=img.device.type, dtype=torch.float16)
++    return torch.autocast(device_type=img.device.type, dtype=img.dtype)
++
++
+ def denoise(
+     model: Flux2,
+     # model input
+@@ -351,7 +361,7 @@
+             img_input = torch.cat((img_input, img_cond_seq), dim=1)
+             img_input_ids = torch.cat((img_input_ids, img_cond_seq_ids), dim=1)
+ 
+-        with torch.no_grad(), torch.autocast(device_type=img.device.type, dtype=img.dtype):
++        with torch.no_grad(), _ft_autocast(img):
+             pred = model(x=img_input, x_ids=img_input_ids, timesteps=t_vec, ctx=txt, ctx_ids=txt_ids, guidance=guidance_vec)
+ 
+         if img_input_ids is not None:
+@@ -390,7 +400,7 @@
+             img_input = torch.cat((img_input, img_cond_seq), dim=1)
+             img_input_ids = torch.cat((img_input_ids, img_cond_seq_ids), dim=1)
+ 
+-        with torch.no_grad(), torch.autocast(device_type=img.device.type, dtype=img.dtype):
++        with torch.no_grad(), _ft_autocast(img):
+             pred_cond = model(x=img_input, x_ids=img_input_ids, timesteps=t_vec, ctx=txt, ctx_ids=txt_ids, guidance=None)
+             pred_uncond = model(
+                 x=img_input, x_ids=img_input_ids, timesteps=t_vec, ctx=uncond_txt, ctx_ids=uncond_txt_ids, guidance=None
+@@ -816,5 +826,11 @@
+     variant = model_version_info.qwen_variant
+     is_8b = variant == "8B"
+     tokenizer_id = "Qwen/Qwen3-8B" if is_8b else "Qwen/Qwen3-4B"
++    # Lokale Erweiterung (C:\flux-train): FT_QWEN3_TOKENIZER = lokaler Ordner mit dem Qwen3-4B-Tokenizer, damit das
++    # Laden nicht vom Hugging-Face-Cache des jeweiligen Windows-Kontos abhaengt.
++    import os
++
++    if not is_8b and os.environ.get("FT_QWEN3_TOKENIZER"):
++        tokenizer_id = os.environ["FT_QWEN3_TOKENIZER"]
+     tokenizer, qwen3 = load_qwen3(ckpt_path, dtype, device, disable_mmap, state_dict, is_8b=is_8b, tokenizer_id=tokenizer_id)
+     return Qwen3Embedder(tokenizer, qwen3)
+--- a/src/musubi_tuner/flux_2_generate_image.py
++++ b/src/musubi_tuner/flux_2_generate_image.py
+@@ -28,6 +28,12 @@
+ 
+ logger = logging.getLogger(__name__)
+ logging.basicConfig(level=logging.INFO)
++
++# Lokale Erweiterung (C:\flux-train): Rechenpraezision des DiT per Umgebungsvariable FT_DIT_DTYPE
++# (bf16 | fp16 | fp32). Standard hier: fp32 (auf der MI60 ~1,8x schneller als emuliertes bf16; fp16 laeuft ueber).
++FT_DIT_DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[
++    os.environ.get("FT_DIT_DTYPE", "fp32").lower()
++]
+ 
+ 
+ class GenerationSettings:
+@@ -647,13 +653,13 @@
+ 
+     # image generation ######
+     logger.info(f"Prompt: {context['prompt']}, Negative Prompt: {context_null['prompt'] if context_null is not None else 'N/A'}")
+-    ctx_vec = context["ctx_vec"].to(device, dtype=torch.bfloat16)
++    ctx_vec = context["ctx_vec"].to(device, dtype=FT_DIT_DTYPE)
+     ctx, ctx_ids = flux2_utils.prc_txt(ctx_vec)
+     if context_null is None:
+         negative_ctx_vec = None
+         ctx_null, ctx_null_ids = None, None
+     else:
+-        negative_ctx_vec = context_null["ctx_vec"].to(device, dtype=torch.bfloat16)
++        negative_ctx_vec = context_null["ctx_vec"].to(device, dtype=FT_DIT_DTYPE)
+         ctx_null, ctx_null_ids = flux2_utils.prc_txt(negative_ctx_vec)
+ 
+     # make first noise with packed shape
+@@ -661,7 +667,7 @@
+     packed_latent_height, packed_latent_width = height // 16, width // 16
+     noise_dtype = torch.float32
+     noise = torch.randn(1, 128, packed_latent_height, packed_latent_width, dtype=noise_dtype, generator=seed_g, device="cpu").to(
+-        device, dtype=torch.bfloat16
++        device, dtype=FT_DIT_DTYPE
+     )
+     x, x_ids = flux2_utils.prc_img(noise)
+ 
+@@ -670,7 +676,7 @@
+     if control_latent is not None:
+         ref_tokens, ref_ids = flux2_utils.pack_control_latent(control_latent)
+         del control_latent  # free memory
+-        ref_tokens = ref_tokens.to(device, dtype=torch.bfloat16)
++        ref_tokens = ref_tokens.to(device, dtype=FT_DIT_DTYPE)
+         ref_ids = ref_ids.to(device)
+     else:
+         ref_tokens = None
+@@ -1103,7 +1109,7 @@
+ def get_generation_settings(args: argparse.Namespace) -> GenerationSettings:
+     device = torch.device(args.device)
+ 
+-    dit_weight_dtype = torch.bfloat16  # default
++    dit_weight_dtype = FT_DIT_DTYPE  # default (lokal: per FT_DIT_DTYPE waehlbar, sonst bfloat16)
+     if args.fp8_scaled:
+         dit_weight_dtype = None  # various precision weights, so don't cast to specific dtype
+     elif args.fp8:
+--- a/src/musubi_tuner/flux_2_train_network.py
++++ b/src/musubi_tuner/flux_2_train_network.py
+@@ -1,4 +1,5 @@
+ import argparse
++import os
+ from typing import Optional
+ import torch
+ 
+@@ -42,6 +43,8 @@
+     def handle_model_specific_args(self, args):
+         self.model_version_info = flux2_utils.FLUX2_MODEL_INFO[args.model_version]
+         self.dit_dtype = torch.float16 if args.mixed_precision == "fp16" else torch.bfloat16
++        if os.environ.get("FT_TRAIN_DIT_DTYPE"):  # lokale Erweiterung (C:\flux-train): z. B. float32
++            self.dit_dtype = model_utils.str_to_dtype(os.environ["FT_TRAIN_DIT_DTYPE"])
+         self._i2v_training = False
+         self._control_training = False  # this means video training, not control image training
+         self.default_guidance_scale = 4.0  # CFG scale for inference for base models
+@@ -354,6 +357,10 @@
+     args = read_config_from_file(args, parser)
+ 
+     args.dit_dtype = None  # set from mixed_precision
++    # Lokale Erweiterung (C:\flux-train): DiT-Praezision im Training per FT_TRAIN_DIT_DTYPE (z. B. float32);
++    # ohne Variable bleibt das Original-Verhalten (bfloat16).
++    if os.environ.get("FT_TRAIN_DIT_DTYPE"):
++        args.dit_dtype = os.environ["FT_TRAIN_DIT_DTYPE"]
+     if args.vae_dtype is None:
+         args.vae_dtype = "float32"  # make float32 as default for VAE
+ 

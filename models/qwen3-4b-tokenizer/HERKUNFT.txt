@@ -1,0 +1,1 @@
+﻿Tokenizer von Qwen/Qwen3-4B (Hugging Face, Snapshot 1cfa9a7208912126459214e8b04321603b3df60c), kopiert am 24.11.2026 aus dem HF-Cache von Archi. Lizenz Apache-2.0. Wird ueber FT_QWEN3_TOKENIZER geladen, damit Bilderzeugung/Training unter jedem Windows-Konto und offline funktionieren.

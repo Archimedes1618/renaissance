@@ -1,0 +1,994 @@
+"""flux-train API-Server: FLUX.2-klein-base-4B-Bilderzeugung auf den MI50 per HTTP, kompatibel zu den Endpunkten
+von Unsloth Studio, die die APG-Testskripte nutzen (siehe C:\\adaptercheckpoint\\apg_api_server_uebergabe.md).
+
+Start:  C:\\flux-train\\api\\start_api.ps1   (Einstellungen in C:\\flux-train\\api\\config.json)
+
+Aufbau: Dieser Prozess (ohne GPU) nimmt Anfragen an, verwaltet Warteschlange, LoRAs und Bilder. Je MI50 laeuft ein
+Worker-Prozess (worker.py ueber zluda.exe), der die Modelle resident haelt und Auftraege ueber /internal/* abholt.
+"""
+import asyncio
+import base64
+import binascii
+import ctypes
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lora_formate  # noqa: E402
+
+API_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PFAD = os.environ.get("FT_API_CONFIG", os.path.join(API_DIR, "config.json"))
+LOG_DIR = os.path.join(API_DIR, "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(os.path.join(LOG_DIR, "server.log"), encoding="utf-8")],
+)
+log = logging.getLogger("ft-api")
+
+STANDARD_CONFIG = {
+    "host": "127.0.0.1",
+    "port": 8888,
+    "api_key": None,
+    "gpus": [0, 1],
+    "precision": "mixed",
+    "lora_dirs": [r"C:\adaptercheckpoint"],
+    "upload_dir": os.path.join(API_DIR, "loras"),
+    "output_dir": os.path.join(API_DIR, "outputs"),
+    "lora_cache_per_worker": 2,
+    "max_upload_gb": 4,
+    "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": " "},
+    "model": {
+        "repo_id": "black-forest-labs/FLUX.2-klein-base-4B",
+        "model_version": "klein-base-4b",
+        "dit": r"C:\flux-train\models\flux-2-klein-base-4b.safetensors",
+        "vae": r"C:\flux-train\models\flux2-ae-bfl.safetensors",
+        "text_encoder": r"C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\model-00001-of-00002.safetensors",
+    },
+}
+
+
+def lade_config():
+    if os.path.exists(CONFIG_PFAD):
+        with open(CONFIG_PFAD, encoding="utf-8-sig") as f:  # -sig: auch mit BOM (Editor/PowerShell)
+            cfg = json.load(f)
+        for k, v in STANDARD_CONFIG.items():
+            cfg.setdefault(k, v)
+    else:
+        cfg = json.loads(json.dumps(STANDARD_CONFIG))
+    if not cfg.get("api_key"):
+        cfg["api_key"] = secrets.token_urlsafe(32)
+        log.info("Neuer API-Schluessel erzeugt (steht in %s)", CONFIG_PFAD)
+    with open(CONFIG_PFAD, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    return cfg
+
+
+CFG = lade_config()
+INTERNAL_TOKEN = secrets.token_urlsafe(32)
+STATE_PFAD = os.path.join(API_DIR, "state.json")
+REF_DIR = os.path.join(API_DIR, "refs")
+os.makedirs(CFG["upload_dir"], exist_ok=True)
+os.makedirs(CFG["output_dir"], exist_ok=True)
+os.makedirs(REF_DIR, exist_ok=True)
+ID_MUSTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,150}$")
+
+
+# --------------------------------------------------------------------------------------------- LoRA-Verzeichnis
+class LoraVerzeichnis:
+    def __init__(self):
+        self._info_cache = {}  # (pfad, groesse, mtime) -> info
+
+    def _quellen(self):
+        for d in CFG["lora_dirs"]:
+            yield d, "dir", False
+        yield CFG["upload_dir"], "upload", True
+
+    @staticmethod
+    def _id_fuer(wurzel, pfad):
+        rel = os.path.relpath(pfad, wurzel)
+        teile = rel.replace("\\", "/").split("/")
+        stamm = os.path.splitext(teile[-1])[0]
+        if stamm in ("adapter_model", "pytorch_lora_weights") and len(teile) > 1:
+            teile = teile[:-1]
+        else:
+            teile[-1] = stamm
+        return "__".join(teile)
+
+    def alle(self):
+        eintraege = {}
+        for wurzel, quelle, loeschbar in self._quellen():
+            if not os.path.isdir(wurzel):
+                continue
+            for ordner, _, dateien in os.walk(wurzel):
+                for d in dateien:
+                    if not d.endswith(".safetensors"):
+                        continue
+                    pfad = os.path.join(ordner, d)
+                    try:
+                        st = os.stat(pfad)
+                    except OSError:
+                        continue
+                    lid = self._id_fuer(wurzel, pfad)
+                    if lid in eintraege:
+                        continue
+                    schluessel = (pfad, st.st_size, st.st_mtime_ns)
+                    if schluessel not in self._info_cache:
+                        try:
+                            self._info_cache[schluessel] = lora_formate.beschreibe(pfad)
+                        except Exception as e:  # noqa: BLE001 - kaputte/halb kopierte Datei: nicht listen
+                            log.warning("LoRA %s nicht lesbar: %s", pfad, e)
+                            self._info_cache[schluessel] = None
+                    info = self._info_cache[schluessel]
+                    if info is None:
+                        continue
+                    eintraege[lid] = {
+                        "id": lid,
+                        "name": lid,
+                        **info,
+                        "source": quelle,
+                        "deletable": loeschbar,
+                        "size_bytes": st.st_size,
+                        "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(st.st_mtime)),
+                        "path": pfad,
+                        "sig": f"{pfad}|{st.st_size}|{st.st_mtime_ns}",
+                    }
+        return eintraege
+
+    def hole(self, lid):
+        e = self.alle().get(lid)
+        if e is None:
+            raise HTTPException(404, f"LoRA '{lid}' nicht gefunden")
+        return e
+
+
+LORAS = LoraVerzeichnis()
+
+
+# --------------------------------------------------------------------------------------------- Zustand
+class Zustand:
+    """Auftraege (tasks = ein Bild), Jobs (Gruppen), Bilder; persistiert in state.json."""
+
+    def __init__(self):
+        self.tasks, self.jobs, self.bilder, self.cache = {}, {}, {}, {}
+        self.reihenfolge = []  # task_ids in Eingangsreihenfolge
+        self.lade()
+
+    def lade(self):
+        if not os.path.exists(STATE_PFAD):
+            return
+        try:
+            with open(STATE_PFAD, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError) as e:
+            log.error("state.json unlesbar (%s) - beginne leer", e)
+            return
+        self.tasks, self.jobs, self.bilder = d.get("tasks", {}), d.get("jobs", {}), d.get("bilder", {})
+        self.reihenfolge = [t for t in d.get("reihenfolge", []) if t in self.tasks]
+        for t in self.tasks.values():
+            if t["status"] == "running":
+                t["status"] = "queued"
+                t["worker"] = None
+        # Bilder, deren Datei fehlt, vergessen; Cache (Parameter-Schluessel -> Bild) aufbauen
+        self.bilder = {i: b for i, b in self.bilder.items() if os.path.exists(b["path"])}
+        self.cache = {b["key"]: i for i, b in self.bilder.items() if b.get("key")}
+        log.info("Zustand geladen: %d Auftraege, %d Jobs, %d Bilder", len(self.tasks), len(self.jobs), len(self.bilder))
+
+    def speichere(self):
+        d = {"tasks": self.tasks, "jobs": self.jobs, "bilder": self.bilder, "reihenfolge": self.reihenfolge}
+        tmp = STATE_PFAD + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, STATE_PFAD)
+
+
+Z = Zustand()
+SPERRE = asyncio.Lock()
+NEUE_ARBEIT = None  # asyncio.Condition, im Lifespan angelegt
+WORKER = {}  # wid -> {state, info, last_seen, task, proc, ...}
+
+
+def bild_url(bid):
+    return f"/api/inference/images/files/{bid}.png"
+
+
+def bild_antwort(bid):
+    b = Z.bilder[bid]
+    m = b.get("meta", {})
+    return {"id": bid, "url": bild_url(bid), "seed": m.get("seed"), "prompt": m.get("prompt"),
+            "width": m.get("width"), "height": m.get("height"), "duration_s": m.get("duration_s"), "metadata": m}
+
+
+# --------------------------------------------------------------------------------------------- Auftraege anlegen
+def _ref_speichern(daten):
+    """data-URL oder Base64 -> Datei in refs/ (Name = SHA256). Gibt (pfad, sha) zurueck."""
+    if not isinstance(daten, str) or not daten:
+        raise HTTPException(400, "init_image muss ein Base64-String oder eine data:-URL sein")
+    if daten.startswith("data:"):
+        daten = daten.split(",", 1)[1] if "," in daten else ""
+    try:
+        roh = base64.b64decode(daten, validate=False)
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "init_image: Base64 nicht lesbar") from None
+    if len(roh) > 40 * 2**20:
+        raise HTTPException(413, "init_image groesser als 40 MB")
+    try:
+        with Image.open(io.BytesIO(roh)) as im:
+            im.verify()
+        with Image.open(io.BytesIO(roh)) as im:
+            if im.width * im.height > 4096 * 4096:
+                raise HTTPException(400, "init_image zu gross (max. 4096x4096)")
+            fmt = (im.format or "png").lower()
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, "init_image ist kein lesbares Bild") from None
+    sha = hashlib.sha256(roh).hexdigest()
+    pfad = os.path.join(REF_DIR, f"{sha}.{fmt}")
+    if not os.path.exists(pfad):
+        with open(pfad, "wb") as f:
+            f.write(roh)
+    return pfad, sha
+
+
+def _als_liste(wert):
+    if wert is None:
+        return None
+    return wert if isinstance(wert, list) else [wert]
+
+
+def baue_tasks(body, job_id):
+    """Studio-Generate-Body -> Liste von Task-Dicts (ein Bild je Prompt/Seed-Paar)."""
+    if not isinstance(body, dict):
+        raise HTTPException(400, "JSON-Objekt erwartet")
+    if body.get("strength") is not None or body.get("mask") is not None or str(body.get("workflow", "")).lower() in ("img2img", "inpaint"):
+        raise HTTPException(400, "img2img/strength/mask wird nicht unterstuetzt - init_image wirkt als Referenz (FLUX.2-Edit)")
+    d = CFG["defaults"]
+    prompts = _als_liste(body.get("prompts")) or _als_liste(body.get("prompt"))
+    if not prompts or not all(isinstance(p, str) and p.strip() for p in prompts):
+        raise HTTPException(400, "prompt fehlt")
+    seeds = _als_liste(body.get("seeds")) or _als_liste(body.get("seed"))
+    if seeds is None:
+        seeds = [secrets.randbelow(2**32)]
+    if len(prompts) > 1 and len(seeds) > 1 and len(prompts) != len(seeds):
+        raise HTTPException(400, "prompts und seeds muessen gleich lang sein (ein Bild je Paar)")
+    n = max(len(prompts), len(seeds))
+    if n > 256:
+        raise HTTPException(400, "hoechstens 256 Bilder je Anfrage")
+    paare = [(prompts[i if len(prompts) > 1 else 0], int(seeds[i if len(seeds) > 1 else 0])) for i in range(n)]
+
+    def zahl(name, typ, lo, hi):
+        wert = body.get(name)
+        wert = d[name] if wert is None else wert
+        try:
+            wert = typ(wert)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"{name} ungueltig") from None
+        if not lo <= wert <= hi:
+            raise HTTPException(400, f"{name} ausserhalb {lo}..{hi}")
+        return wert
+
+    breite, hoehe = zahl("width", int, 256, 2048), zahl("height", int, 256, 2048)
+    if breite % 16 or hoehe % 16:
+        raise HTTPException(400, "width und height muessen Vielfache von 16 sein")
+    schritte = zahl("steps", int, 1, 100)
+    guidance = zahl("guidance", float, 0.0, 30.0)
+    negativ = body.get("negative_prompt")
+    negativ = d["negative_prompt"] if negativ in (None, "") else str(negativ)
+
+    loras = []
+    for l in body.get("loras") or []:
+        if isinstance(l, str):
+            l = {"id": l}
+        if not isinstance(l, dict) or not l.get("id"):
+            raise HTTPException(400, "loras: Eintraege {id, weight} erwartet")
+        e = LORAS.hole(str(l["id"]))
+        gewicht = float(l.get("weight", l.get("scale", 1.0)))
+        loras.append({"id": e["id"], "weight": gewicht, "sig": e["sig"], "path": e["path"], "format": e["format"]})
+
+    refs = []
+    bilder_in = _als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []
+    bilder_in += _als_liste(body.get("reference_images")) or []
+    for b in bilder_in:
+        refs.append(_ref_speichern(b))
+    if len(refs) > 4:
+        raise HTTPException(400, "hoechstens 4 Referenzbilder")
+
+    tasks = []
+    for prompt, seed in paare:
+        params = {
+            "prompt": prompt, "negative_prompt": negativ, "seed": seed, "width": breite, "height": hoehe,
+            "steps": schritte, "guidance": guidance,
+            "loras": [{"id": l["id"], "weight": l["weight"]} for l in loras],
+            "ref_sha256": [s for _, s in refs],
+        }
+        schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
+                       "precision": CFG["precision"], "model": CFG["model"]["dit"]}
+        key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
+        tasks.append({
+            "task_id": uuid.uuid4().hex, "job_id": job_id, "params": params, "key": key,
+            "lora_resolved": loras, "ref_paths": [p for p, _ in refs],
+            "status": "queued", "worker": None, "progress": None, "image_id": None, "error": None,
+            "attempts": 0, "created": time.time(), "started": None, "finished": None,
+        })
+    return tasks
+
+
+async def neuer_job(bodies, quelle, name=None, skip_existing=False):
+    job_id = uuid.uuid4().hex
+    alle = []
+    for b in bodies:
+        alle.extend(baue_tasks(b, job_id))
+    uebersprungen = 0
+    async with SPERRE:
+        for t in alle:
+            if skip_existing and t["key"] in Z.cache and Z.cache[t["key"]] in Z.bilder:
+                t.update(status="done", image_id=Z.cache[t["key"]], finished=time.time(), skipped=True)
+                uebersprungen += 1
+            Z.tasks[t["task_id"]] = t
+            Z.reihenfolge.append(t["task_id"])
+        Z.jobs[job_id] = {"job_id": job_id, "name": name, "source": quelle, "created": time.time(),
+                          "tasks": [t["task_id"] for t in alle], "cancelled": False}
+        Z.speichere()
+    async with NEUE_ARBEIT:
+        NEUE_ARBEIT.notify_all()
+    return job_id, alle, uebersprungen
+
+
+def job_status(job_id):
+    j = Z.jobs[job_id]
+    zaehler = {}
+    for tid in j["tasks"]:
+        s = Z.tasks[tid]["status"]
+        zaehler[s] = zaehler.get(s, 0) + 1
+    offen = zaehler.get("queued", 0) + zaehler.get("running", 0)
+    if offen:
+        status = "running" if zaehler.get("running") else "queued"
+    elif zaehler.get("error"):
+        status = "error"
+    elif zaehler.get("cancelled"):
+        status = "cancelled"
+    else:
+        status = "done"
+    return {"job_id": job_id, "name": j.get("name"), "source": j["source"], "created": j["created"],
+            "status": status, "counts": zaehler, "total": len(j["tasks"])}
+
+
+def task_antwort(t):
+    a = {"task_id": t["task_id"], "status": t["status"], "params": t["params"], "worker": t["worker"],
+         "progress": t["progress"], "error": t["error"], "skipped": t.get("skipped", False)}
+    if t["image_id"] and t["image_id"] in Z.bilder:
+        a["image"] = bild_antwort(t["image_id"])
+    return a
+
+
+# --------------------------------------------------------------------------------------------- Worker-Prozesse
+def _job_objekt():
+    """Windows-Job-Objekt: alle Worker (inkl. der von zluda.exe gestarteten Kindprozesse) sterben mit dem Server."""
+    if os.name != "nt":
+        return None
+    k32 = ctypes.windll.kernel32
+    job = k32.CreateJobObjectW(None, None)
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32), ("SchedulingClass", ctypes.c_uint32)]
+
+    class EXTENDED(ctypes.Structure):
+        _fields_ = [("Basic", BASIC), ("Io", IO_COUNTERS), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    info = EXTENDED()
+    info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    return job
+
+
+JOB_HANDLE = _job_objekt()
+
+
+def _worker_env(gpu):
+    hip = r"C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7" + "\\"
+    env = dict(os.environ)
+    env.update({
+        "HIP_PATH": hip, "HIP_PATH_57": hip,
+        "PATH": hip + r"bin;C:\flux-train\zluda;C:\flux-train\venv-zluda\Scripts;" + os.environ.get("PATH", ""),
+        "ROCBLAS_TENSILE_LIBPATH": hip + r"bin\rocblas\library",
+        "FT_ZLUDA": "1", "ZLUDA_COMGR_LOG_LEVEL": "1", "DISABLE_ADDMM_CUDA_LT": "1",
+        "FT_FLASH": "1", "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1",
+        "FT_QWEN3_TOKENIZER": CFG["model"].get("tokenizer", r"C:\flux-train\models\qwen3-4b-tokenizer"),
+        "HIP_VISIBLE_DEVICES": str(gpu), "FT_API_INTERNAL_TOKEN": INTERNAL_TOKEN,
+    })
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    if CFG["precision"] == "mixed":
+        env["FT_AUTOCAST"] = "fp16"
+    else:
+        env.pop("FT_AUTOCAST", None)
+    return env
+
+
+def starte_worker(wid):
+    gpu = CFG["gpus"][wid]
+    logdatei = open(os.path.join(LOG_DIR, f"worker{wid}.log"), "a", encoding="utf-8", buffering=1)
+    logdatei.write(f"\n===== Start {time.strftime('%Y-%m-%d %H:%M:%S')} (GPU-Index {gpu}) =====\n")
+    cmd = [r"C:\flux-train\zluda\zluda.exe", "--", r"C:\flux-train\venv-zluda\Scripts\python.exe",
+           os.path.join(API_DIR, "worker.py"), "--wid", str(wid),
+           "--server", f"http://127.0.0.1:{CFG['port']}", "--config", CONFIG_PFAD]
+    proc = subprocess.Popen(cmd, env=_worker_env(gpu), stdout=logdatei, stderr=subprocess.STDOUT,
+                            cwd=r"C:\flux-train\musubi-tuner", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if JOB_HANDLE:
+        h = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, proc.pid)
+        ctypes.windll.kernel32.AssignProcessToJobObject(JOB_HANDLE, h)
+        ctypes.windll.kernel32.CloseHandle(h)
+    w = WORKER.setdefault(wid, {"restarts": []})
+    w.update({"state": "starting", "proc": proc, "gpu_index": gpu, "info": {}, "last_seen": time.time(),
+              "task": None, "started": time.time(), "log": logdatei})
+    log.info("Worker %d gestartet (GPU-Index %d, PID %d)", wid, gpu, proc.pid)
+
+
+def beende_worker(wid):
+    w = WORKER.get(wid)
+    if not w or not w.get("proc"):
+        return
+    if w["proc"].poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(w["proc"].pid)], capture_output=True)
+    w["state"] = "stopped"
+
+
+def _cpu_zeit(proc):
+    """CPU-Sekunden des Worker-Prozessbaums (zluda.exe startet python als Kindprozess)."""
+    import psutil
+
+    try:
+        p = psutil.Process(proc.pid)
+        summe = 0.0
+        for q in [p] + p.children(recursive=True):
+            try:
+                c = q.cpu_times()
+                summe += c.user + c.system
+            except psutil.Error:
+                pass
+        return summe
+    except psutil.Error:
+        return 0.0
+
+
+async def waechter():
+    """Startet abgestuerzte/haengende Worker neu und gibt deren Auftrag zurueck in die Warteschlange."""
+    while True:
+        await asyncio.sleep(5)
+        for wid, w in list(WORKER.items()):
+            if w.get("state") == "disabled":
+                continue
+            proc = w.get("proc")
+            tot = proc is not None and proc.poll() is not None
+            haengt = False
+            if not tot and w.get("task") and time.time() - w.get("last_seen", 0) > 600:
+                # 10 min ohne Meldung: nur dann haengend, wenn der Worker auch keine CPU-Zeit verbraucht
+                # (ZLUDA uebersetzt Kernel auf der CPU, das kann laenger als 10 min dauern)
+                cpu = _cpu_zeit(proc)
+                marke = w.get("cpu_marke")
+                if marke is None or time.time() - marke[0] > 600:
+                    if marke is not None and cpu - marke[1] < 10:
+                        haengt = True
+                    w["cpu_marke"] = (time.time(), cpu)
+            else:
+                w.pop("cpu_marke", None)
+            if not (tot or haengt):
+                continue
+            grund = f"beendet (Code {proc.returncode})" if tot else "haengt (10 min ohne Meldung und ohne CPU-Last)"
+            log.error("Worker %d %s", wid, grund)
+            beende_worker(wid)
+            async with SPERRE:
+                tid = w.get("task")
+                if tid and tid in Z.tasks and Z.tasks[tid]["status"] == "running":
+                    t = Z.tasks[tid]
+                    t["attempts"] += 1
+                    if t["attempts"] >= 2:
+                        t.update(status="error", error=f"Worker {grund}", finished=time.time())
+                    else:
+                        t.update(status="queued", worker=None, progress=None)
+                    Z.speichere()
+                w["task"] = None
+            jetzt = time.time()
+            w["restarts"] = [r for r in w["restarts"] if jetzt - r < 900] + [jetzt]
+            if len(w["restarts"]) > 4:
+                w["state"] = "disabled"
+                log.error("Worker %d: zu viele Neustarts - deaktiviert (siehe logs\\worker%d.log)", wid, wid)
+                continue
+            await asyncio.sleep(5)
+            starte_worker(wid)
+
+
+async def gestaffelt_starten():
+    """Worker nacheinander starten: Laden geht ueber den Arbeitsspeicher (32 GB), zwei gleichzeitig wird knapp."""
+    for wid in range(len(CFG["gpus"])):
+        starte_worker(wid)
+        ende = time.time() + 300
+        while time.time() < ende and WORKER[wid].get("state") in ("starting", "loading"):
+            await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global NEUE_ARBEIT
+    NEUE_ARBEIT = asyncio.Condition()
+    start = asyncio.create_task(gestaffelt_starten())
+    aufgabe = asyncio.create_task(waechter())
+    log.info("API bereit auf http://%s:%d (Praezision %s, %d GPU(s))", CFG["host"], CFG["port"], CFG["precision"], len(CFG["gpus"]))
+    yield
+    start.cancel()
+    aufgabe.cancel()
+    for wid in list(WORKER):
+        beende_worker(wid)
+
+
+app = FastAPI(title="flux-train API (FLUX.2 klein auf MI50)", lifespan=lifespan)
+
+
+# --------------------------------------------------------------------------------------------- Authentifizierung
+OFFEN = ("/api/health", "/api/inference/images/files/", "/", "/favicon.ico")
+
+
+@app.middleware("http")
+async def auth(request: Request, call_next):
+    pfad = request.url.path
+    if pfad.startswith("/internal/"):
+        host = request.client.host if request.client else ""
+        if host not in ("127.0.0.1", "::1") or not secrets.compare_digest(request.headers.get("x-internal-token", ""), INTERNAL_TOKEN):
+            return JSONResponse({"detail": "verboten"}, status_code=403)
+        return await call_next(request)
+    if pfad == "/" or any(pfad.startswith(o) for o in OFFEN if o != "/"):
+        return await call_next(request)
+    kopf = request.headers.get("authorization", "")
+    schluessel = kopf[7:].strip() if kopf.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
+    if not schluessel or not secrets.compare_digest(schluessel, CFG["api_key"]):
+        return JSONResponse({"detail": "Authorization: Bearer <api_key> fehlt oder falsch"}, status_code=401)
+    return await call_next(request)
+
+
+# --------------------------------------------------------------------------------------------- interne Endpunkte (Worker)
+@app.post("/internal/register")
+async def i_register(req: Request):
+    d = await req.json()
+    w = WORKER.setdefault(d["wid"], {"restarts": []})
+    w.update(state=d["state"], info=d.get("info", {}), last_seen=time.time())
+    log.info("Worker %d: %s %s", d["wid"], d["state"], d.get("info", {}))
+    return {"ok": True}
+
+
+def _waehle_task(cache):
+    queued = [Z.tasks[t] for t in Z.reihenfolge if Z.tasks[t]["status"] == "queued"]
+    if not queued:
+        return None
+    for t in queued:  # bevorzugt Auftraege, deren LoRAs der Worker schon geladen hat
+        if all(l["sig"] in cache for l in t["lora_resolved"]):
+            return t
+    return queued[0]
+
+
+@app.post("/internal/next")
+async def i_next(req: Request):
+    d = await req.json()
+    wid = d["wid"]
+    w = WORKER.setdefault(wid, {"restarts": []})
+    w.update(last_seen=time.time(), state="ready", task=None)
+    ende = time.time() + 25
+    while True:
+        async with SPERRE:
+            t = _waehle_task(set(d.get("lora_cache", [])))
+            if t:
+                # LoRA-Datei erst jetzt aufloesen (aktuelle Groesse/Zeit)
+                try:
+                    for l in t["lora_resolved"]:
+                        e = LORAS.hole(l["id"])
+                        l.update(sig=e["sig"], path=e["path"])
+                except HTTPException as e:
+                    t.update(status="error", error=e.detail, finished=time.time())
+                    Z.speichere()
+                    continue
+                bid = uuid.uuid4().hex
+                tag = time.strftime("%Y-%m-%d")
+                out = os.path.join(CFG["output_dir"], tag, f"{bid}.png")
+                t.update(status="running", worker=wid, started=time.time(), image_id=None, pending_image=bid,
+                         pending_path=out, progress={"step": 0, "total": t["params"]["steps"], "phase": "queued"})
+                w.update(state="busy", task=t["task_id"])
+                Z.speichere()
+                p = t["params"]
+                meta = {**p, "loras": [{"id": l["id"], "weight": l["weight"], "format": l["format"]} for l in t["lora_resolved"]],
+                        "model": CFG["model"]["repo_id"], "precision": CFG["precision"], "server": "flux-train-api",
+                        "image_id": bid, "task_id": t["task_id"], "job_id": t["job_id"],
+                        "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                return {"task": {"task_id": t["task_id"], **p, "loras": t["lora_resolved"],
+                                 "ref_images": t["ref_paths"], "out_path": out, "meta": meta}}
+        rest = ende - time.time()
+        if rest <= 0:
+            return {"task": None}
+        try:
+            async with NEUE_ARBEIT:
+                await asyncio.wait_for(NEUE_ARBEIT.wait(), timeout=rest)
+        except asyncio.TimeoutError:
+            return {"task": None}
+
+
+@app.post("/internal/progress")
+async def i_progress(req: Request):
+    d = await req.json()
+    t = Z.tasks.get(d["task_id"])
+    WORKER.get(d["wid"], {})["last_seen"] = time.time()
+    if not t:
+        return {"cancel": True}
+    t["progress"] = {"step": d["step"], "total": d["total"], "phase": d.get("phase")}
+    if d.get("phase") == "denoise" and d["step"] == 1:
+        t["t_schritt1"] = time.time()
+    return {"cancel": t.get("cancel_requested", False) or t["status"] == "cancelled"}
+
+
+@app.post("/internal/done")
+async def i_done(req: Request):
+    d = await req.json()
+    async with SPERRE:
+        t = Z.tasks.get(d["task_id"])
+        w = WORKER.get(d["wid"], {})
+        w.update(task=None, last_seen=time.time())
+        if t:
+            bid = t.pop("pending_image")
+            pfad = t.pop("pending_path")
+            Z.bilder[bid] = {"path": pfad, "key": t["key"], "created": time.time(), "meta": d.get("meta", {})}
+            Z.cache[t["key"]] = bid
+            t.update(status="done", image_id=bid, finished=time.time(),
+                     progress={"step": t["params"]["steps"], "total": t["params"]["steps"], "phase": "done"})
+            Z.speichere()
+            log.info("Bild %s fertig (Worker %d, %.0f s)", bid, d["wid"], d.get("meta", {}).get("duration_s", 0))
+    async with NEUE_ARBEIT:
+        NEUE_ARBEIT.notify_all()
+    return {"ok": True}
+
+
+@app.post("/internal/failed")
+async def i_failed(req: Request):
+    d = await req.json()
+    async with SPERRE:
+        t = Z.tasks.get(d["task_id"])
+        WORKER.get(d["wid"], {}).update(task=None, last_seen=time.time())
+        if t:
+            t.pop("pending_image", None)
+            t.pop("pending_path", None)
+            t.update(status="cancelled" if d.get("cancelled") else "error", error=d.get("error"), finished=time.time())
+            Z.speichere()
+            log.warning("Auftrag %s: %s", d["task_id"], d.get("error"))
+    async with NEUE_ARBEIT:
+        NEUE_ARBEIT.notify_all()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------------------------- Studio-kompatibel
+def _bereit():
+    return [w for w in WORKER.values() if w.get("state") in ("ready", "busy")]
+
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "workers_ready": len(_bereit())}
+
+
+@app.get("/api/inference/images/status")
+async def status():
+    bereit = _bereit()
+    return {
+        "loaded": bool(bereit),
+        "loading": not bereit and any(w.get("state") in ("starting", "loading", "warmup") for w in WORKER.values()),
+        "repo_id": CFG["model"]["repo_id"],
+        "model_family": "flux.2-klein",
+        "device": f"{len(bereit)}x AMD MI50 (gfx906, ZLUDA)",
+        "dtype": "fp32+fp16 (mixed)" if CFG["precision"] == "mixed" else CFG["precision"],
+        "precision": CFG["precision"],
+        "supports_lora": True,
+        "workflows": ["create", "reference"],
+        "supports_reference_images": True,
+        "supports_img2img": False,
+        "default_steps": CFG["defaults"]["steps"],
+        "default_guidance": CFG["defaults"]["guidance"],
+        "workers": [{"id": wid, "state": w.get("state"), "gpu_index": w.get("gpu_index"), **w.get("info", {}),
+                     "task": w.get("task")} for wid, w in sorted(WORKER.items())],
+        "queue_length": sum(1 for t in Z.tasks.values() if t["status"] == "queued"),
+    }
+
+
+@app.post("/api/inference/images/load")
+async def load(req: Request):
+    try:
+        d = await req.json()
+    except Exception:  # noqa: BLE001 - leerer Body ist ok
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    repo = d.get("model_path") or d.get("repo_id") or d.get("model") or d.get("base_repo")
+    if repo and "base" not in str(repo).lower():
+        raise HTTPException(400, f"Nur {CFG['model']['repo_id']} ist verfuegbar (angefragt: {repo})")
+    return {"status": "loaded" if _bereit() else "loading", "loaded": bool(_bereit()), "repo_id": CFG["model"]["repo_id"],
+            "note": "Basismodell bleibt resident; load/unload kosten nichts"}
+
+
+@app.post("/api/inference/images/unload")
+async def unload():
+    return {"status": "ok", "unloaded": False, "note": "Basismodell bleibt resident (LoRAs werden je Bild gewechselt)"}
+
+
+@app.get("/api/inference/images/load-progress")
+async def load_progress():
+    n, bereit = len(WORKER), len(_bereit())
+    fertig = bereit > 0
+    return {"loading": not fertig, "loaded": fertig, "done": fertig, "status": "loaded" if fertig else "loading",
+            "phase": "ready" if fertig else "loading", "progress": 1.0 if fertig else (bereit / n if n else 0.0),
+            "workers_ready": bereit, "workers_total": n, "repo_id": CFG["model"]["repo_id"]}
+
+
+def _sync_laufend():
+    return [t for t in Z.tasks.values() if t["status"] in ("queued", "running")
+            and Z.jobs.get(t["job_id"], {}).get("source") == "generate"]
+
+
+def _eta(t):
+    """Restzeit eines laufenden Bildes aus der bisherigen Schrittdauer (ab Schritt 2 bekannt)."""
+    p = t.get("progress") or {}
+    schritt, gesamt, t1 = p.get("step", 0), p.get("total", 0), t.get("t_schritt1")
+    if p.get("phase") != "denoise" or not t1 or schritt < 2:
+        return None
+    je_schritt = (time.time() - t1) / (schritt - 1)
+    return round(max(0.0, je_schritt * (gesamt - schritt)) + 2.0, 1)  # + Dekodieren
+
+
+@app.get("/api/inference/images/generate-progress")
+async def generate_progress():
+    """Fortschritt (Studio-Felder: active, step, total_steps, fraction, eta_seconds). Zeigt das am weitesten
+    fortgeschrittene laufende Bild; Generate-Aufrufe und Jobs zaehlen beide."""
+    offen = [t for t in Z.tasks.values() if t["status"] in ("queued", "running")]
+    laufend = [t for t in offen if t["status"] == "running"]
+    if not offen:
+        return {"active": False, "generating": False, "step": 0, "total_steps": 0, "fraction": 0.0, "progress": 0.0,
+                "eta_seconds": None, "running": 0, "queued": 0}
+    t = max(laufend, key=lambda t: (t["progress"] or {}).get("step", 0)) if laufend else None
+    p = (t or {}).get("progress") or {}
+    gesamt = p.get("total") or 0
+    anteil = (p.get("step", 0) / gesamt) if gesamt else 0.0
+    return {"active": True, "generating": bool(laufend), "step": p.get("step", 0), "total_steps": gesamt,
+            "fraction": anteil, "progress": anteil, "eta_seconds": _eta(t) if t else None, "phase": p.get("phase"),
+            "running": len(laufend), "queued": len(offen) - len(laufend)}
+
+
+@app.post("/api/inference/images/generate/cancel")
+async def generate_cancel():
+    n = 0
+    async with SPERRE:
+        for t in _sync_laufend():
+            if t["status"] == "queued":
+                t.update(status="cancelled", error="abgebrochen", finished=time.time())
+            else:
+                t["cancel_requested"] = True
+            n += 1
+        Z.speichere()
+    return {"cancelled": n}
+
+
+@app.post("/api/inference/images/generate")
+async def generate(req: Request):
+    body = await req.json()
+    job_id, tasks, _ = await neuer_job([body], "generate", skip_existing=bool(body.get("skip_existing", False)))
+    ids = [t["task_id"] for t in tasks]
+    while True:
+        async with SPERRE:
+            st = [Z.tasks[i]["status"] for i in ids]
+        if all(s in ("done", "error", "cancelled") for s in st):
+            break
+        async with NEUE_ARBEIT:
+            try:
+                await asyncio.wait_for(NEUE_ARBEIT.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+    fehler = [Z.tasks[i] for i in ids if Z.tasks[i]["status"] != "done"]
+    if fehler:
+        status = 499 if all(t["status"] == "cancelled" for t in fehler) else 500
+        return JSONResponse({"detail": "; ".join(sorted({str(t["error"]) for t in fehler})), "job_id": job_id,
+                             "images": [bild_antwort(Z.tasks[i]["image_id"]) for i in ids if Z.tasks[i]["status"] == "done"]},
+                            status_code=status)
+    return {"images": [bild_antwort(Z.tasks[i]["image_id"]) for i in ids], "job_id": job_id}
+
+
+@app.get("/api/inference/images/files/{name}")
+async def bild_datei(name: str):
+    bid = name.rsplit(".", 1)[0]
+    b = Z.bilder.get(bid)
+    if not b or not os.path.exists(b["path"]):
+        raise HTTPException(404, "Bild nicht gefunden")
+    return FileResponse(b["path"], media_type="image/png")
+
+
+@app.get("/api/images/{bid}")
+async def bild_meta(bid: str):
+    if bid not in Z.bilder:
+        raise HTTPException(404, "Bild nicht gefunden")
+    return bild_antwort(bid)
+
+
+# --------------------------------------------------------------------------------------------- LoRAs
+def _lora_oeffentlich(e):
+    return {k: v for k, v in e.items() if k not in ("sig",)}
+
+
+@app.get("/api/models/diffusion-loras")
+async def loras_liste():
+    return {"loras": [_lora_oeffentlich(e) for e in sorted(LORAS.alle().values(), key=lambda e: e["id"])]}
+
+
+@app.get("/api/models/diffusion-loras/{lid}")
+async def lora_info(lid: str):
+    return _lora_oeffentlich(LORAS.hole(lid))
+
+
+@app.post("/api/models/diffusion-loras/upload")
+async def lora_upload(file: UploadFile = File(...), id: str = Form(None), lora_id: str = Form(None)):
+    lid = (id or lora_id or os.path.splitext(os.path.basename(file.filename or ""))[0]).strip()
+    if lid.endswith(".safetensors"):
+        lid = lid[: -len(".safetensors")]
+    if not ID_MUSTER.match(lid):
+        raise HTTPException(400, "id: nur Buchstaben, Ziffern und _ . @ + - erlaubt")
+    ziel = os.path.join(CFG["upload_dir"], f"{lid}.safetensors")
+    tmp = ziel + f".{uuid.uuid4().hex}.part"
+    grenze = int(CFG.get("max_upload_gb", 4) * 2**30)
+    groesse = 0
+    try:
+        with open(tmp, "wb") as f:
+            while True:
+                stueck = await file.read(8 * 2**20)
+                if not stueck:
+                    break
+                groesse += len(stueck)
+                if groesse > grenze:
+                    raise HTTPException(413, "Datei zu gross")
+                f.write(stueck)
+        vorhanden = LORAS.alle().get(lid)
+        if vorhanden and vorhanden["size_bytes"] == groesse:
+            return {"id": lid, "skipped": True, "reason": "gleicher Name und gleiche Groesse schon vorhanden",
+                    "lora": _lora_oeffentlich(vorhanden)}
+        if vorhanden and not vorhanden["deletable"]:
+            raise HTTPException(409, f"id '{lid}' gibt es schon im festen Adapterordner ({vorhanden['path']})")
+        try:
+            kopf, _ = lora_formate.lies_kopf(tmp)
+            fmt = lora_formate.erkenne_format(kopf.keys())
+        except Exception:  # noqa: BLE001
+            fmt = None
+        if fmt is None:
+            raise HTTPException(400, "keine erkennbare FLUX.2-LoRA (safetensors mit lora_A/lora_B- oder lora_down/up-Schluesseln)")
+        os.replace(tmp, ziel)
+        log.info("LoRA hochgeladen: %s (%s, %.0f MB)", lid, fmt, groesse / 2**20)
+        return {"id": lid, "skipped": False, "lora": _lora_oeffentlich(LORAS.hole(lid))}
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+async def _lora_loeschen(lid):
+    e = LORAS.hole(lid)
+    if not e["deletable"]:
+        raise HTTPException(403, "Nur hochgeladene LoRAs koennen geloescht werden (Dateien im Adapterordner bleiben)")
+    os.remove(e["path"])
+    log.info("LoRA geloescht: %s", lid)
+    return {"id": lid, "deleted": True}
+
+
+@app.delete("/api/models/diffusion-loras/{lid}")
+async def lora_delete(lid: str):
+    return await _lora_loeschen(lid)
+
+
+@app.post("/api/models/diffusion-loras/{lid}/delete")
+async def lora_delete_post(lid: str):
+    return await _lora_loeschen(lid)
+
+
+# --------------------------------------------------------------------------------------------- Jobs (Auftragslisten)
+@app.post("/api/jobs")
+async def job_anlegen(req: Request):
+    d = await req.json()
+    items = d.get("items")
+    if not isinstance(items, list) or not items:
+        raise HTTPException(400, "items: Liste von Generate-Anfragen erwartet")
+    job_id, tasks, uebersprungen = await neuer_job(items, "job", d.get("name"), skip_existing=d.get("skip_existing", True))
+    return {"job_id": job_id, "tasks": len(tasks), "skipped_existing": uebersprungen, **job_status(job_id)}
+
+
+@app.get("/api/jobs")
+async def jobs_liste():
+    return {"jobs": [job_status(j) for j in sorted(Z.jobs, key=lambda j: Z.jobs[j]["created"], reverse=True)]}
+
+
+@app.get("/api/jobs/{job_id}")
+async def job_detail(job_id: str):
+    if job_id not in Z.jobs:
+        raise HTTPException(404, "Job nicht gefunden")
+    return {**job_status(job_id), "tasks": [task_antwort(Z.tasks[t]) for t in Z.jobs[job_id]["tasks"]]}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def job_abbrechen(job_id: str):
+    if job_id not in Z.jobs:
+        raise HTTPException(404, "Job nicht gefunden")
+    async with SPERRE:
+        for tid in Z.jobs[job_id]["tasks"]:
+            t = Z.tasks[tid]
+            if t["status"] == "queued":
+                t.update(status="cancelled", error="abgebrochen", finished=time.time())
+            elif t["status"] == "running":
+                t["cancel_requested"] = True
+        Z.speichere()
+    return job_status(job_id)
+
+
+@app.post("/api/jobs/{job_id}/resume")
+async def job_fortsetzen(job_id: str):
+    if job_id not in Z.jobs:
+        raise HTTPException(404, "Job nicht gefunden")
+    async with SPERRE:
+        for tid in Z.jobs[job_id]["tasks"]:
+            t = Z.tasks[tid]
+            if t["status"] in ("cancelled", "error"):
+                t.update(status="queued", error=None, worker=None, progress=None, attempts=0)
+                t.pop("cancel_requested", None)
+        Z.speichere()
+    async with NEUE_ARBEIT:
+        NEUE_ARBEIT.notify_all()
+    return job_status(job_id)
+
+
+@app.delete("/api/jobs/{job_id}")
+async def job_entfernen(job_id: str):
+    if job_id not in Z.jobs:
+        raise HTTPException(404, "Job nicht gefunden")
+    async with SPERRE:
+        if any(Z.tasks[t]["status"] in ("queued", "running") for t in Z.jobs[job_id]["tasks"]):
+            raise HTTPException(409, "Job laeuft noch - erst abbrechen")
+        for tid in Z.jobs.pop(job_id)["tasks"]:
+            Z.tasks.pop(tid, None)
+        Z.reihenfolge = [t for t in Z.reihenfolge if t in Z.tasks]
+        Z.speichere()
+    return {"deleted": job_id, "note": "Bilder bleiben erhalten"}
+
+
+# --------------------------------------------------------------------------------------------- Startseite
+@app.get("/", response_class=HTMLResponse)
+async def startseite():
+    return ("<!doctype html><meta charset=utf-8><title>flux-train API</title>"
+            "<body style='font-family:system-ui;max-width:40rem;margin:2rem auto'>"
+            "<h1>flux-train API</h1><p>FLUX.2-klein-base-4B auf AMD MI50. Endpunkte siehe "
+            "<code>C:\\flux-train\\api\\README.md</code>; alle ausser <code>/api/health</code> und den Bilddateien "
+            "brauchen <code>Authorization: Bearer &lt;api_key&gt;</code>.</p></body>")
+
+
+if __name__ == "__main__":
+    # FT_API_HOST ueberschreibt host aus config.json (z. B. 127.0.0.1 fuer lokale Tests)
+    uvicorn.run(app, host=os.environ.get("FT_API_HOST", CFG["host"]), port=int(CFG["port"]), log_level="warning",
+                access_log=False)

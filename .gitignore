@@ -1,0 +1,58 @@
+# Repository gfx906-flux: nur Quellcode, Skripte, Patches, Konfigurationen und kleine Hilfsdateien.
+# Modelle, venvs, HIP SDK, Downloads und Ergebnisse stehen NICHT im Repository (siehe WIEDERHERSTELLEN.md).
+
+# Alles im Wurzelordner ignorieren, dann gezielt freigeben
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/WIEDERHERSTELLEN.md
+!/api/
+!/dataset/
+!/env/
+!/models/
+!/musubi-tuner/
+!/patches/
+!/phase-b/
+!/scripts/
+!/third_party/
+!/zluda/
+!/venv-zluda/
+!/venv-rocm/
+
+# Modelle: nur der lokale Qwen3-Tokenizer (klein, wird offline gebraucht)
+/models/*
+!/models/qwen3-4b-tokenizer/
+
+# venvs: nur die eigenen Dateien (Pakete stehen in env/*-freeze.txt)
+/venv-zluda/*
+!/venv-zluda/pyvenv.cfg
+!/venv-zluda/Lib/
+/venv-zluda/Lib/*
+!/venv-zluda/Lib/site-packages/
+/venv-zluda/Lib/site-packages/*
+!/venv-zluda/Lib/site-packages/sitecustomize.py
+/venv-rocm/*
+!/venv-rocm/pyvenv.cfg
+!/venv-rocm/Lib/
+/venv-rocm/Lib/*
+!/venv-rocm/Lib/site-packages/
+/venv-rocm/Lib/site-packages/*
+!/venv-rocm/Lib/site-packages/sitecustomize.py
+
+# API: API-Schluessel und Laufzeitdaten (Vorlage: api/config.example.json)
+/api/config.json
+/api/state.json
+/api/outputs/
+/api/refs/
+/api/loras/
+/api/logs/
+/api/test_output/
+
+# Datensatz: Caches werden neu erzeugt
+/dataset/*_cache*/
+
+# Allgemein
+__pycache__/
+*.pyc
+/scripts/tmp_*.py

@@ -1,0 +1,32 @@
+{
+  "gpus": [
+    0,
+    1
+  ],
+  "host": "0.0.0.0",
+  "port": 8888,
+  "api_key": null,
+  "precision": "mixed",
+  "lora_dirs": [
+    "C:\\adaptercheckpoint",
+    "D:\\checkpoints"
+  ],
+  "upload_dir": "C:\\flux-train\\api\\loras",
+  "output_dir": "C:\\flux-train\\api\\outputs",
+  "lora_cache_per_worker": 2,
+  "max_upload_gb": 4,
+  "defaults": {
+    "steps": 20,
+    "guidance": 5.0,
+    "width": 1024,
+    "height": 1024,
+    "negative_prompt": " "
+  },
+  "model": {
+    "repo_id": "black-forest-labs/FLUX.2-klein-base-4B",
+    "model_version": "klein-base-4b",
+    "dit": "C:\\flux-train\\models\\flux-2-klein-base-4b.safetensors",
+    "vae": "C:\\flux-train\\models\\flux2-ae-bfl.safetensors",
+    "text_encoder": "C:\\vegaflux-studio2\\models\\black-forest-labs_FLUX.2-klein-4B\\text_encoder\\model-00001-of-00002.safetensors"
+  }
+}

@@ -1,0 +1,2 @@
+# Dateien byte-genau speichern (keine Zeilenende-Umwandlung); wichtig fuer Patches, .ps1/.cmd und Binaerdateien
+* -text
