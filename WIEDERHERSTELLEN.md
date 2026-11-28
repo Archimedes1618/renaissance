@@ -75,7 +75,15 @@ Stand: 28.11.2026. Bedienung und Messwerte: `README.md`. API-Server: `api\README
    mit Standardwerten und einem neuen API-Schlüssel an. Eigene Einstellungen aus `api\config.example.json`
    übernehmen (z. B. `lora_dirs`). Firewall-Freigabe und Tests: `api\README.md`.
 
-8. **Optional: venv-rocm (Phase B)**: AMD-Nightly-Wheels laut `env\venv-rocm-freeze.txt`
+8. **Steuer-GUI** (`gui\`):
+   ```powershell
+   python312\python.exe -m venv venv-gui
+   venv-gui\Scripts\python.exe -m pip install PySide6 requests
+   ```
+   Start über `gui\start_gui.cmd`. Die Verknüpfung `gui\FLUX MI50 Server.lnk` kann man neu anlegen: Ziel ist
+   `venv-gui\Scripts\pythonw.exe "C:\flux-train\gui\flux_server_gui.py"`, Symbol `gui\flux_server.ico`.
+
+9. **Optional: venv-rocm (Phase B)**: AMD-Nightly-Wheels laut `env\venv-rocm-freeze.txt`
    (Index `https://nightly.repo.amd.com/rocm/whl-next/`; ältere Nightlies verschwinden möglicherweise), dazu das
    Marconi-Shim aus `phase-b\` mit `phase-b\build_shim_fluxtrain.cmd` neu bauen und laut `README.md` einsetzen.
    Für den normalen Betrieb nicht nötig; ZLUDA ist gleich schnell oder schneller.

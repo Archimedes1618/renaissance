@@ -6,6 +6,10 @@ APG-Testskripte nutzen (Vorgaben: `C:\adaptercheckpoint\apg_api_server_uebergabe
 
 ## Start
 
+Am einfachsten über die **Steuer-GUI**: `C:\flux-train\gui\FLUX MI50 Server.lnk`, Details in `gui\README.md`.
+Dort lassen sich Karten, Präzision und Ordner einstellen und der Server per Knopf starten, beenden und neu starten.
+Alternativ in der Konsole:
+
 ```powershell
 C:\flux-train\api\start_api.ps1
 ```
@@ -44,12 +48,28 @@ C:\flux-train\api\start_api.ps1
 | `api_key` | wird beim ersten Start zufällig erzeugt; Clients senden `Authorization: Bearer <api_key>` |
 | `gpus` | HIP-Indizes der Karten, `[0, 1]` = beide MI50 (0 = PCI-Bus 16, 1 = Bus 13) |
 | `precision` | `mixed` (Standard, fp32-Gewichte + fp16-Matmuls) oder `fp32`; steht in jedem PNG |
-| `lora_dirs` | Ordner mit Adaptern, rekursiv, nur lesend (Standard `C:\adaptercheckpoint`) |
+| `lora_dirs` | Ordner mit Adaptern, rekursiv, nur lesend (seit 28.11.2026 `C:\adaptercheckpoint` und `D:\checkpoints`; bei gleicher id gewinnt der zuerst genannte Ordner) |
 | `upload_dir` | Ziel für hochgeladene LoRAs (nur diese lassen sich per API löschen) |
 | `output_dir` | erzeugte Bilder, je Tag ein Unterordner |
 | `defaults` | Steps 20, Guidance 5.0, 1024×1024, Negativ-Prompt " " |
 
+| `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
+
 Nach Änderungen den Server neu starten.
+
+### Grafikspeicher (seit 28.11.2026)
+
+- Der VAE-Decoder braucht bei 1024 px kurz ~9 GB am Stück. Damit freier Speicher nicht zerstückelt wird, starten die
+  Worker mit `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512`. Das betrifft nur die Speicherverwaltung, nicht die Rechnung.
+- Notfallwege im Worker, beide ohne Änderung am Bild:
+  1. Speichermangel beim Dekodieren → nicht aktive LoRAs verwerfen, Text-Encoder kurz in den RAM, zweiter Versuch.
+  2. Speichermangel im Auftrag (z. B. fp32 mit Referenzbild bei 1024 px) → Auftrag einmal mit ausgelagertem
+     Text-Encoder wiederholen. Danach kommt der Text-Encoder zurück auf die Karte.
+  Im Log steht dann „Speicher reicht nicht …“ bzw. „Speicher knapp beim Dekodieren …“.
+- Jeder Worker belegt ~26,5 GB Windows-Commit. Bei zwei Workern braucht die Auslagerungsdatei Reserve
+  (eingestellt: 96 GB fest auf C:). Sonst stürzt der zweite Worker beim Laden in `amdhip64.dll` ab.
+- Präzisions-Gegenprobe mixed gegen fp32: `test_praezision.py erzeuge` (je Präzision einmal), dann `test_praezision.py vergleich`.
+  Ergebnis vom 28.11.2026: 40–45 dB PSNR, Bilder gleich bis auf einzelne Kantenpixel.
 
 ## LoRAs
 

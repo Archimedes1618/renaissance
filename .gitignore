@@ -8,6 +8,7 @@
 !/README.md
 !/WIEDERHERSTELLEN.md
 !/api/
+!/gui/
 !/dataset/
 !/env/
 !/models/
@@ -56,3 +57,11 @@
 __pycache__/
 *.pyc
 /scripts/tmp_*.py
+
+# GUI: Verknuepfung enthaelt lokale Pfade
+/gui/*.lnk
+
+# Sicherungen (config.json.bak enthaelt den API-Schluessel!)
+*.bak
+*.bak_*
+*.tmp

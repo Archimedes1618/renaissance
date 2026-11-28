@@ -8,6 +8,7 @@ kein img2img). LoRAs werden nicht ins Modell gemischt, sondern per Forward-Hook 
 keine Rundungsdrift).
 """
 import argparse
+import gc
 import json
 import os
 import sys
@@ -115,6 +116,14 @@ class LoraSchalter:
     def cache_sigs(self):
         return list(self.cache.keys())
 
+    def cache_leeren(self):
+        """Wirft alle gerade nicht aktiven LoRAs aus dem Cache (Speicher fuer den VAE-Decoder); liefert die Anzahl."""
+        aktiv = {s for s, _ in self.aktiv_sig}
+        weg = [s for s in self.cache if s not in aktiv]
+        for s in weg:
+            del self.cache[s]
+        return len(weg)
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -130,11 +139,18 @@ def main():
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
+    # Obergrenze fuer PyTorch knapp unter dem echten Grafikspeicher: Ohne sie lagert der AMD-Treiber bei vollem VRAM
+    # in den Arbeitsspeicher aus (RAM/Auslagerungsdatei laufen voll, System kaum bedienbar, Ergebnis NaN; gesehen
+    # 28.11.2026 mit fp32 + Referenzbild). Mit Grenze gibt es einen sauberen OutOfMemoryError.
+    vram_gesamt = torch.cuda.get_device_properties(device).total_memory
+    vram_grenze = vram_gesamt - float(cfg.get("vram_reserve_gb", 2.0)) * 2**30
+    torch.cuda.set_per_process_memory_fraction(max(0.5, vram_grenze / vram_gesamt), device)
     from flash_gfx906 import pruefe_geraet
 
     bus = pruefe_geraet(device)
     name = torch.cuda.get_device_name(device)
-    log(f"Worker {a.wid}: {name}, PCI-Bus {bus}, Praezision {praezision}")
+    log(f"Worker {a.wid}: {name}, PCI-Bus {bus}, Praezision {praezision}, "
+        f"VRAM-Grenze fuer PyTorch {vram_grenze / 2**30:.1f} von {vram_gesamt / 2**30:.1f} GiB")
     srv.post("register", {"state": "loading", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
 
     info = flux2_utils.FLUX2_MODEL_INFO[m["model_version"]]
@@ -164,6 +180,8 @@ def main():
         while len(text_cache) > 32:
             text_cache.popitem(last=False)
         return v
+
+    kodiere.text_embedder = text_embedder  # fuer den Notfallweg beim Dekodieren (Auslagern bei Speichermangel)
 
     # Aufwaermen: ein Mini-Bild (256 px, 2 Schritte, mit Referenzbild) vor "ready". Fehlen Kernel im ZLUDA-Cache,
     # werden sie jetzt uebersetzt (kann beim ersten Mal >10 min dauern) und nicht mitten in einem Auftrag.
@@ -202,7 +220,7 @@ def main():
             continue
         tid = auftrag["task_id"]
         try:
-            ergebnis = erzeuge(auftrag, srv, schalter, kodiere, ae, modell, info, device, praezision)
+            ergebnis = erzeuge_mit_reserve(auftrag, srv, schalter, kodiere, ae, modell, info, device, praezision)
             srv.post("done", {"task_id": tid, **ergebnis})
         except Abbruch:
             log(f"Auftrag {tid} abgebrochen")
@@ -216,6 +234,39 @@ def main():
             if "HIP" in str(e) or "CUDA error" in str(e):
                 log("GPU-Fehler - Worker beendet sich, der Server startet ihn neu")
                 sys.exit(3)
+
+
+def erzeuge_mit_reserve(t, srv, schalter, kodiere, ae, modell, info, device, praezision):
+    """Wie erzeuge(). Reicht der Grafikspeicher nicht (z. B. fp32 mit Referenzbild bei 1024 px), wird der Auftrag
+    einmal mit ausgelagertem Text-Encoder (~8 GB) wiederholt. Die Prompts sind dann schon kodiert (Text-Cache),
+    die Rechnung bleibt gleich, also auch das Bild."""
+    meldung = None
+    try:
+        return erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision)
+    except torch.cuda.OutOfMemoryError as e:
+        meldung = str(e).splitlines()[0][:160]
+    # zweiter Versuch ausserhalb des except-Blocks: der Traceback haelt sonst die Zwischenwerte im Speicher
+    gc.collect()  # Reste des ersten Versuchs (Referenzzyklen ueber den Traceback) wirklich freigeben
+    te = getattr(kodiere, "text_embedder", None)
+    if te is None or not next(te.parameters()).is_cuda:
+        raise torch.cuda.OutOfMemoryError(meldung)
+    torch.cuda.empty_cache()
+    kodiere(t["prompt"])  # sicherstellen, dass beide Prompts im Text-Cache liegen
+    if not info.guidance_distilled:
+        kodiere(t.get("negative_prompt") or " ")
+    weg = schalter.cache_leeren()
+    t0 = time.time()
+    te.to("cpu")
+    torch.cuda.empty_cache()
+    log(f"Speicher reicht nicht ({meldung}) - {weg} LoRA(s) verworfen, Text-Encoder ausgelagert "
+        f"({time.time() - t0:.1f} s), zweiter Versuch")
+    try:
+        return erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision)
+    finally:
+        t0 = time.time()
+        te.to(device)
+        torch.cuda.empty_cache()
+        log(f"Text-Encoder wieder auf der Karte ({time.time() - t0:.1f} s)")
 
 
 def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, melden=True):
@@ -295,8 +346,35 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     latent = torch.cat(flux2_utils.scatter_ids(x, x_ids)).squeeze(2)
     if latent.ndim == 3:
         latent = latent.unsqueeze(0)
-    with torch.no_grad():
-        pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
+    # Der VAE-Decoder braucht bei 1024 px kurzzeitig ~9 GB am Stueck (Faltung mit 256 Kanaelen bei voller Aufloesung).
+    # Liegen zwei grosse LoRAs im Cache, reicht das sonst nicht (gesehen 28.11.2026). Erst freigegebenen Speicher
+    # zurueckholen; scheitert es trotzdem, die nicht aktiven LoRAs verwerfen und noch einmal dekodieren.
+    torch.cuda.empty_cache()
+    pixel = None
+    try:
+        with torch.no_grad():
+            pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
+    except torch.cuda.OutOfMemoryError:
+        pass  # zweiter Versuch ausserhalb des except-Blocks: der Traceback haelt sonst die Zwischenwerte im Speicher
+    if pixel is None:
+        # Notfallweg: nicht aktive LoRAs verwerfen und den Text-Encoder (~8 GB, wird hier nicht gebraucht) kurz in den
+        # Arbeitsspeicher schieben. Gleiche Rechnung, also pixelgleiches Bild; kostet nur ein paar Sekunden.
+        gc.collect()  # Zwischenwerte des gescheiterten Versuchs freigeben
+        weg = schalter.cache_leeren()
+        te = getattr(kodiere, "text_embedder", None)
+        verschoben = te is not None and next(te.parameters()).is_cuda  # evtl. schon ausgelagert (erzeuge_mit_reserve)
+        t_te = time.time()
+        if verschoben:
+            te.to("cpu")
+        torch.cuda.empty_cache()
+        try:
+            with torch.no_grad():
+                pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
+        finally:
+            if verschoben:
+                te.to(device)
+            log(f"Speicher knapp beim Dekodieren - {weg} LoRA(s) aus dem Cache entfernt, Text-Encoder ausgelagert, "
+                f"zweiter Versuch {'ok' if pixel is not None else 'gescheitert'} ({time.time() - t_te:.1f} s)")
     if not torch.isfinite(pixel).all():
         raise RuntimeError("Bild enthaelt NaN/Inf (Ueberlauf?)")
     pixel = ((pixel + 1) / 2).clamp(0, 1)

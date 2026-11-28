@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -54,6 +55,7 @@ STANDARD_CONFIG = {
     "upload_dir": os.path.join(API_DIR, "loras"),
     "output_dir": os.path.join(API_DIR, "outputs"),
     "lora_cache_per_worker": 2,
+    "vram_reserve_gb": 2.0,  # so viel VRAM bleibt fuer Treiber/ZLUDA frei; darueber gibt PyTorch OutOfMemoryError
     "max_upload_gb": 4,
     "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": " "},
     "model": {
@@ -424,6 +426,10 @@ def _worker_env(gpu):
         "HIP_VISIBLE_DEVICES": str(gpu), "FT_API_INTERNAL_TOKEN": INTERNAL_TOKEN,
     })
     env.pop("CUDA_VISIBLE_DEVICES", None)
+    # Grosse freie Bloecke nicht fuer kleine Tensoren zerteilen: sonst fehlen dem VAE-Decoder bei 1024 px die ~9 GB am
+    # Stueck, obwohl insgesamt genug frei ist (gesehen 28.11.2026: 8,6 GiB frei, aber zerstueckelt). Rein Allocator-
+    # seitig, aendert keine Rechnung. Ueberschreibbar ueber die Umgebung des Servers.
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:512")
     if CFG["precision"] == "mixed":
         env["FT_AUTOCAST"] = "fp16"
     else:
@@ -693,7 +699,24 @@ def _bereit():
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "workers_ready": len(_bereit())}
+    return {"ok": True, "workers_ready": len(_bereit()), "pid": os.getpid(), "controlled": bool(CONTROL_TOKEN)}
+
+
+# Sauberes Beenden fuer die Steuer-GUI (gui\flux_server_gui.py). Nur wenn der Server von der GUI gestartet wurde
+# (Umgebungsvariable FT_API_CONTROL_TOKEN), nur von diesem Rechner und nur mit API-Schluessel + diesem Token.
+CONTROL_TOKEN = os.environ.get("FT_API_CONTROL_TOKEN") or None
+
+
+@app.post("/api/admin/shutdown")
+async def admin_beenden(request: Request):
+    host = request.client.host if request.client else ""
+    token = request.headers.get("x-control-token", "")
+    if not CONTROL_TOKEN or host not in ("127.0.0.1", "::1") or not secrets.compare_digest(token, CONTROL_TOKEN):
+        raise HTTPException(403, "Beenden nur durch die Steuer-GUI auf diesem Rechner")
+    log.info("Beenden angefordert (Steuer-GUI)")
+    # wie Strg+C: uvicorn faehrt sauber herunter, lifespan beendet die Worker
+    asyncio.get_running_loop().call_later(0.3, signal.raise_signal, signal.SIGINT)
+    return {"ok": True}
 
 
 @app.get("/api/inference/images/status")
@@ -707,6 +730,7 @@ async def status():
         "device": f"{len(bereit)}x AMD MI50 (gfx906, ZLUDA)",
         "dtype": "fp32+fp16 (mixed)" if CFG["precision"] == "mixed" else CFG["precision"],
         "precision": CFG["precision"],
+        "gpus": list(CFG["gpus"]),  # konfigurierte Karten; Worker starten nacheinander (fuer die Steuer-GUI)
         "supports_lora": True,
         "workflows": ["create", "reference"],
         "supports_reference_images": True,
@@ -714,7 +738,7 @@ async def status():
         "default_steps": CFG["defaults"]["steps"],
         "default_guidance": CFG["defaults"]["guidance"],
         "workers": [{"id": wid, "state": w.get("state"), "gpu_index": w.get("gpu_index"), **w.get("info", {}),
-                     "task": w.get("task")} for wid, w in sorted(WORKER.items())],
+                     "task": w.get("task"), "current": _aufgabe_kurz(w.get("task"))} for wid, w in sorted(WORKER.items())],
         "queue_length": sum(1 for t in Z.tasks.values() if t["status"] == "queued"),
     }
 
@@ -750,6 +774,18 @@ async def load_progress():
 def _sync_laufend():
     return [t for t in Z.tasks.values() if t["status"] in ("queued", "running")
             and Z.jobs.get(t["job_id"], {}).get("source") == "generate"]
+
+
+def _aufgabe_kurz(task_id):
+    """Kurzinfo zum laufenden Bild eines Workers (fuer die Steuer-GUI): Fortschritt, Restzeit, LoRA, Groesse."""
+    t = Z.tasks.get(task_id) if task_id else None
+    if not t:
+        return None
+    p, prm = t.get("progress") or {}, t.get("params") or {}
+    return {"task_id": task_id, "job_id": t.get("job_id"), "step": p.get("step", 0), "total": p.get("total", 0),
+            "phase": p.get("phase"), "eta_seconds": _eta(t), "width": prm.get("width"), "height": prm.get("height"),
+            "seed": prm.get("seed"), "loras": [l["id"] for l in t.get("lora_resolved") or []],
+            "reference": bool(t.get("ref_paths")), "prompt": (prm.get("prompt") or "")[:120]}
 
 
 def _eta(t):
