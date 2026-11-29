@@ -1078,6 +1078,9 @@ class Hauptfenster(QtWidgets.QMainWindow):
         b.clicked.connect(self._ref_waehlen)
         rr.addWidget(b)
         f.addRow("Referenz", rr)
+        self.test_turbo = QtWidgets.QCheckBox("Turbo: Attention mit int8-Q·Kᵀ (~6 % schneller mit Referenz, "
+                                              "Bild weicht leicht ab)")
+        f.addRow("", self.test_turbo)
         links.addLayout(f)
         self.b_test = knopf("Bild erzeugen", primaer=True)
         self.b_test.clicked.connect(self._test_erzeugen)
@@ -1109,6 +1112,8 @@ class Hauptfenster(QtWidgets.QMainWindow):
         groesse = self.test_groesse.currentData()
         body = {"prompt": self.test_prompt.toPlainText().strip(), "seed": self.test_seed.value(), "width": groesse,
                 "height": groesse, "steps": self.test_steps.value(), "guidance": round(self.test_guidance.value(), 2)}
+        if self.test_turbo.isChecked():
+            body["turbo"] = True
         if self.test_lora.currentIndex() > 0:
             body["loras"] = [{"id": self.test_lora.currentText(), "weight": 1.0}]
         ref = self.test_ref.text().strip()

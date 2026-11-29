@@ -3,7 +3,7 @@ und holt sich Auftraege vom Server (127.0.0.1). Wird vom Server ueber zluda.exe 
 Kartenwahl per HIP_VISIBLE_DEVICES, im Prozess immer cuda:0).
 
 Rechnung wie musubi flux_2_generate_image.py (gleiche Funktionen aus flux2_utils): Startrauschen auf der CPU mit
-festem torch.Generator, CFG mit Negativ-Prompt " ", Referenzbilder als zusaetzliche Latent-Sequenz (FLUX.2-Edit,
+festem torch.Generator, CFG mit Negativ-Prompt "" (wie diffusers; bis 28.11.2026 " "), Referenzbilder als zusaetzliche Latent-Sequenz (FLUX.2-Edit,
 kein img2img). LoRAs werden nicht ins Modell gemischt, sondern per Forward-Hook dazugerechnet (schneller Wechsel,
 keine Rundungsdrift).
 """
@@ -28,6 +28,7 @@ from PIL import Image, PngImagePlugin
 from safetensors.torch import load_file
 
 from musubi_tuner.flux_2 import flux2_utils
+import flash_gfx906  # Turbo-Schalter je Auftrag (flash_gfx906.TURBO)
 import lora_formate
 
 
@@ -150,7 +151,8 @@ def main():
     bus = pruefe_geraet(device)
     name = torch.cuda.get_device_name(device)
     log(f"Worker {a.wid}: {name}, PCI-Bus {bus}, Praezision {praezision}, "
-        f"VRAM-Grenze fuer PyTorch {vram_grenze / 2**30:.1f} von {vram_gesamt / 2**30:.1f} GiB")
+        f"VRAM-Grenze fuer PyTorch {vram_grenze / 2**30:.1f} von {vram_gesamt / 2**30:.1f} GiB, "
+        f"Flash-Kernel D=128: {os.environ.get('FT_FLASH_AVANTI128', 'alt')}")
     srv.post("register", {"state": "loading", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
 
     info = flux2_utils.FLUX2_MODEL_INFO[m["model_version"]]
@@ -190,7 +192,7 @@ def main():
     log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
     ref = os.path.join(log_dir, f"warmup_ref_{a.wid}.png")
     Image.new("RGB", (256, 256), (255, 0, 255)).save(ref)
-    probe = {"task_id": "warmup", "prompt": "warmup", "negative_prompt": " ", "seed": 0, "width": 256, "height": 256,
+    probe = {"task_id": "warmup", "prompt": "warmup", "negative_prompt": "", "seed": 0, "width": 256, "height": 256,
              "steps": 2, "guidance": 5.0, "loras": [], "ref_images": [ref],
              "out_path": os.path.join(log_dir, f"warmup_{a.wid}.png"), "meta": {}}
     erzeuge(probe, srv, schalter, kodiere, ae, modell, info, device, praezision, melden=False)
@@ -236,6 +238,13 @@ def main():
                 sys.exit(3)
 
 
+def negativ_prompt(t):
+    """Negativ-Prompt des Auftrags. Der Server setzt ihn immer (Standard "" wie diffusers Flux2KleinPipeline);
+    fehlt er trotzdem, gilt ebenfalls ""."""
+    n = t.get("negative_prompt")
+    return "" if n is None else n
+
+
 def erzeuge_mit_reserve(t, srv, schalter, kodiere, ae, modell, info, device, praezision):
     """Wie erzeuge(). Reicht der Grafikspeicher nicht (z. B. fp32 mit Referenzbild bei 1024 px), wird der Auftrag
     einmal mit ausgelagertem Text-Encoder (~8 GB) wiederholt. Die Prompts sind dann schon kodiert (Text-Cache),
@@ -253,7 +262,7 @@ def erzeuge_mit_reserve(t, srv, schalter, kodiere, ae, modell, info, device, pra
     torch.cuda.empty_cache()
     kodiere(t["prompt"])  # sicherstellen, dass beide Prompts im Text-Cache liegen
     if not info.guidance_distilled:
-        kodiere(t.get("negative_prompt") or " ")
+        kodiere(negativ_prompt(t))
     weg = schalter.cache_leeren()
     t0 = time.time()
     te.to("cpu")
@@ -282,13 +291,14 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
             raise Abbruch()
 
     fortschritt(0, t["steps"], "prepare")
+    flash_gfx906.TURBO = bool(t.get("turbo"))  # je Auftrag: int8-Q·K^T (scripts\flash_turbo.py) oder normal
     schalter.setze(t["loras"])
     zeiten["lora_s"] = round(time.time() - t_start, 2)
 
     t0 = time.time()
     fortschritt(0, t["steps"], "text")
     ctx_vec = kodiere(t["prompt"])
-    neg_vec = kodiere(t.get("negative_prompt") or " ") if not info.guidance_distilled else None
+    neg_vec = kodiere(negativ_prompt(t)) if not info.guidance_distilled else None
     zeiten["text_s"] = round(time.time() - t0, 2)
     fortschritt(0, t["steps"], "reference" if t.get("ref_images") else "denoise")
 
@@ -384,7 +394,8 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     zeiten["total_s"] = round(time.time() - t_start, 2)
 
     meta = dict(t["meta"])
-    meta.update({"duration_s": zeiten["total_s"], "timings": zeiten, "gpu_worker": srv.wid, "precision": praezision})
+    meta.update({"duration_s": zeiten["total_s"], "timings": zeiten, "gpu_worker": srv.wid, "precision": praezision,
+                 "flash_kernel": os.environ.get("FT_FLASH_AVANTI128", "alt") + ("+turbo-int8qk" if t.get("turbo") else "")})
     png = PngImagePlugin.PngInfo()
     text = json.dumps(meta, ensure_ascii=False)
     png.add_text("unsloth", text)

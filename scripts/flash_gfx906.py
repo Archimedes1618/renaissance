@@ -41,6 +41,69 @@ if not NATIV:
     _fa.compila = _compila_57
 
 
+def _ersetze(src, alt, neu):
+    if src.count(alt) != 1:
+        raise RuntimeError(f"flash_gfx906: Stelle im La-Ruota-Kernel nicht eindeutig gefunden: {alt[:60]!r}")
+    return src.replace(alt, neu)
+
+
+def _v6(src):
+    """v5 plus zwei Aenderungen (29.11.2026, scripts\\flash_pv_probe.py), 86,0 statt 93,5 ms bei S=8704:
+    - P·V liest V^T aus der LDS mit ds_read_b128 statt 32x ds_read_b32: jeder Thread haelt die Ausgabespalten
+      d = 4*tc + 64*w + z statt d = tc + 16*u (gleiche Rechnung je Element, nur andere Zuordnung der Threads);
+    - Zeilenmaximum und -summe ueber die 16 Lanes einer Zeile per DPP row_ror statt __shfl_xor (ds_bpermute).
+      Maximum exakt gleich, die Summe entsteht je Lane in anderer Reihenfolge (~1 ulp)."""
+    src = _ersetze(src, """                for (int u = 0; u < DU; ++u) {
+                    const h2 vv = come_h2(KV[(kp4 + e) * VSTR + tc + 16 * u]);
+                    #pragma unroll
+                    for (int i = 0; i < RI; ++i) o[i][u] = DOT2(come_h2(el(pa[i], e)), vv, o[i][u]);
+                }""", """                for (int w = 0; w < DU / 4; ++w) {
+                    const u4 v4 = *(const u4*)(KV + (kp4 + e) * VSTR + 4 * tc + 64 * w);
+                    #pragma unroll
+                    for (int z = 0; z < 4; ++z) {
+                        const h2 vv = come_h2(el(v4, z));
+                        #pragma unroll
+                        for (int i = 0; i < RI; ++i) o[i][4 * w + z] = DOT2(come_h2(el(pa[i], e)), vv, o[i][4 * w + z]);
+                    }
+                }""")
+    src = _ersetze(src, "for (int u = 0; u < DU; ++u) riga[tc + 16 * u] = (f16)(o[i][u] * inv);",
+                   "for (int u = 0; u < DU; ++u) riga[4 * tc + 64 * (u / 4) + (u % 4)] = (f16)(o[i][u] * inv);")
+    for n_alt, n_neu in ((1, 8), (2, 4), (4, 2), (8, 1)):
+        src = _ersetze(src, f"mx = fmaxf(mx, __shfl_xor(mx, {n_alt}, 16));", f"mx = fmaxf(mx, ROR16(mx, {n_neu}));")
+        src = _ersetze(src, f"somma += __shfl_xor(somma, {n_alt}, 16);", f"somma = somma + ROR16(somma, {n_neu});")
+    return ("#define ROR16(x, n) __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, (x)), "
+            "0x120 + (n), 0xF, 0xF, false))\n" + src)
+
+
+def _avanti128(variante):
+    """Vorwaertskernel fuer head_dim 128 waehlen (FLUX.2 klein: 24 Koepfe x 128). La Ruota selbst bleibt unveraendert.
+      "alt": SORGENTE_AVANTI, 256 Threads, 64 Queries x 64 Keys, 178 VGPR -> eine Wavefront je SIMD (7,1 TFLOPS)
+      "v5" : SORGENTE_AVANTI_256 (allgemein in NT/HEAD_DIM), 512 Threads, 128 x 32, 128 VGPR -> zwei je SIMD
+             (10,0 TFLOPS, 1,38-1,41x; 16 Byte Scratch)
+      "v2" : wie v5 mit 256 Threads, 64 x 32, 118 VGPR, ohne Scratch (9,4 TFLOPS, 1,32x)
+      "v6" : v5 + V^T per ds_read_b128 + DPP-Zeilenreduktion (10,8 TFLOPS, 1,53x; siehe _v6)
+    Messung 29.11.2026 (scripts\\flash_varianten.py): Fehler gegen fp32 bei allen gleich (9,9e-5), Abweichung zum alten
+    Kernel max 1,2e-4 (fp16-Rundung, andere Blockung des Online-Softmax). Rueckwaertskernel unveraendert."""
+    if variante == "alt":
+        return
+    nt, br, bc = {"v5": (512, 128, 32), "v2": (256, 64, 32), "v6": (512, 128, 32)}[variante]
+    src = _fa.SORGENTE_AVANTI_256.replace("#define BR 64", f"#define BR {br}").replace("#define BC 32", f"#define BC {bc}")
+    if variante == "v6":
+        src = _v6(src)
+    alt_kernel = _fa.kernel
+
+    def kernel(nome, head_dim):
+        if nome == "fa_avanti" and head_dim == 128:
+            return (f"#define NT {nt}\n" + src, nt, br)
+        return alt_kernel(nome, head_dim)
+
+    _fa.kernel = kernel
+    _fa._funzioni.pop(("fa_avanti", 128), None)
+
+
+_avanti128(os.environ.get("FT_FLASH_AVANTI128", "alt"))
+
+
 def _bus_hip():
     hip = ctypes.CDLL("amdhip64.dll")
     d = ctypes.c_int(-1)
@@ -90,9 +153,20 @@ class _FA(torch.autograd.Function):
 
 _geprueft = set()
 
+# Turbomodus (scripts\flash_turbo.py): Q·K^T in int8, nur Vorwaerts ohne Gradienten, head_dim 128. Wird vom
+# API-Worker je Auftrag gesetzt ("turbo": true), sonst immer aus. ~15 % schnellere Attention, Kosinus ~0,99996.
+TURBO = False
+
 
 def sdpa_fa(q, k, v, scala=None):
     if q.device.index not in _geprueft:  # einmal pro Geraet: laufen die HIP-Kernel auf derselben Karte?
         pruefe_geraet(q.device)
         _geprueft.add(q.device.index)
+    if TURBO and q.shape[-1] == 128 and not (torch.is_grad_enabled()
+                                             and (q.requires_grad or k.requires_grad or v.requires_grad)):
+        import flash_turbo
+
+        q16, k16, v16 = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
+        if flash_turbo.unterstuetzt(q16, k16, v16):
+            return flash_turbo.turbo(q16, k16, v16, scala).to(q.dtype)
     return _FA.apply(q, k, v, scala)

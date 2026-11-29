@@ -57,7 +57,8 @@ STANDARD_CONFIG = {
     "lora_cache_per_worker": 2,
     "vram_reserve_gb": 2.0,  # so viel VRAM bleibt fuer Treiber/ZLUDA frei; darueber gibt PyTorch OutOfMemoryError
     "max_upload_gb": 4,
-    "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": " "},
+    # Negativ-Prompt "" wie diffusers Flux2KleinPipeline (seit 29.11.2026; vorher " ", siehe api\README.md)
+    "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": ""},
     "model": {
         "repo_id": "black-forest-labs/FLUX.2-klein-base-4B",
         "model_version": "klein-base-4b",
@@ -294,7 +295,13 @@ def baue_tasks(body, job_id):
     schritte = zahl("steps", int, 1, 100)
     guidance = zahl("guidance", float, 0.0, 30.0)
     negativ = body.get("negative_prompt")
-    negativ = d["negative_prompt"] if negativ in (None, "") else str(negativ)
+    # Nur ein fehlender Wert bekommt den Standard. "" bleibt "" (so rechnet diffusers Flux2KleinPipeline die CFG;
+    # " " ergibt ein Token mehr und damit eine andere unbedingte Vorhersage).
+    negativ = d["negative_prompt"] if negativ is None else str(negativ)
+    # Turbomodus (optional, je Aufruf): Attention mit int8-Q·K^T (scripts\flash_turbo.py), ~6 % schneller beim
+    # Aktions-Sheet, Bilder weichen leicht ab. Standard aus; steht nur bei true in params (Schluessel bleibt sonst gleich).
+    turbo = body.get("turbo")
+    turbo = bool(d.get("turbo", False)) if turbo is None else turbo in (True, 1, "1", "true", "True")
 
     loras = []
     for l in body.get("loras") or []:
@@ -322,6 +329,8 @@ def baue_tasks(body, job_id):
             "loras": [{"id": l["id"], "weight": l["weight"]} for l in loras],
             "ref_sha256": [s for _, s in refs],
         }
+        if turbo:
+            params["turbo"] = True
         schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
                        "precision": CFG["precision"], "model": CFG["model"]["dit"]}
         key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
@@ -430,6 +439,10 @@ def _worker_env(gpu):
     # Stueck, obwohl insgesamt genug frei ist (gesehen 28.11.2026: 8,6 GiB frei, aber zerstueckelt). Rein Allocator-
     # seitig, aendert keine Rechnung. Ueberschreibbar ueber die Umgebung des Servers.
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:512")
+    # Flash-Vorwaertskernel fuer head_dim 128: "v6" (512 Threads, 128x32, zwei Wavefronts je SIMD, V per b128,
+    # DPP-Reduktion) ist 1,53x schneller als La Ruotas Standard bei gleichem Fehler gegen fp32 (scripts\flash_gfx906.py,
+    # 29.11.2026). Nur fuer den Server; das Training nutzt weiter "alt". Zurueck mit "flash_avanti128": "alt".
+    env["FT_FLASH_AVANTI128"] = str(CFG.get("flash_avanti128", "v6"))
     if CFG["precision"] == "mixed":
         env["FT_AUTOCAST"] = "fp16"
     else:
@@ -735,6 +748,7 @@ async def status():
         "workflows": ["create", "reference"],
         "supports_reference_images": True,
         "supports_img2img": False,
+        "supports_turbo": True,  # optional je Aufruf: "turbo": true (int8-Q·K^T-Attention)
         "default_steps": CFG["defaults"]["steps"],
         "default_guidance": CFG["defaults"]["guidance"],
         "workers": [{"id": wid, "state": w.get("state"), "gpu_index": w.get("gpu_index"), **w.get("info", {}),

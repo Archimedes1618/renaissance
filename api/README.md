@@ -51,8 +51,9 @@ C:\flux-train\api\start_api.ps1
 | `lora_dirs` | Ordner mit Adaptern, rekursiv, nur lesend (seit 28.11.2026 `C:\adaptercheckpoint` und `D:\checkpoints`; bei gleicher id gewinnt der zuerst genannte Ordner) |
 | `upload_dir` | Ziel für hochgeladene LoRAs (nur diese lassen sich per API löschen) |
 | `output_dir` | erzeugte Bilder, je Tag ein Unterordner |
-| `defaults` | Steps 20, Guidance 5.0, 1024×1024, Negativ-Prompt " " |
+| `defaults` | Steps 20, Guidance 5.0, 1024×1024, Negativ-Prompt `""` wie diffusers `Flux2KleinPipeline` (seit 29.11.2026; bis dahin `" "`, ein Token mehr und damit eine andere CFG. Ältere Server-Bilder lassen sich mit `"negative_prompt": " "` exakt nachrechnen) |
 
+| `flash_avanti128` | Flash-Vorwärtskernel für head_dim 128 (fehlt = `"v6"`, seit 29.11.2026): `"v5"` 512 Threads, 128×32 Blöcke, 1,38–1,41× schneller als La Ruotas Standard `"alt"` bei gleichem Fehler gegen fp32 (Aktions-Sheet −13 %, Lauf 1024 −7 %). `"v6"` = v5 + V per `ds_read_b128` + DPP-Zeilenreduktion, 1,53× (Aktions-Sheet −16 %). `"v2"` = 256 Threads, 1,32×. Messung: `scripts\flash_varianten.py`, `scripts\profil_schritt.py`. Gilt nur für den Server, das Training bleibt bei `"alt"` |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
 Nach Änderungen den Server neu starten.
@@ -113,8 +114,15 @@ Body von `generate`:
 {"prompt": "...", "seed": 11, "width": 1024, "height": 1024, "steps": 20, "guidance": 5.0,
  "loras": [{"id": "APG_Actionsheet_v1_000000500", "weight": 1.0}],
  "init_image": "data:image/png;base64,...",
- "negative_prompt": " ", "skip_existing": false}
+ "negative_prompt": "", "skip_existing": false, "turbo": false}
 ```
+
+- `turbo` (optional, Standard `false`, seit 29.11.2026): Attention mit int8-Q·Kᵀ im Stil von SageAttention
+  (`scripts\flash_turbo.py`: K um den Sequenz-Mittelwert verschoben, Q und K je Token auf int8, `v_dot4_i32_i8`;
+  Softmax und P·V bleiben fp16). Attention 15 % schneller (85,9 → 73,1 ms je Aufruf bei 8.704 Token), ganzes
+  Aktions-Sheet ~6 %, Lauf-Sheet 1024 ~3 %. Kosinus-Ähnlichkeit zur fp32-Attention ~0,99996, das Bild weicht also
+  leicht ab. `turbo` steht dann in den PNG-Metadaten (`flash_kernel: v6+turbo-int8qk`) und im Cache-Schlüssel;
+  ohne `turbo` bleibt alles wie bisher. Auch in Job-Items möglich und in der GUI (Testbild, Häkchen „Turbo“).
 
 - `prompts` / `seeds` als Listen: ein Bild je Paar (eine Liste darf auch Länge 1 haben). Mit zwei Workern
   werden die Bilder eines Aufrufs parallel gerechnet.

@@ -20,7 +20,7 @@
     "guidance": 5.0,
     "width": 1024,
     "height": 1024,
-    "negative_prompt": " "
+    "negative_prompt": ""
   },
   "model": {
     "repo_id": "black-forest-labs/FLUX.2-klein-base-4B",
@@ -28,5 +28,6 @@
     "dit": "C:\\flux-train\\models\\flux-2-klein-base-4b.safetensors",
     "vae": "C:\\flux-train\\models\\flux2-ae-bfl.safetensors",
     "text_encoder": "C:\\vegaflux-studio2\\models\\black-forest-labs_FLUX.2-klein-4B\\text_encoder\\model-00001-of-00002.safetensors"
-  }
+  },
+  "flash_avanti128": "v6"
 }
