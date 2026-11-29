@@ -21,8 +21,9 @@ import sys
 
 TAG = sys.argv[1] if len(sys.argv) > 1 else "v5"  # Name fuer die Ausgabedateien (Kernel, auf den der Server steht)
 TURBO = "turbo" in sys.argv[2:]  # zusaetzlich "turbo": true schicken; verglichen wird dann gegen <TAG>_00.png
-if TURBO:
-    ALT = os.path.join(API, "test_output", "negativ", f"{TAG}_00.png")
+VOLL = "voll" in sys.argv[2:]    # "turbo": "voll" (W8A8 + int8-Q·K)
+if TURBO or VOLL or "gegen_v6" in sys.argv[2:]:
+    ALT = os.path.join(API, "test_output", "negativ", "v6_00.png")
 
 ursprung = json.loads(Image.open(os.path.join(API, "test_output", "negativ", "leer_00.png")).text["unsloth"])
 alt = Image.open(ALT)
@@ -41,6 +42,9 @@ body = {"prompt": p["prompt"], "negative_prompt": p["negative_prompt"], "seed": 
 if TURBO:
     body["turbo"] = True
     TAG += "_turbo"
+if VOLL:
+    body["turbo"] = "voll"
+    TAG += "_voll"
 t0 = time.time()
 r = S.post(f"{HOST}/api/inference/images/generate", json=body, timeout=900).json()
 bild = r["images"][0] if "images" in r else r

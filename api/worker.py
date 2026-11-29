@@ -29,6 +29,7 @@ from safetensors.torch import load_file
 
 from musubi_tuner.flux_2 import flux2_utils
 import flash_gfx906  # Turbo-Schalter je Auftrag (flash_gfx906.TURBO)
+import w8a8  # Turbo "voll": Linear-Schichten in int8 (w8a8.AKTIV)
 import lora_formate
 
 
@@ -165,6 +166,16 @@ def main():
     modell = flux2_utils.load_flow_model(device, info, m["dit"], "torch", False, device, dit_dtype)
     modell.to(device).eval().requires_grad_(False)
     torch.cuda.empty_cache()
+    if praezision == "mixed":
+        # Turbo "voll" vorbereiten: int8-Gewichte je Ausgangskanal (aus fp32), danach Linear-Gewichte der Bloecke in
+        # fp16 ablegen. Unter autocast fp16 ist das pixelgleich (geprueft 29.11.2026) und spart ~7,7 GB, sodass die
+        # int8-Gewichte (~3,9 GB) und der VAE-Decode (~9 GB am Stueck) Platz haben.
+        t1 = time.time()
+        if cfg.get("w8a8", True):
+            n_w8 = w8a8.einbauen(modell, danach_fp16=True)
+            log(f"W8A8 (Turbo voll) vorbereitet: {n_w8} Linear-Schichten int8, Gewichte fp16 ({time.time() - t1:.1f} s)")
+        else:
+            log(f"Linear-Gewichte fp16: {w8a8.gewichte_fp16(modell)} Schichten (W8A8 abgeschaltet)")
     lora_dtype = torch.float16 if praezision == "mixed" else torch.float32
     schalter = LoraSchalter(modell, lora_dtype, device, int(cfg.get("lora_cache_per_worker", 2)))
     belegt = torch.cuda.memory_allocated(device) / 2**30
@@ -291,7 +302,9 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
             raise Abbruch()
 
     fortschritt(0, t["steps"], "prepare")
-    flash_gfx906.TURBO = bool(t.get("turbo"))  # je Auftrag: int8-Q·K^T (scripts\flash_turbo.py) oder normal
+    # je Auftrag: Turbo true = int8-Q·K^T (scripts\flash_turbo.py); "voll" = zusaetzlich W8A8-Linear (scripts\w8a8.py)
+    flash_gfx906.TURBO = bool(t.get("turbo"))
+    w8a8.AKTIV = t.get("turbo") == "voll"
     schalter.setze(t["loras"])
     zeiten["lora_s"] = round(time.time() - t_start, 2)
 
@@ -395,7 +408,8 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
 
     meta = dict(t["meta"])
     meta.update({"duration_s": zeiten["total_s"], "timings": zeiten, "gpu_worker": srv.wid, "precision": praezision,
-                 "flash_kernel": os.environ.get("FT_FLASH_AVANTI128", "alt") + ("+turbo-int8qk" if t.get("turbo") else "")})
+                 "flash_kernel": os.environ.get("FT_FLASH_AVANTI128", "alt") + ("+turbo-int8qk" if t.get("turbo") else "")
+                 + ("+w8a8" if t.get("turbo") == "voll" and praezision == "mixed" else "")})
     png = PngImagePlugin.PngInfo()
     text = json.dumps(meta, ensure_ascii=False)
     png.add_text("unsloth", text)

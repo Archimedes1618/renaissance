@@ -1,0 +1,272 @@
+"""W8A8-Prototyp (29.11.2026): Linear-Schichten des FLUX.2-DiT mit int8-Gewichten und int8-Aktivierungen ueber
+rocBLAS (rocblas_gemm_ex i8 x i8 -> i32, gepacktes int8x4-Format; ~39,6 TOPS statt ~18 TFLOPS fp16 auf gfx906,
+siehe scripts\\rocblas_int8_probe.py). ZLUDA selbst lehnt int8 ab (cuBLASLt); rocBLAS wird direkt aufgerufen, auf
+ZLUDAs Grafikspeicher und Stream.
+
+  - Gewichte: je Ausgangskanal symmetrisch auf int8 (Skala max|w|/127), einmal beim ersten Gebrauch, zusaetzlich zu
+    den fp32-Gewichten (~1 Byte je Parameter, ~3,9 GB fuer den DiT).
+  - Aktivierungen: je Token (Zeile) dynamisch symmetrisch auf int8 (Kernel w8_quant), bei jedem Aufruf.
+  - Ergebnis: int32 * s_x[Token] * s_w[Kanal] (+ Bias) -> fp16 (Kernel w8_dequant), wie autocast-fp16.
+Nur ohne Gradienten und unter autocast fp16 (Praezision "mixed"); sonst laeuft die normale Linear-Schicht. LoRAs
+(Forward-Hooks des API-Workers) bleiben fp16 und werden wie bisher auf das Ergebnis addiert.
+
+    import w8a8
+    w8a8.einbauen(modell)      # Linear-Schichten der Doppel-/Einzelbloecke umstellbar machen
+    w8a8.AKTIV = True          # je Auftrag ein-/ausschalten
+"""
+import ctypes
+import os
+import sys
+import threading
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flash_gfx906  # noqa: E402  (hipRTC 5.7 ueber La Ruotas compila)
+
+_fa = flash_gfx906._fa
+vp = ctypes.c_void_p
+AKTIV = False
+
+QUELLE = r"""
+typedef _Float16 f16;
+typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+typedef float f4 __attribute__((ext_vector_type(4)));
+typedef int i4 __attribute__((ext_vector_type(4)));
+typedef long long i64;
+
+__device__ inline unsigned int pack4(float a, float b, float c, float d, float inv) {
+    int q0 = (int)__builtin_rintf(a * inv), q1 = (int)__builtin_rintf(b * inv);
+    int q2 = (int)__builtin_rintf(c * inv), q3 = (int)__builtin_rintf(d * inv);
+    q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0); q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+    q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2); q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+    return ((unsigned int)q0 & 0xFFu) | (((unsigned int)q1 & 0xFFu) << 8) | (((unsigned int)q2 & 0xFFu) << 16)
+         | (((unsigned int)q3 & 0xFFu) << 24);
+}
+
+__device__ inline float blockmax(float m, float* red) {
+    #pragma unroll
+    for (int o = 32; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 64));
+    const int t = threadIdx.x;
+    if ((t & 63) == 0) red[t >> 6] = m;
+    __syncthreads();
+    m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    return m;
+}
+
+/* eine Zeile je Workgroup (256 Threads): X[row, 0..K) -> X8 (K/4 dword), SX[row] */
+#define QUANT(NAME, T, LADE)                                                                                   \
+extern "C" __global__ __launch_bounds__(256)                                                                  \
+void NAME(const T* __restrict__ X, int K, i64 ldx, unsigned int* __restrict__ X8, float* __restrict__ SX) {   \
+    __shared__ float red[4];                                                                                  \
+    const i64 row = blockIdx.x;                                                                               \
+    const T* x = X + row * ldx;                                                                               \
+    float m = 0.0f;                                                                                           \
+    for (int k = 4 * threadIdx.x; k < K; k += 1024) { f4 v = LADE(x + k);                                    \
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)))); }                  \
+    m = blockmax(m, red);                                                                                     \
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;                                                           \
+    unsigned int* d = X8 + row * (K / 4);                                                                     \
+    for (int k = 4 * threadIdx.x; k < K; k += 1024) { f4 v = LADE(x + k); d[k / 4] = pack4(v.x, v.y, v.z, v.w, inv); } \
+    if (threadIdx.x == 0) SX[row] = m / 127.0f;                                                               \
+}
+__device__ inline f4 lade32(const float* p) { return *(const f4*)p; }
+__device__ inline f4 lade16(const f16* p) {
+    const unsigned int* u = (const unsigned int*)p;
+    const h2 a = __builtin_bit_cast(h2, u[0]), b = __builtin_bit_cast(h2, u[1]);
+    f4 r = {(float)a.x, (float)a.y, (float)b.x, (float)b.y}; return r;
+}
+QUANT(w8_quant_f32, float, lade32)
+QUANT(w8_quant_f16, f16, lade16)
+
+/* Y[i] = Y32[i] * SX[row] * SW[col] (+ B[col]) als fp16, 4 Elemente je Thread; M (Spalten) Vielfaches von 4 */
+extern "C" __global__ __launch_bounds__(256)
+void w8_dequant(const int* __restrict__ Y32, const float* __restrict__ SX, const float* __restrict__ SW,
+                const float* __restrict__ B, int M, i64 n, f16* __restrict__ Y) {
+    const i64 i = ((i64)blockIdx.x * 256 + threadIdx.x) * 4;
+    if (i >= n) return;
+    const i64 row = i / M;
+    const int col = (int)(i - row * M);
+    const i4 v = *(const i4*)(Y32 + i);
+    const float sx = SX[row];
+    float a = (float)v.x * sx * SW[col], b = (float)v.y * sx * SW[col + 1];
+    float c = (float)v.z * sx * SW[col + 2], d = (float)v.w * sx * SW[col + 3];
+    if (B) { a += B[col]; b += B[col + 1]; c += B[col + 2]; d += B[col + 3]; }
+    const h2 lo = {(f16)a, (f16)b}, hi = {(f16)c, (f16)d};
+    unsigned int* y = (unsigned int*)(Y + i);
+    y[0] = __builtin_bit_cast(unsigned int, lo); y[1] = __builtin_bit_cast(unsigned int, hi);
+}
+"""
+
+ROCBLAS = r"C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7\bin\rocblas.dll"
+OP_N, OP_T, I8, I32, PACK_INT8X4 = 111, 112, 160, 162, 1
+
+_lock = threading.Lock()
+_k = {}
+
+
+def _init():
+    with _lock:
+        if _k:
+            return
+        hip = ctypes.CDLL("amdhip64.dll")
+        hip.hipModuleLaunchKernel.argtypes = [vp] + [ctypes.c_uint] * 7 + [vp, vp, vp]
+        codice = _fa.compila(QUELLE, 128)
+        mod = vp()
+        assert hip.hipModuleLoadData(ctypes.byref(mod), codice) == 0
+        for n in ("w8_quant_f32", "w8_quant_f16", "w8_dequant"):
+            f = vp()
+            assert hip.hipModuleGetFunction(ctypes.byref(f), mod, n.encode()) == 0
+            _k[n] = f
+        rb = ctypes.CDLL(ROCBLAS)
+        rb.rocblas_gemm_ex.restype = ctypes.c_int
+        rb.rocblas_gemm_ex.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp,
+                                       vp, ctypes.c_int, ctypes.c_int, vp, ctypes.c_int, ctypes.c_int, vp,
+                                       vp, ctypes.c_int, ctypes.c_int, vp, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int32, ctypes.c_uint32]
+        h = vp()
+        assert rb.rocblas_create_handle(ctypes.byref(h)) == 0
+        _k.update(hip=hip, mod=mod, codice=codice, rb=rb, handle=h)
+
+
+def _lancia(nome, bloecke, args):
+    a = (vp * len(args))(*[ctypes.cast(ctypes.byref(x), vp) for x in args])
+    rc = _k["hip"].hipModuleLaunchKernel(_k[nome], bloecke, 1, 1, 256, 1, 1, 0,
+                                         vp(torch.cuda.current_stream().cuda_stream), a, None)
+    if rc != 0:
+        raise RuntimeError(f"{nome}: rc={rc}")
+
+
+def quant_akt(x2d):
+    """x2d [N, K] fp32/fp16, Zeilen dicht -> (int8 [N, K], Skalen [N] fp32)."""
+    n, k = x2d.shape
+    x8 = torch.empty(n, k, device=x2d.device, dtype=torch.int8)
+    sx = torch.empty(n, device=x2d.device, dtype=torch.float32)
+    nome = "w8_quant_f32" if x2d.dtype == torch.float32 else "w8_quant_f16"
+    _lancia(nome, n, [vp(x2d.data_ptr()), ctypes.c_int(k), ctypes.c_longlong(x2d.stride(0)), vp(x8.data_ptr()),
+                      vp(sx.data_ptr())])
+    return x8, sx
+
+
+def quant_gewicht(w):
+    """w [out, in] -> (int8 [out, in], Skalen [out] fp32), je Ausgangskanal."""
+    wf = w.detach().float()
+    sw = wf.abs().amax(dim=1).clamp(min=1e-12) / 127.0
+    w8 = torch.round(wf / sw[:, None]).clamp_(-127, 127).to(torch.int8).contiguous()
+    return w8, sw.contiguous()
+
+
+def linear_int8(x2d, w8, sw, bias=None):
+    """y [N, out] fp16 = (int8 x2d) @ w8^T, zurueckskaliert."""
+    _init()
+    n, k = x2d.shape
+    out = w8.shape[0]
+    x8, sx = quant_akt(x2d)
+    y32 = torch.empty(n, out, device=x2d.device, dtype=torch.int32)
+    rb, h = _k["rb"], _k["handle"]
+    assert rb.rocblas_set_stream(h, vp(torch.cuda.current_stream().cuda_stream)) == 0
+    eins, null = ctypes.c_int32(1), ctypes.c_int32(0)
+    st = rb.rocblas_gemm_ex(h, OP_T, OP_N, out, n, k, ctypes.byref(eins), vp(w8.data_ptr()), I8, k,
+                            vp(x8.data_ptr()), I8, k, ctypes.byref(null), vp(y32.data_ptr()), I32, out,
+                            vp(y32.data_ptr()), I32, out, I32, 0, 0, PACK_INT8X4)
+    if st != 0:
+        raise RuntimeError(f"rocblas_gemm_ex Status {st}")
+    y = torch.empty(n, out, device=x2d.device, dtype=torch.float16)
+    b = bias.detach().float().contiguous() if bias is not None else None
+    _lancia("w8_dequant", (n * out // 4 + 255) // 256,
+            [vp(y32.data_ptr()), vp(sx.data_ptr()), vp(sw.data_ptr()), vp(b.data_ptr()) if b is not None else vp(0),
+             ctypes.c_int(out), ctypes.c_longlong(n * out), vp(y.data_ptr())])
+    return y
+
+
+def _neues_forward(modul):
+    orig = modul.forward
+
+    def forward(x):
+        if (AKTIV and x.is_cuda and not torch.is_grad_enabled() and torch.is_autocast_enabled()
+                and torch.get_autocast_dtype("cuda") == torch.float16 and x.shape[-1] % 4 == 0
+                and modul.out_features % 4 == 0):
+            if not hasattr(modul, "_w8"):
+                modul._w8, modul._sw = quant_gewicht(modul.weight)
+            x2d = x.reshape(-1, x.shape[-1])
+            if x2d.dtype not in (torch.float32, torch.float16):
+                x2d = x2d.float()
+            if x2d.stride(-1) != 1 or x2d.stride(0) % 4 or x2d.data_ptr() % 16:
+                x2d = x2d.contiguous()
+            y = linear_int8(x2d, modul._w8, modul._sw, modul.bias)
+            return y.reshape(*x.shape[:-1], modul.out_features)
+        return orig(x)
+
+    return forward
+
+
+def gewichte_fp16(modell):
+    """Linear-Gewichte der Doppel-/Einzelbloecke in fp16 ablegen (spart ~7,7 GB). Nur fuer Praezision "mixed":
+    autocast fp16 wandelt sie dort ohnehin bei jedem Aufruf nach fp16 - Bilder pixelgleich (geprueft 29.11.2026,
+    api\\test_w8a8.py). Die int8-Gewichte muessen VORHER aus den fp32-Gewichten entstehen (einbauen)."""
+    n = 0
+    for name, m in modell.named_modules():
+        if isinstance(m, torch.nn.Linear) and (name.startswith("double_blocks.") or name.startswith("single_blocks.")):
+            if m.weight.dtype == torch.float32:
+                m.weight.data = m.weight.data.half()
+                n += 1
+    torch.cuda.empty_cache()
+    return n
+
+
+def einbauen(modell, vorab_quantisieren=True, danach_fp16=False):
+    """Alle nn.Linear der Doppel- und Einzelbloecke umstellbar machen (Schicht fuer Schicht quantisieren und, mit
+    danach_fp16, gleich auf fp16 umstellen - so bleibt die Speicherspitze klein). Liefert die Anzahl der Schichten."""
+    n = 0
+    for name, m in modell.named_modules():
+        if isinstance(m, torch.nn.Linear) and (name.startswith("double_blocks.") or name.startswith("single_blocks.")):
+            if not getattr(m, "_w8_eingebaut", False):
+                m.forward = _neues_forward(m)
+                m._w8_eingebaut = True
+                if vorab_quantisieren:
+                    with torch.no_grad():
+                        m._w8, m._sw = quant_gewicht(m.weight)
+                if danach_fp16 and m.weight.dtype == torch.float32:
+                    m.weight.data = m.weight.data.half()
+                n += 1
+    torch.cuda.empty_cache()
+    return n
+
+
+def _selbsttest():
+    import statistics
+    import time
+
+    torch.cuda.set_device(0)
+    flash_gfx906.pruefe_geraet(torch.device("cuda:0"))
+    g = torch.Generator(device="cpu").manual_seed(7)
+    print("W8A8-Selbsttest (Zufallsdaten, Ausreisser in 1 % der Eingangskanaele x8):")
+    for n, k, o in ((8704, 3072, 27648), (8704, 12288, 3072), (512, 3072, 9216)):
+        x = torch.randn(n, k, generator=g).cuda()
+        x[:, ::100] *= 8.0  # Ausreisser-Kanaele wie in Transformer-Aktivierungen
+        w = (torch.randn(o, k, generator=g) * 0.02).cuda()
+        ref = x @ w.T
+        with torch.autocast("cuda", dtype=torch.float16):
+            y16 = torch.nn.functional.linear(x, w).float()
+        w8, sw = quant_gewicht(w)
+        y8 = linear_int8(x, w8, sw).float()
+        cos = lambda a: torch.nn.functional.cosine_similarity(a.flatten(), ref.flatten(), dim=0).item()
+        rel = lambda a: ((a - ref).norm() / ref.norm()).item()
+        t = {}
+        for name, fn in (("fp16", lambda: torch.nn.functional.linear(x.half(), w.half())),
+                         ("int8", lambda: linear_int8(x, w8, sw))):
+            fn()
+            torch.cuda.synchronize()
+            z = []
+            for _ in range(10):
+                t0 = time.perf_counter()
+                fn()
+                torch.cuda.synchronize()
+                z.append(time.perf_counter() - t0)
+            t[name] = statistics.median(z) * 1000
+        print(f"  {n}x{k} -> {o}: rel. Fehler fp16 {rel(y16):.2e} / int8 {rel(y8):.2e}, Kosinus int8 {cos(y8):.6f}; "
+              f"Zeit fp16 {t['fp16']:.1f} ms (inkl. Umwandlung), int8 {t['int8']:.1f} ms (inkl. Quant./Rueckrechnung)")
+
+
+if __name__ == "__main__":
+    _selbsttest()

@@ -122,7 +122,18 @@ Body von `generate`:
   Softmax und P·V bleiben fp16). Attention 15 % schneller (85,9 → 73,1 ms je Aufruf bei 8.704 Token), ganzes
   Aktions-Sheet ~6 %, Lauf-Sheet 1024 ~3 %. Kosinus-Ähnlichkeit zur fp32-Attention ~0,99996, das Bild weicht also
   leicht ab. `turbo` steht dann in den PNG-Metadaten (`flash_kernel: v6+turbo-int8qk`) und im Cache-Schlüssel;
-  ohne `turbo` bleibt alles wie bisher. Auch in Job-Items möglich und in der GUI (Testbild, Häkchen „Turbo“).
+  ohne `turbo` bleibt alles wie bisher. Auch in Job-Items möglich und in der GUI (Testbild, Auswahl „Turbo“).
+- `"turbo": "voll"` (seit 29.11.2026): zusätzlich alle Linear-Schichten der Doppel-/Einzelblöcke als W8A8
+  (`scripts\w8a8.py`): Gewichte je Ausgangskanal int8 (beim Worker-Start aus den fp32-Gewichten), Aktivierungen je
+  Token dynamisch int8, GEMM direkt über rocBLAS (`rocblas_gemm_ex` i8×i8→i32, gepacktes int8x4, ~39,6 TOPS statt
+  ~18 TFLOPS fp16; ZLUDA selbst lehnt int8 ab). Testbild Aktions-Sheet: Entrauschen 237,7 → 173,7 s (−27 %), mit
+  dem Q·K-Turbo zusammen 160,1 s (−33 %); PSNR ~25 dB gegen normal (gleiche Komposition, Details anders).
+  Metadaten `flash_kernel: v6+turbo-int8qk+w8a8`. Nur bei `precision` `"mixed"`; abschaltbar mit `"w8a8": false`.
+  `status.turbo_modes` nennt die verfügbaren Stufen.
+- **Linear-Gewichte fp16** (seit 29.11.2026, immer bei `"mixed"`): Die Gewichte der Doppel-/Einzelblöcke liegen
+  in fp16 statt fp32. autocast wandelt sie dort ohnehin bei jedem Aufruf nach fp16, die Bilder sind pixelgleich
+  (geprüft mit `api\test_w8a8.py`). Spart ~7,7 GB je Karte; zusammen mit den int8-Gewichten (~3,9 GB) bleibt mehr
+  frei als vorher.
 
 - `prompts` / `seeds` als Listen: ein Bild je Paar (eine Liste darf auch Länge 1 haben). Mit zwei Workern
   werden die Bilder eines Aufrufs parallel gerechnet.
