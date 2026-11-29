@@ -123,13 +123,17 @@ Body von `generate`:
   Aktions-Sheet ~6 %, Lauf-Sheet 1024 ~3 %. Kosinus-Ähnlichkeit zur fp32-Attention ~0,99996, das Bild weicht also
   leicht ab. `turbo` steht dann in den PNG-Metadaten (`flash_kernel: v6+turbo-int8qk`) und im Cache-Schlüssel;
   ohne `turbo` bleibt alles wie bisher. Auch in Job-Items möglich und in der GUI (Testbild, Auswahl „Turbo“).
-- `"turbo": "voll"` (seit 29.11.2026): zusätzlich alle Linear-Schichten der Doppel-/Einzelblöcke als W8A8
+- `"turbo": "w8a8"` (seit 29.11.2026): nur die Linear-Schichten in int8 (wie unten), Attention normal fp16.
+  Testbild Aktions-Sheet: Entrauschen 237,7 → 173,7 s (−27 %), PSNR 26,2 dB gegen normal; im Bild stimmiger als
+  `"voll"` (dort fehlte bei einem Testbild einem Zauberer in einem Frame der halbe Arm). Metadaten
+  `flash_kernel: v6+w8a8`. **Empfohlene Turbo-Stufe für Schnelldurchsichten.**
+- `"turbo": "voll"`: W8A8 und int8-Q·Kᵀ zusammen. Alle Linear-Schichten der Doppel-/Einzelblöcke als W8A8
   (`scripts\w8a8.py`): Gewichte je Ausgangskanal int8 (beim Worker-Start aus den fp32-Gewichten), Aktivierungen je
   Token dynamisch int8, GEMM direkt über rocBLAS (`rocblas_gemm_ex` i8×i8→i32, gepacktes int8x4, ~39,6 TOPS statt
   ~18 TFLOPS fp16; ZLUDA selbst lehnt int8 ab). Testbild Aktions-Sheet: Entrauschen 237,7 → 173,7 s (−27 %), mit
   dem Q·K-Turbo zusammen 160,1 s (−33 %); PSNR ~25 dB gegen normal (gleiche Komposition, Details anders).
-  Metadaten `flash_kernel: v6+turbo-int8qk+w8a8`. Nur bei `precision` `"mixed"`; abschaltbar mit `"w8a8": false`.
-  `status.turbo_modes` nennt die verfügbaren Stufen.
+  Metadaten `flash_kernel: v6+turbo-int8qk+w8a8`. W8A8 nur bei `precision` `"mixed"`; abschaltbar mit
+  `"w8a8": false`. `status.turbo_modes` nennt die verfügbaren Stufen (`[true, "w8a8", "voll"]`).
 - **Linear-Gewichte fp16** (seit 29.11.2026, immer bei `"mixed"`): Die Gewichte der Doppel-/Einzelblöcke liegen
   in fp16 statt fp32. autocast wandelt sie dort ohnehin bei jedem Aufruf nach fp16, die Bilder sind pixelgleich
   (geprüft mit `api\test_w8a8.py`). Spart ~7,7 GB je Karte; zusammen mit den int8-Gewichten (~3,9 GB) bleibt mehr

@@ -300,12 +300,15 @@ def baue_tasks(body, job_id):
     negativ = d["negative_prompt"] if negativ is None else str(negativ)
     # Turbomodus (optional, je Aufruf): Attention mit int8-Q·K^T (scripts\flash_turbo.py), ~6 % schneller beim
     # Aktions-Sheet, Bilder weichen leicht ab. Standard aus; steht nur bei true in params (Schluessel bleibt sonst gleich).
-    # Stufe "voll" (seit 29.11.2026): zusaetzlich Linear-Schichten in int8 (W8A8, scripts\w8a8.py), ~27-33 % schneller,
-    # Bilder weichen deutlicher ab (PSNR ~25 dB gegen normal).
+    # Stufen (seit 29.11.2026): true = int8-Q·K^T; "w8a8" = Linear-Schichten in int8 (scripts\w8a8.py, -27 %,
+    # PSNR ~26 dB gegen normal); "voll" = beides (-33 %, PSNR ~25 dB, Ausreisser wie fehlende Gliedmassen moeglich).
     turbo = body.get("turbo")
     turbo = d.get("turbo", False) if turbo is None else turbo
-    if isinstance(turbo, str) and turbo.strip().lower() in ("voll", "full", "2", "w8a8"):
+    stufe = turbo.strip().lower() if isinstance(turbo, str) else None
+    if stufe in ("voll", "full", "2"):
         turbo = "voll"
+    elif stufe in ("w8a8", "linear", "int8-linear"):
+        turbo = "w8a8"
     else:
         turbo = turbo in (True, 1, "1", "true", "True", "qk")
 
@@ -336,7 +339,7 @@ def baue_tasks(body, job_id):
             "ref_sha256": [s for _, s in refs],
         }
         if turbo:
-            params["turbo"] = turbo  # True (Q·K int8) oder "voll" (zusaetzlich W8A8)
+            params["turbo"] = turbo  # True (Q·K int8), "w8a8" (Linear int8) oder "voll" (beides)
         schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
                        "precision": CFG["precision"], "model": CFG["model"]["dit"]}
         key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
@@ -754,8 +757,8 @@ async def status():
         "workflows": ["create", "reference"],
         "supports_reference_images": True,
         "supports_img2img": False,
-        "supports_turbo": True,  # optional je Aufruf: "turbo": true (int8-Q·K^T) oder "voll" (+ W8A8-Linear)
-        "turbo_modes": [True, "voll"] if CFG["precision"] == "mixed" and CFG.get("w8a8", True) else [True],
+        "supports_turbo": True,  # optional je Aufruf: "turbo": true (int8-Q·K^T), "w8a8" (Linear int8), "voll" (beides)
+        "turbo_modes": [True, "w8a8", "voll"] if CFG["precision"] == "mixed" and CFG.get("w8a8", True) else [True],
         "default_steps": CFG["defaults"]["steps"],
         "default_guidance": CFG["defaults"]["guidance"],
         "workers": [{"id": wid, "state": w.get("state"), "gpu_index": w.get("gpu_index"), **w.get("info", {}),

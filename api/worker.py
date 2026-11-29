@@ -302,9 +302,11 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
             raise Abbruch()
 
     fortschritt(0, t["steps"], "prepare")
-    # je Auftrag: Turbo true = int8-Q·K^T (scripts\flash_turbo.py); "voll" = zusaetzlich W8A8-Linear (scripts\w8a8.py)
-    flash_gfx906.TURBO = bool(t.get("turbo"))
-    w8a8.AKTIV = t.get("turbo") == "voll"
+    # je Auftrag: Turbo true = int8-Q·K^T (scripts\flash_turbo.py); "w8a8" = Linear-Schichten int8 (scripts\w8a8.py);
+    # "voll" = beides
+    stufe = t.get("turbo")
+    flash_gfx906.TURBO = stufe is True or stufe == "voll"
+    w8a8.AKTIV = stufe in ("w8a8", "voll")
     schalter.setze(t["loras"])
     zeiten["lora_s"] = round(time.time() - t_start, 2)
 
@@ -408,8 +410,9 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
 
     meta = dict(t["meta"])
     meta.update({"duration_s": zeiten["total_s"], "timings": zeiten, "gpu_worker": srv.wid, "precision": praezision,
-                 "flash_kernel": os.environ.get("FT_FLASH_AVANTI128", "alt") + ("+turbo-int8qk" if t.get("turbo") else "")
-                 + ("+w8a8" if t.get("turbo") == "voll" and praezision == "mixed" else "")})
+                 "flash_kernel": os.environ.get("FT_FLASH_AVANTI128", "alt")
+                 + ("+turbo-int8qk" if t.get("turbo") is True or t.get("turbo") == "voll" else "")
+                 + ("+w8a8" if t.get("turbo") in ("w8a8", "voll") and praezision == "mixed" else "")})
     png = PngImagePlugin.PngInfo()
     text = json.dumps(meta, ensure_ascii=False)
     png.add_text("unsloth", text)
