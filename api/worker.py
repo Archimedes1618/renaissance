@@ -256,6 +256,50 @@ def negativ_prompt(t):
     return "" if n is None else n
 
 
+def vae_kacheln(ae, latent, device, kachel=64, rand=16):
+    """VAE-Decode in ueberlappenden Kacheln (Notfallweg fuer grosse Bilder, z. B. 2048 px: am Stueck braeuchte der
+    Decoder ~36 GB). latent [1, 128, H, W] gepackt, eine Zelle = 16 px. Kacheln von hoechstens `kachel` Zellen
+    (64 = 1024 px, passt sicher), Ueberlappung mindestens `rand` Zellen, dort linear ueberblendet. Liefert
+    (Bild [3, 16H, 16W] float auf der CPU, Anzahl Kacheln)."""
+    _, _, hz, bz = latent.shape
+
+    def starts(n):
+        if n <= kachel:
+            return [0], n
+        anz = -(-(n - rand) // (kachel - rand))
+        return [round(i * (n - kachel) / (anz - 1)) for i in range(anz)], kachel
+
+    ys, kh = starts(hz)
+    xs, kb = starts(bz)
+    aus = torch.zeros(3, hz * 16, bz * 16)
+    summe = torch.zeros(1, hz * 16, bz * 16)
+
+    def rampe(laenge, vorn, hinten, ueb_vorn, ueb_hinten):
+        r = torch.ones(laenge)
+        if vorn:
+            n = ueb_vorn * 16
+            r[:n] = (torch.arange(n) + 0.5) / n
+        if hinten:
+            n = ueb_hinten * 16
+            r[laenge - n:] = torch.minimum(r[laenge - n:], ((torch.arange(n) + 0.5) / n).flip(0))
+        return r
+
+    for i, y in enumerate(ys):
+        for j, x in enumerate(xs):
+            with torch.no_grad():
+                px = ae.decode(latent[:, :, y:y + kh, x:x + kb].to(device, ae.dtype))[0].float().cpu()
+            ry = rampe(kh * 16, i > 0, i < len(ys) - 1, (ys[i - 1] + kh - y) if i > 0 else 0,
+                       (y + kh - ys[i + 1]) if i < len(ys) - 1 else 0)
+            rx = rampe(kb * 16, j > 0, j < len(xs) - 1, (xs[j - 1] + kb - x) if j > 0 else 0,
+                       (x + kb - xs[j + 1]) if j < len(xs) - 1 else 0)
+            m = ry[:, None] * rx[None, :]
+            aus[:, y * 16:(y + kh) * 16, x * 16:(x + kb) * 16] += px * m
+            summe[:, y * 16:(y + kh) * 16, x * 16:(x + kb) * 16] += m
+            del px
+            torch.cuda.empty_cache()
+    return aus / summe, len(ys) * len(xs)
+
+
 def erzeuge_mit_reserve(t, srv, schalter, kodiere, ae, modell, info, device, praezision):
     """Wie erzeuge(). Reicht der Grafikspeicher nicht (z. B. fp32 mit Referenzbild bei 1024 px), wird der Auftrag
     einmal mit ausgelagertem Text-Encoder (~8 GB) wiederholt. Die Prompts sind dann schon kodiert (Text-Cache),
@@ -392,14 +436,27 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
         if verschoben:
             te.to("cpu")
         torch.cuda.empty_cache()
+        kacheln = 0
         try:
-            with torch.no_grad():
-                pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
+            try:
+                with torch.no_grad():
+                    pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
+            except torch.cuda.OutOfMemoryError:
+                pass  # Kachelweg ausserhalb des except-Blocks (Traceback haelt sonst die Zwischenwerte)
+            if pixel is None:
+                # Bild zu gross fuer einen Decode am Stueck (z. B. 2048 px): in ueberlappenden 1024er-Kacheln
+                gc.collect()
+                torch.cuda.empty_cache()
+                pixel, kacheln = vae_kacheln(ae, latent, device)
+                zeiten["vae_tiles"] = kacheln
         finally:
             if verschoben:
                 te.to(device)
+            ergebnis = "ok" if pixel is not None else "gescheitert"
+            if kacheln:
+                ergebnis = f"in {kacheln} Kacheln dekodiert"
             log(f"Speicher knapp beim Dekodieren - {weg} LoRA(s) aus dem Cache entfernt, Text-Encoder ausgelagert, "
-                f"zweiter Versuch {'ok' if pixel is not None else 'gescheitert'} ({time.time() - t_te:.1f} s)")
+                f"zweiter Versuch {ergebnis} ({time.time() - t_te:.1f} s)")
     if not torch.isfinite(pixel).all():
         raise RuntimeError("Bild enthaelt NaN/Inf (Ueberlauf?)")
     pixel = ((pixel + 1) / 2).clamp(0, 1)

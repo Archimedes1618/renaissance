@@ -1055,8 +1055,9 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.test_lora.addItem("(ohne LoRA)")
         f.addRow("LoRA", self.test_lora)
         self.test_groesse = QtWidgets.QComboBox()
-        for s in (512, 1024):
+        for s in (16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048):
             self.test_groesse.addItem(f"{s} × {s}", s)
+        self.test_groesse.setCurrentIndex(self.test_groesse.findData(512))
         f.addRow("Größe", self.test_groesse)
         self.test_seed = QtWidgets.QSpinBox()
         self.test_seed.setRange(0, 2**31 - 1)
@@ -1128,7 +1129,8 @@ class Hauptfenster(QtWidgets.QMainWindow):
                 self.test_info.setText(f"Referenzbild nicht lesbar: {e}")
                 return
         self.b_test.setEnabled(False)
-        self.test_info.setText("Wird erzeugt … (512 px ~45 s, 1024 px ~2,5 min, mit Referenz ~5 min)")
+        self.test_info.setText("Wird erzeugt … (512 px ~45 s, 1024 px ~2,5 min, mit Referenz ~5 min, "
+                               "2048 px deutlich länger)")
         t0 = time.time()
 
         def lauf():

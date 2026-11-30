@@ -289,7 +289,7 @@ def baue_tasks(body, job_id):
             raise HTTPException(400, f"{name} ausserhalb {lo}..{hi}")
         return wert
 
-    breite, hoehe = zahl("width", int, 256, 2048), zahl("height", int, 256, 2048)
+    breite, hoehe = zahl("width", int, 16, 2048), zahl("height", int, 16, 2048)  # 16 px = ein Latent-Token
     if breite % 16 or hoehe % 16:
         raise HTTPException(400, "width und height muessen Vielfache von 16 sein")
     schritte = zahl("steps", int, 1, 100)

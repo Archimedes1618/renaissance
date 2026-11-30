@@ -66,6 +66,9 @@ Nach Änderungen den Server neu starten.
   1. Speichermangel beim Dekodieren → nicht aktive LoRAs verwerfen, Text-Encoder kurz in den RAM, zweiter Versuch.
   2. Speichermangel im Auftrag (z. B. fp32 mit Referenzbild bei 1024 px) → Auftrag einmal mit ausgelagertem
      Text-Encoder wiederholen. Danach kommt der Text-Encoder zurück auf die Karte.
+  3. (seit 30.11.2026) Reicht auch Weg 1 nicht (große Bilder, 2048 px bräuchte am Stück ~36 GB) → VAE-Decode in
+     überlappenden 1024er-Kacheln, linear überblendet. Nur dieser Weg ändert das Bild leicht (der Decoder sieht je
+     Kachel nur seinen Ausschnitt); Bilder, die am Stück passen, bleiben unverändert. Metadaten: `timings.vae_tiles`.
   Im Log steht dann „Speicher reicht nicht …“ bzw. „Speicher knapp beim Dekodieren …“.
 - Jeder Worker belegt ~26,5 GB Windows-Commit. Bei zwei Workern braucht die Auslagerungsdatei Reserve
   (eingestellt: 96 GB fest auf C:). Sonst stürzt der zweite Worker beim Laden in `amdhip64.dll` ab.
@@ -116,6 +119,8 @@ Body von `generate`:
  "init_image": "data:image/png;base64,...",
  "negative_prompt": "", "skip_existing": false, "turbo": false}
 ```
+
+- `width`/`height`: 16 bis 2048, Vielfache von 16 (seit 30.11.2026; vorher ab 256). 16 px = ein Latent-Token.
 
 - `turbo` (optional, Standard `false`, seit 29.11.2026): Attention mit int8-Q·Kᵀ im Stil von SageAttention
   (`scripts\flash_turbo.py`: K um den Sequenz-Mittelwert verschoben, Q und K je Token auf int8, `v_dot4_i32_i8`;
