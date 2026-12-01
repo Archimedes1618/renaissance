@@ -1054,11 +1054,22 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.test_lora = QtWidgets.QComboBox()
         self.test_lora.addItem("(ohne LoRA)")
         f.addRow("LoRA", self.test_lora)
+        self.test_format = QtWidgets.QComboBox()
+        for name, (a, b) in (("1:1 quadratisch", (1, 1)), ("4:3 quer", (4, 3)), ("3:4 hoch", (3, 4)),
+                             ("3:2 quer", (3, 2)), ("2:3 hoch", (2, 3)), ("16:9 Breitbild", (16, 9)),
+                             ("9:16 hoch", (9, 16)), ("21:9 Kino", (21, 9))):
+            self.test_format.addItem(name, (a, b))
+        f.addRow("Format", self.test_format)
         self.test_groesse = QtWidgets.QComboBox()
-        for s in (16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048):
-            self.test_groesse.addItem(f"{s} × {s}", s)
+        for s in (16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 2048):
+            self.test_groesse.addItem(f"{s} px", s)
         self.test_groesse.setCurrentIndex(self.test_groesse.findData(512))
-        f.addRow("Größe", self.test_groesse)
+        f.addRow("Lange Seite", self.test_groesse)
+        self.test_masse = QtWidgets.QLabel()
+        f.addRow("Bild", self.test_masse)
+        self.test_format.currentIndexChanged.connect(self._test_masse_zeigen)
+        self.test_groesse.currentIndexChanged.connect(self._test_masse_zeigen)
+        self._test_masse_zeigen()
         self.test_seed = QtWidgets.QSpinBox()
         self.test_seed.setRange(0, 2**31 - 1)
         self.test_seed.setValue(11)
@@ -1109,13 +1120,24 @@ class Hauptfenster(QtWidgets.QMainWindow):
         if p:
             self.test_ref.setText(p)
 
+    def _test_masse(self):
+        """Breite und Hoehe aus Format und langer Seite, kurze Seite auf ein Vielfaches von 16 gerundet."""
+        a, b = self.test_format.currentData()
+        lang = self.test_groesse.currentData()
+        kurz = max(16, round(lang * min(a, b) / max(a, b) / 16) * 16)
+        return (lang, kurz) if a >= b else (kurz, lang)
+
+    def _test_masse_zeigen(self, *_):
+        b, h = self._test_masse()
+        self.test_masse.setText(f"{b} × {h} px")
+
     def _test_erzeugen(self):
         if not self.letzte.get("health"):
             self.test_info.setText("Server läuft nicht.")
             return
-        groesse = self.test_groesse.currentData()
-        body = {"prompt": self.test_prompt.toPlainText().strip(), "seed": self.test_seed.value(), "width": groesse,
-                "height": groesse, "steps": self.test_steps.value(), "guidance": round(self.test_guidance.value(), 2)}
+        breite, hoehe = self._test_masse()
+        body = {"prompt": self.test_prompt.toPlainText().strip(), "seed": self.test_seed.value(), "width": breite,
+                "height": hoehe, "steps": self.test_steps.value(), "guidance": round(self.test_guidance.value(), 2)}
         if self.test_turbo.currentData() is not None:
             body["turbo"] = self.test_turbo.currentData()
         if self.test_lora.currentIndex() > 0:
