@@ -225,14 +225,23 @@ Python (Testclient): `python C:\flux-train\api\test_api.py status|lauf|gleich|ak
 
 ## Messwerte (MI50, mixed, Flash-Attention, 20 Schritte, Guidance 5)
 
-| Auftrag | eine Karte | Durchsatz mit beiden Karten |
-|---|---|---|
-| Lauf-Sheet 512 px (Text-zu-Bild) | 42 s (erstes Bild 52 s: Text-Encoder, LoRA laden) | ~24 s je Bild |
-| Lauf-Sheet 1024 px (Text-zu-Bild) | 148 s (128 s Entrauschen, 6,4 s/Schritt) | ~74 s je Bild |
-| Aktions-Sheet 1024 px mit Referenzbild | 286 s (13,9 s/Schritt, doppelte Sequenzlänge) | ~143 s je Bild |
+Stand 01.12.2026 (Flash v6, VAE fp16, rocBLAS ohne Atomics; `test_vae_vergleich.py`, `test_turbo_zeiten.py`),
+Gesamtzeit je Bild auf einer Karte. Mit beiden Karten halbiert sich die Zeit je Bild im Durchsatz.
 
-Zum Vergleich: Studio laut Übergabe ~6 min je 1024er-Bild. Das erste 1024er-Bild nach dem Start dekodiert
-langsamer (ZLUDA kompiliert Kernel, ~18 statt ~6 s).
+| Auftrag | ohne Turbo | `"turbo": "w8a8"` | `"turbo": "voll"` |
+|---|---|---|---|
+| Lauf-Sheet 1024 px | 118 s (Entrauschen 117 s, 5,8 s/Schritt) | 73 s (72 s, 3,6 s/Schritt) | 71 s (70 s) |
+| Lauf-Sheet 1536 px | 305 s (302 s) | 204 s (201 s) | 189 s (186 s) |
+| Lauf-Sheet 2048 px | 651 s (644 s) | 503 s (495 s) | 451 s (444 s) |
+| Aktions-Sheet 1024 px mit Referenzbild | 237 s (235 s, 11,8 s/Schritt) | 176 s (173 s) | 161 s (158 s) |
+
+Zum Vergleich mit dem Stand 30.11.2026 (ohne Turbo, VAE fp32 mit Notfallweg bzw. Kacheln): 127 / 327 / 684 / 246 s.
+W8A8 + neuer VAE spart damit 42 / 38 / 26 / 29 %, „voll“ 44 / 42 / 34 / 35 %. W8A8 wirkt bei kleinen Bildern am
+stärksten (Linear-Anteil hoch); „voll“ lohnt vor allem ab 1536 px, wo die Attention mehr Anteil hat.
+
+Ältere Werte (28.11.2026, Flash-Kernel „alt“, VAE fp32): Lauf-Sheet 512 px 42 s, 1024 px 148 s, Aktions-Sheet 286 s.
+Zum Vergleich: Studio laut Übergabe ~6 min je 1024er-Bild. Das erste Bild nach dem Start dauert etwas länger
+(ZLUDA kompiliert Kernel, Text-Encoder und LoRA werden geladen).
 
 - Gleicher Seed und gleiche Einstellungen ergeben pixelgleiche Bilder, auch zwischen den beiden Karten (geprüft).
   Eine Checkpoint-Reihe darf also auf beide Karten verteilt werden. Mit Studio/CUDA sind die Bilder nicht
@@ -266,6 +275,7 @@ langsamer (ZLUDA kompiliert Kernel, ~18 statt ~6 s).
 | `test_endpunkte.py` | Schlüssel, Ablehnungen, Upload/Löschen, Jobs, Abbruch/Fortsetzen (24 Prüfungen) |
 | `test_studio_client.py [http://host:8888]` | der echte APG-Client gegen den Server (11 Prüfungen) |
 | `test_vae_vergleich.py [--groessen ...] [--seeds ...] [--fp32]` | VAE vorher (`alt`) / nachher (`fp16`) über den Server: Lauf-Sheets 1024–2048 px und Aktions-Sheet, Differenzbilder, PSNR |
+| `test_turbo_zeiten.py` | Zeiten mit `"turbo": "w8a8"` und `"voll"` (beide Karten gleichzeitig) für Lauf-Sheets 1024–2048 px und Aktions-Sheet |
 | `test_reproduzierbar.py [--vae fp16]` | je zwei identische Aufträge gleichzeitig (beide Karten), Aktions- und Lauf-Sheet, Pixelvergleich |
 | `test_determinismus.py`, `test_determinismus_ref.py`, `test_atomics_tempo.py` | bitweise Reproduzierbarkeit von DiT-GEMMs, Flash-Kernel, VAE-Kodieren/-Dekodieren; Tempo mit/ohne rocBLAS-Atomics (freie Karte oder neben untätigem Worker) |
 | `test_vae_schnell.py`, `test_vae_streifen.py`, `test_vae_dtype.py`, `test_alloc_probe.py` | VAE-Modi direkt auf einer freien Karte (`scripts\profil_schritt.ps1 -Karte 1 -Praezision fp32 -Skript ..\api\<skript>`); Allokationsgrenze des Treibers |
