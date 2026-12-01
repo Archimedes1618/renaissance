@@ -2,7 +2,7 @@
 Aufruf: python test_api.py <test> [server]
   status   - Status und LoRA-Liste
   lauf     - Lauf-Sheet (Text-zu-Bild) mit dem S32-512-Checkpoint, Seed 11, 512 px
-  aktion   - Aktions-Sheet: Referenzbild (letztes Lauf-Bild) + APG_Actionsheet_v1_000000500, 1024 px
+  aktion   - Aktions-Sheet: Referenzbild (letztes Lauf-Bild) + APG_Actionsheet_v1__APG_Actionsheet_v1_000000500, 1024 px
   gleich   - Reproduzierbarkeit: lauf zweimal, Pixelvergleich
 """
 import base64
@@ -72,5 +72,5 @@ elif test == "aktion":
     with open(ref, "rb") as f:
         init = "data:image/png;base64," + base64.b64encode(f.read()).decode()
     body = {"prompt": AKTION, "seed": 11, "width": 1024, "height": 1024, "steps": 20, "guidance": 5.0,
-            "loras": [{"id": "APG_Actionsheet_v1_000000500", "weight": 1.0}], "init_image": init}
+            "loras": [{"id": "APG_Actionsheet_v1__APG_Actionsheet_v1_000000500", "weight": 1.0}], "init_image": init}
     erzeuge(body, "aktion")

@@ -28,6 +28,7 @@ from PIL import Image, PngImagePlugin
 from safetensors.torch import load_file
 
 from musubi_tuner.flux_2 import flux2_utils
+import vae_schnell  # VAE: fp16-Decoder, Shift-Faltung, Attention in Bloecken (Modus je Auftrag)
 import flash_gfx906  # Turbo-Schalter je Auftrag (flash_gfx906.TURBO)
 import w8a8  # Turbo "voll": Linear-Schichten in int8 (w8a8.AKTIV)
 import lora_formate
@@ -35,6 +36,25 @@ import lora_formate
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def rocblas_ohne_atomics():
+    """rocBLAS darf standardmaessig GEMM-Kernel mit atomarer Teilsummen-Addition waehlen; deren Summationsreihenfolge
+    schwankt von Lauf zu Lauf. Gesehen 01.12.2026 bei der Shift-Faltung des VAE (kleines K, sehr grosses N): Kodieren
+    des Referenzbilds um ~2e-6 verschieden, nach bf16 andere Referenz-Tokens -> Aktions-Sheets nicht reproduzierbar
+    (~40 dB). ZLUDA reicht cublasSetAtomicsMode nicht durch, das cuBLAS-Handle von PyTorch ist aber ein rocBLAS-Handle.
+    Kostet nichts beim DiT, 2-5 % bei der Shift-Faltung (api\\test_atomics_tempo.py, test_determinismus_ref.py)."""
+    import ctypes
+
+    rb = ctypes.CDLL(os.path.join(os.environ.get("HIP_PATH", r"C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7"),
+                                  "bin", "rocblas.dll"))
+    h = ctypes.c_void_p(torch.cuda.current_blas_handle())
+    modus = ctypes.c_int(-1)
+    st = rb.rocblas_set_atomics_mode(h, ctypes.c_int(0))  # 0 = rocblas_atomics_not_allowed
+    rb.rocblas_get_atomics_mode(h, ctypes.byref(modus))
+    if st != 0 or modus.value != 0:
+        raise RuntimeError(f"rocblas_set_atomics_mode: Status {st}, Modus {modus.value}")
+    log("rocBLAS: Atomics aus (GEMMs bitweise reproduzierbar)")
 
 
 class Server:
@@ -150,6 +170,7 @@ def main():
     from flash_gfx906 import pruefe_geraet
 
     bus = pruefe_geraet(device)
+    rocblas_ohne_atomics()
     name = torch.cuda.get_device_name(device)
     log(f"Worker {a.wid}: {name}, PCI-Bus {bus}, Praezision {praezision}, "
         f"VRAM-Grenze fuer PyTorch {vram_grenze / 2**30:.1f} von {vram_gesamt / 2**30:.1f} GiB, "
@@ -162,6 +183,7 @@ def main():
     text_embedder.eval()
     ae = flux2_utils.load_ae(m["vae"], dtype=torch.float32, device=device, disable_mmap=True)
     ae.eval()
+    ae = vae_schnell.Vae(ae)  # fp32 + fp16-Decoder, Shift-Faltung, Attention in Bloecken (api\vae_schnell.py)
     dit_dtype = torch.float32  # mixed und fp32: Gewichte fp32 (mixed rechnet die Matmuls per Autocast in fp16)
     modell = flux2_utils.load_flow_model(device, info, m["dit"], "torch", False, device, dit_dtype)
     modell.to(device).eval().requires_grad_(False)
@@ -361,7 +383,13 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     zeiten["text_s"] = round(time.time() - t0, 2)
     fortschritt(0, t["steps"], "reference" if t.get("ref_images") else "denoise")
 
-    # Referenzbilder (FLUX.2-Edit / ai-toolkit control_path): eigene Latent-Sequenz, kein img2img
+    # VAE-Modus je Auftrag (api\vae_schnell.py): "fp16" (Standard), "fp32" oder "alt" (Verhalten bis 30.11.2026)
+    vae_modus = t.get("vae") or vae_schnell.STANDARD
+    vae_schnell.setze(vae_modus)
+    zeiten["vae"] = vae_modus
+
+    # Referenzbilder (FLUX.2-Edit / ai-toolkit control_path): eigene Latent-Sequenz, kein img2img.
+    # Kodiert wird immer in fp32; ausser bei "alt" mit Shift-Faltung (gleiche Rechnung, ohne 16-GiB-Grenze)
     t0 = time.time()
     ref_tokens = ref_ids = None
     if t.get("ref_images"):
@@ -370,7 +398,7 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
         with torch.no_grad():
             for pfad in t["ref_images"]:
                 bild, _, _ = flux2_utils.preprocess_control_image(pfad, grenze)
-                latents.append(ae.encode(bild.to(device, dtype=ae.dtype))[0].to(torch.bfloat16).cpu())
+                latents.append(ae.ae32.encode(bild.to(device, dtype=torch.float32))[0].to(torch.bfloat16).cpu())
         ref_tokens, ref_ids = flux2_utils.pack_control_latent(latents)
         ref_tokens = ref_tokens.to(device, dtype=torch.float32)
         ref_ids = ref_ids.to(device)
@@ -415,16 +443,29 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     latent = torch.cat(flux2_utils.scatter_ids(x, x_ids)).squeeze(2)
     if latent.ndim == 3:
         latent = latent.unsqueeze(0)
-    # Der VAE-Decoder braucht bei 1024 px kurzzeitig ~9 GB am Stueck (Faltung mit 256 Kanaelen bei voller Aufloesung).
-    # Liegen zwei grosse LoRAs im Cache, reicht das sonst nicht (gesehen 28.11.2026). Erst freigegebenen Speicher
-    # zurueckholen; scheitert es trotzdem, die nicht aktiven LoRAs verwerfen und noch einmal dekodieren.
+    # Modus "alt": Der Decoder braucht bei 1024 px kurzzeitig ~9 GB am Stueck (im2col der Faltung mit 256 Kanaelen bei
+    # voller Aufloesung). Liegen zwei grosse LoRAs im Cache, reicht das sonst nicht (gesehen 28.11.2026). Mit der
+    # Shift-Faltung ("fp16"/"fp32") sind es 2 bzw. 4 GB, 2048 px am Stueck 8 bzw. 16 GB. Die Notfallwege bleiben.
+    ae_dec = ae.fuer(vae_modus)
+
+    def dekodieren(a):
+        try:
+            with torch.no_grad():
+                return a.decode(latent.to(device, a.dtype))[0].float().cpu()
+        except torch.cuda.OutOfMemoryError:
+            return None  # naechster Versuch ausserhalb des except-Blocks (Traceback haelt sonst Zwischenwerte)
+
     torch.cuda.empty_cache()
-    pixel = None
-    try:
-        with torch.no_grad():
-            pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
-    except torch.cuda.OutOfMemoryError:
-        pass  # zweiter Versuch ausserhalb des except-Blocks: der Traceback haelt sonst die Zwischenwerte im Speicher
+    pixel = dekodieren(ae_dec)
+    if pixel is not None and ae_dec is ae.ae16 and not torch.isfinite(pixel).all():
+        # fp16 kann bei einzelnen Bildern ueberlaufen: dann einmal in fp32 (gleiche Rechnung wie Modus "fp32")
+        log("VAE fp16: NaN/Inf im Bild - dekodiere in fp32 nach")
+        zeiten["vae"] = "fp32 (Rueckfall von fp16)"
+        ae_dec = ae.ae32
+        pixel = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        pixel = dekodieren(ae_dec)
     if pixel is None:
         # Notfallweg: nicht aktive LoRAs verwerfen und den Text-Encoder (~8 GB, wird hier nicht gebraucht) kurz in den
         # Arbeitsspeicher schieben. Gleiche Rechnung, also pixelgleiches Bild; kostet nur ein paar Sekunden.
@@ -438,16 +479,13 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
         torch.cuda.empty_cache()
         kacheln = 0
         try:
-            try:
-                with torch.no_grad():
-                    pixel = ae.decode(latent.to(device, ae.dtype))[0].float().cpu()
-            except torch.cuda.OutOfMemoryError:
-                pass  # Kachelweg ausserhalb des except-Blocks (Traceback haelt sonst die Zwischenwerte)
+            pixel = dekodieren(ae_dec)
             if pixel is None:
-                # Bild zu gross fuer einen Decode am Stueck (z. B. 2048 px): in ueberlappenden 1024er-Kacheln
+                # Bild zu gross fuer einen Decode am Stueck (Modus "alt" ab ~1536 px): in ueberlappenden 1024er-
+                # Kacheln. Achtung: GroupNorm/Attention sehen dann nur die Kachel -> leicht andere Farben.
                 gc.collect()
                 torch.cuda.empty_cache()
-                pixel, kacheln = vae_kacheln(ae, latent, device)
+                pixel, kacheln = vae_kacheln(ae_dec, latent, device)
                 zeiten["vae_tiles"] = kacheln
         finally:
             if verschoben:
@@ -467,6 +505,7 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
 
     meta = dict(t["meta"])
     meta.update({"duration_s": zeiten["total_s"], "timings": zeiten, "gpu_worker": srv.wid, "precision": praezision,
+                 "vae_decode": zeiten["vae"],
                  "flash_kernel": os.environ.get("FT_FLASH_AVANTI128", "alt")
                  + ("+turbo-int8qk" if t.get("turbo") is True or t.get("turbo") == "voll" else "")
                  + ("+w8a8" if t.get("turbo") in ("w8a8", "voll") and praezision == "mixed" else "")})

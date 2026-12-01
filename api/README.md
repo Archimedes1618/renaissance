@@ -60,15 +60,24 @@ Nach Änderungen den Server neu starten.
 
 ### Grafikspeicher (seit 28.11.2026)
 
-- Der VAE-Decoder braucht bei 1024 px kurz ~9 GB am Stück. Damit freier Speicher nicht zerstückelt wird, starten die
-  Worker mit `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512`. Das betrifft nur die Speicherverwaltung, nicht die Rechnung.
+- Damit freier Speicher nicht zerstückelt wird, starten die Worker mit
+  `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512`. Das betrifft nur die Speicherverwaltung, nicht die Rechnung.
+- **VAE (seit 01.12.2026, `vae_schnell.py`):** Unter ZLUDA gibt es kein cuDNN; PyTorch faltet dann mit im2col
+  (`Cin·9·H·W` Werte am Stück). Das waren bei 1024 px ~9 GB, bei 2048 px 36 GB (fp32) – und der HIP-Treiber
+  erlaubt unter Windows **höchstens 16 GiB je Allokation** (auch `hipMalloc` direkt, `test_alloc_probe.py`).
+  Deshalb rechnet der Worker große 3×3-Faltungen als 9 GEMMs direkt auf der Eingabe („Shift-Faltung“, kein im2col)
+  und die Attention im Mittelblock in Query-Blöcken. Der Decoder läuft standardmäßig in fp16 (Modus je Auftrag,
+  siehe `vae` unten). Spitze bei 1024 px: 2 GB (fp16) statt 11,5 GB; 2048 px geht am Stück (8 GB in fp16).
 - Notfallwege im Worker, beide ohne Änderung am Bild:
   1. Speichermangel beim Dekodieren → nicht aktive LoRAs verwerfen, Text-Encoder kurz in den RAM, zweiter Versuch.
   2. Speichermangel im Auftrag (z. B. fp32 mit Referenzbild bei 1024 px) → Auftrag einmal mit ausgelagertem
      Text-Encoder wiederholen. Danach kommt der Text-Encoder zurück auf die Karte.
-  3. (seit 30.11.2026) Reicht auch Weg 1 nicht (große Bilder, 2048 px bräuchte am Stück ~36 GB) → VAE-Decode in
-     überlappenden 1024er-Kacheln, linear überblendet. Nur dieser Weg ändert das Bild leicht (der Decoder sieht je
-     Kachel nur seinen Ausschnitt); Bilder, die am Stück passen, bleiben unverändert. Metadaten: `timings.vae_tiles`.
+  3. (seit 30.11.2026) Reicht auch Weg 1 nicht → VAE-Decode in überlappenden 1024er-Kacheln, linear überblendet.
+     Seit dem Shift-Weg nur noch im Modus `"alt"` ab ~1536 px nötig (oder als letzter Notfall). Dieser Weg ändert
+     das Bild sichtbar: GroupNorm und Attention sehen je Kachel nur ihren Ausschnitt, die Farben verschieben sich
+     leicht (2048 px: 32,9 dB zum Decode am Stück, `test_vae_streifen.py`). Metadaten: `timings.vae_tiles`.
+  4. (seit 01.12.2026) fp16-Decode mit NaN/Inf → einmal in fp32 nachdekodiert (`timings.vae`:
+     „fp32 (Rueckfall von fp16)“, im Log „VAE fp16: NaN/Inf im Bild“).
   Im Log steht dann „Speicher reicht nicht …“ bzw. „Speicher knapp beim Dekodieren …“.
 - Jeder Worker belegt ~26,5 GB Windows-Commit. Bei zwei Workern braucht die Auslagerungsdatei Reserve
   (eingestellt: 96 GB fest auf C:). Sonst stürzt der zweite Worker beim Laden in `amdhip64.dll` ab.
@@ -121,6 +130,40 @@ Body von `generate`:
 ```
 
 - `width`/`height`: 16 bis 2048, Vielfache von 16 (seit 30.11.2026; vorher ab 256). 16 px = ein Latent-Token.
+- `vae` (optional, seit 01.12.2026, Standard aus `defaults.vae`, ab Werk `"fp16"`): wie das Latent zum Bild wird.
+
+  | Modus | Rechnung | 1024 px | 2048 px | Bild |
+  |---|---|---|---|---|
+  | `"fp16"` | Decoder fp16, Shift-Faltung, Attention in Blöcken | 0,96 s, 2 GB | 5,4 s am Stück, 8 GB | ~72–75 dB zu fp32, mit bloßem Auge gleich |
+  | `"fp32"` | Decoder fp32, Shift-Faltung, Attention in Blöcken | 1,5 s, 4 GB | 13,6 s am Stück, 16 GB | gleich fp32 (125–131 dB, nur Summenreihenfolge) |
+  | `"alt"` | wie bis 30.11.2026: fp32, PyTorch-Faltung | 2,3 s, 11,5 GB | 22 s in 9 Kacheln | Referenz bis 1024 px; ab ~1536 px Kachel-Farbverschiebung |
+
+  **Qualität:** fp16 verändert das Bild minimal (mittlere Abweichung unter einer von 255 Helligkeitsstufen; die
+  Rechnung in fp16 rundet die Zwischenwerte des Decoders). Große Bilder werden dafür *genauer* als vorher, weil der
+  Kachelweg entfällt. Referenzbilder werden immer in fp32 kodiert. Der Modus steht im Cache-Schlüssel, in den
+  Metadaten (`vae_decode`, `timings.vae`) und in `status.vae_modes`. Ältere Bilder im Cache gelten damit als
+  andere Einstellung. Vergleich vorher/nachher: `test_vae_vergleich.py`.
+
+  Testreihe 01.12.2026 über den Server (Lauf-Sheet, LoRA `..._XL64_1024__checkpoint-900`, Seeds 11/12, `alt` → `fp16`):
+
+  | Größe | Decode vorher | Decode nachher | Abweichung | Ursache |
+  |---|---|---|---|---|
+  | 1024 px | 10,5 s (Notfallweg 1 nötig) | 1,0 s | 60–61 dB, max. 1–2 von 255 Stufen | nur fp16 |
+  | 1536 px | 25 s, 4 Kacheln | 2,8 s | 50–52 dB, max. 16–22, ≤ 0,01 % der Pixel > 8 Stufen | Kacheln (Farbverschiebung) |
+  | 2048 px | 39,6 s, 9 Kacheln | 7,0 s | 42,5 dB, max. 39–64, 0,2–1,6 % der Pixel > 8 Stufen | Kacheln (Farbverschiebung) |
+
+  Mit bloßem Auge sind die Ausschnitte gleich. Aktions-Sheets mit Referenzbild lassen sich so nicht vergleichen:
+  Das Referenzbild wird bei `alt` mit der PyTorch-Faltung kodiert, sonst mit der Shift-Faltung (Latent ~1e-4
+  anders); nach der bf16-Rundung entrauscht das Modell dann leicht anders (~40 dB, Bildinhalt gleich).
+
+- **Reproduzierbarkeit (seit 01.12.2026):** rocBLAS darf standardmäßig GEMM-Kernel mit atomarer Teilsummen-Addition
+  wählen. Für die Shift-Faltung (kleines K, sehr großes N) tat es das: Kodieren und Dekodieren schwankten von Lauf
+  zu Lauf um ~2e-6, beim Aktions-Sheet mit Referenzbild wurden daraus ~40 dB Unterschied zwischen zwei identischen
+  Aufträgen. Der Worker schaltet deshalb beim Start die Atomics ab (`rocblas_set_atomics_mode` auf dem rocBLAS-Handle,
+  das PyTorch über ZLUDA nutzt; ZLUDA selbst reicht `cublasSetAtomicsMode` nicht durch). Log: „rocBLAS: Atomics
+  aus“. Kostet beim DiT nichts, bei der Shift-Faltung 2–5 % (`test_atomics_tempo.py`). Die DiT-GEMMs und der
+  Flash-Kernel waren schon vorher bitweise reproduzierbar (`test_determinismus.py`). Prüfung über den Server:
+  `test_reproduzierbar.py`.
 
 - `turbo` (optional, Standard `false`, seit 29.11.2026): Attention mit int8-Q·Kᵀ im Stil von SageAttention
   (`scripts\flash_turbo.py`: K um den Sequenz-Mittelwert verschoben, Q und K je Token auf int8, `v_dot4_i32_i8`;
@@ -222,6 +265,10 @@ langsamer (ZLUDA kompiliert Kernel, ~18 statt ~6 s).
 | `test_zwei_gpus.py` | 4 Bilder parallel, Pixelgleichheit zwischen den Karten |
 | `test_endpunkte.py` | Schlüssel, Ablehnungen, Upload/Löschen, Jobs, Abbruch/Fortsetzen (24 Prüfungen) |
 | `test_studio_client.py [http://host:8888]` | der echte APG-Client gegen den Server (11 Prüfungen) |
+| `test_vae_vergleich.py [--groessen ...] [--seeds ...] [--fp32]` | VAE vorher (`alt`) / nachher (`fp16`) über den Server: Lauf-Sheets 1024–2048 px und Aktions-Sheet, Differenzbilder, PSNR |
+| `test_reproduzierbar.py [--vae fp16]` | je zwei identische Aufträge gleichzeitig (beide Karten), Aktions- und Lauf-Sheet, Pixelvergleich |
+| `test_determinismus.py`, `test_determinismus_ref.py`, `test_atomics_tempo.py` | bitweise Reproduzierbarkeit von DiT-GEMMs, Flash-Kernel, VAE-Kodieren/-Dekodieren; Tempo mit/ohne rocBLAS-Atomics (freie Karte oder neben untätigem Worker) |
+| `test_vae_schnell.py`, `test_vae_streifen.py`, `test_vae_dtype.py`, `test_alloc_probe.py` | VAE-Modi direkt auf einer freien Karte (`scripts\profil_schritt.ps1 -Karte 1 -Praezision fp32 -Skript ..\api\<skript>`); Allokationsgrenze des Treibers |
 
 Für lokale Tests ohne Heimnetz-Freigabe: `$env:FT_API_HOST='127.0.0.1'` vor dem Start setzen (überschreibt `host`).
 

@@ -58,7 +58,7 @@ STANDARD_CONFIG = {
     "vram_reserve_gb": 2.0,  # so viel VRAM bleibt fuer Treiber/ZLUDA frei; darueber gibt PyTorch OutOfMemoryError
     "max_upload_gb": 4,
     # Negativ-Prompt "" wie diffusers Flux2KleinPipeline (seit 29.11.2026; vorher " ", siehe api\README.md)
-    "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": ""},
+    "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": "", "vae": "fp16"},
     "model": {
         "repo_id": "black-forest-labs/FLUX.2-klein-base-4B",
         "model_version": "klein-base-4b",
@@ -93,6 +93,7 @@ os.makedirs(CFG["upload_dir"], exist_ok=True)
 os.makedirs(CFG["output_dir"], exist_ok=True)
 os.makedirs(REF_DIR, exist_ok=True)
 ID_MUSTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,150}$")
+VAE_MODI = ("fp16", "fp32", "alt")  # wie api\vae_schnell.py MODI (der Server laedt kein torch)
 
 
 # --------------------------------------------------------------------------------------------- LoRA-Verzeichnis
@@ -311,6 +312,12 @@ def baue_tasks(body, job_id):
         turbo = "w8a8"
     else:
         turbo = turbo in (True, 1, "1", "true", "True", "qk")
+    # VAE-Decode (seit 01.12.2026, api\vae_schnell.py): "fp16" Standard (~2,4x schneller, 2048 px am Stueck statt in
+    # Kacheln; ~72-75 dB zu fp32), "fp32" (gleiche Rechnung wie bisher, ohne Kacheln), "alt" (Verhalten bis 30.11.).
+    vae = body.get("vae")
+    vae = str(d.get("vae", "fp16") if vae is None else vae).strip().lower()
+    if vae not in VAE_MODI:
+        raise HTTPException(400, f"vae: einer von {', '.join(VAE_MODI)}")
 
     loras = []
     for l in body.get("loras") or []:
@@ -336,7 +343,7 @@ def baue_tasks(body, job_id):
             "prompt": prompt, "negative_prompt": negativ, "seed": seed, "width": breite, "height": hoehe,
             "steps": schritte, "guidance": guidance,
             "loras": [{"id": l["id"], "weight": l["weight"]} for l in loras],
-            "ref_sha256": [s for _, s in refs],
+            "ref_sha256": [s for _, s in refs], "vae": vae,
         }
         if turbo:
             params["turbo"] = turbo  # True (Q·K int8), "w8a8" (Linear int8) oder "voll" (beides)
@@ -759,6 +766,8 @@ async def status():
         "supports_img2img": False,
         "supports_turbo": True,  # optional je Aufruf: "turbo": true (int8-Q·K^T), "w8a8" (Linear int8), "voll" (beides)
         "turbo_modes": [True, "w8a8", "voll"] if CFG["precision"] == "mixed" and CFG.get("w8a8", True) else [True],
+        "vae_modes": list(VAE_MODI),  # optional je Aufruf: "vae": "fp16" (Standard) | "fp32" | "alt"
+        "default_vae": CFG["defaults"].get("vae", "fp16"),
         "default_steps": CFG["defaults"]["steps"],
         "default_guidance": CFG["defaults"]["guidance"],
         "workers": [{"id": wid, "state": w.get("state"), "gpu_index": w.get("gpu_index"), **w.get("info", {}),
