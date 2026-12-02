@@ -75,6 +75,114 @@ def _v6(src):
             "0x120 + (n), 0xF, 0xF, false))\n" + src)
 
 
+def _v7(src):
+    """v6 bei BC=64 plus (01.12.2026, scripts\\flash_zeitanteile.py ... flash_v7_pruefung.py), 1,23x gegen v6:
+    - 64 statt 32 Keys je Block: 4x4-Registerkachel in Q*K^T, 8 dot2 je ds_read_b128 statt ~5,3 (war LDS-gebunden);
+    - LDS "slot-major" ohne Padding: Q, K und P spaltenblockweise (Adresse = u4-Block * Zeilen*4 + Zeile*4), damit
+      lesen 16 Lanes verschiedener Zeilen am selben Block verschiedene Banks (konfliktfrei, Adresse bleibt Basis +
+      Konstante); Q 32 KB + K bzw. V^T 16 KB + P 16 KB = genau die 64 KB von gfx906;
+    - P*V liest V^T fuer das naechste Schluesselpaar, bevor es mit dem aktuellen rechnet (128-VGPR-Grenze: sonst
+      wird jeder Lesebefehl sofort abgewartet);
+    - Dropout-Zweig entfernt (nur Inferenz: soglia 0, riscala 1 -> p * 1 = p);
+    - V als u4 statt einzelner Dwords laden (scripts\flash_v7_vload.py, 1,25x statt 1,23-1,24x).
+    Fehler gegen fp32 gleich v6 (9,9e-5, auch bei krummen Laengen und Sq != Sk); nicht bitgleich zu v6 (max 1,2e-4,
+    andere Blockung des Online-Softmax). 125 VGPR, kein Scratch."""
+    def ers(s, alt, neu):
+        if s.count(alt) != 1:
+            raise RuntimeError(f"flash_gfx906 v7: Stelle nicht eindeutig: {alt[:70]!r}")
+        return s.replace(alt, neu)
+
+    src = _v6(src)
+    # Dropout raus
+    src = ers(src, "        sr[i] = seme_riga(s0, s1, bh, r0 + tr + RS * i);\n", "")
+    src = ers(src, "    unsigned int sr[RI];\n", "")
+    src = ers(src, "(soglia == 0u || tenuto(sr[i], c0 + tc + 16 * j, soglia)) ? p * riscala : 0.0f", "p")
+    # P*V: V^T des naechsten Schluesselpaars vorziehen
+    src = ers(src, """            #pragma unroll
+            for (int e = 0; e < 4; ++e)
+                #pragma unroll
+                for (int w = 0; w < DU / 4; ++w) {
+                    const u4 v4 = *(const u4*)(KV + (kp4 + e) * VSTR + 4 * tc + 64 * w);
+                    #pragma unroll
+                    for (int z = 0; z < 4; ++z) {
+                        const h2 vv = come_h2(el(v4, z));
+                        #pragma unroll
+                        for (int i = 0; i < RI; ++i) o[i][4 * w + z] = DOT2(come_h2(el(pa[i], e)), vv, o[i][4 * w + z]);
+                    }
+                }""", """            u4 vcur[DU / 4];
+            #pragma unroll
+            for (int w = 0; w < DU / 4; ++w) vcur[w] = *(const u4*)(KV + kp4 * VSTR + 4 * tc + 64 * w);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                u4 vnext[DU / 4];
+                if (e < 3) {
+                    #pragma unroll
+                    for (int w = 0; w < DU / 4; ++w) vnext[w] = *(const u4*)(KV + (kp4 + e + 1) * VSTR + 4 * tc + 64 * w);
+                }
+                #pragma unroll
+                for (int w = 0; w < DU / 4; ++w)
+                    #pragma unroll
+                    for (int z = 0; z < 4; ++z) {
+                        const h2 vv = come_h2(el(vcur[w], z));
+                        #pragma unroll
+                        for (int i = 0; i < RI; ++i) o[i][4 * w + z] = DOT2(come_h2(el(pa[i], e)), vv, o[i][4 * w + z]);
+                    }
+                if (e < 3) {
+                    #pragma unroll
+                    for (int w = 0; w < DU / 4; ++w) vcur[w] = vnext[w];
+                }
+            }""")
+    # V global als u4 laden (je Thread ein Schluesselpaar x 4 Dword-Spalten) statt 8 einzelner Dwords (+1-2 %)
+    src = ers(src, """        unsigned int va[NV], vz[NV];
+        #pragma unroll
+        for (int n = 0; n < NV; ++n) {
+            const int k = c0 + 2 * (vk + n * (NT / D2));
+            va[n] = (k < Sk) ? *(const unsigned int*)(Vp + (i64)k * vs_ + 2 * vc) : 0u;
+            vz[n] = (k + 1 < Sk) ? *(const unsigned int*)(Vp + (i64)(k + 1) * vs_ + 2 * vc) : 0u;
+        }
+""", """        static_assert((BC / 2) * (D2 / 4) == NT, "V-Load: ein Paar x 4 Spalten je Thread");
+        const int vp_ = t >> 4, vg_ = t & 15, vk0 = c0 + 2 * vp_;
+        u4 vA = {0u, 0u, 0u, 0u}, vB = {0u, 0u, 0u, 0u};
+        if (vk0 < Sk) vA = *(const u4*)(Vp + (i64)vk0 * vs_ + 8 * vg_);
+        if (vk0 + 1 < Sk) vB = *(const u4*)(Vp + (i64)(vk0 + 1) * vs_ + 8 * vg_);
+""")
+    src = ers(src, """        #pragma unroll
+        for (int n = 0; n < NV; ++n) {
+            const h2 ha = come_h2(va[n]), hz = come_h2(vz[n]);
+            const h2 lo = {ha.x, hz.x}, hi = {ha.y, hz.y};
+            u2 x = {come_u(lo), come_u(hi)};
+            *(u2*)(KV + (vk + n * (NT / D2)) * VSTR + 2 * vc) = x;
+        }
+""", """        {
+            unsigned int w[8];
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const h2 ha = come_h2(el(vA, e)), hz = come_h2(el(vB, e));
+                const h2 lo = {ha.x, hz.x}, hi = {ha.y, hz.y};
+                w[2 * e] = come_u(lo);
+                w[2 * e + 1] = come_u(hi);
+            }
+            u4 w0 = {w[0], w[1], w[2], w[3]}, w1 = {w[4], w[5], w[6], w[7]};
+            *(u4*)(KV + vp_ * VSTR + 8 * vg_) = w0;
+            *(u4*)(KV + vp_ * VSTR + 8 * vg_ + 4) = w1;
+        }
+""")
+    # LDS ohne Padding, Q/K/P slot-major
+    src = ers(src, "#define QSTR (D2 + 4)", "#define QSTR (D2)")
+    src = ers(src, "#define VSTR (HEAD_DIM + 4)", "#define VSTR (HEAD_DIM)")
+    src = ers(src, "#define PSTR (BC / 2 + 4)", "#define PSTR (BC / 2)")
+    src = ers(src, "        *(u4*)(dst + riga * QSTR + col) = x;", "        *(u4*)(dst + (col >> 2) * (righe * 4) + riga * 4) = x;")
+    src = ers(src, "qa[i] = *(const u4*)(Qs + (tr + RS * i) * QSTR + c);",
+              "qa[i] = *(const u4*)(Qs + (c >> 2) * (BR * 4) + (tr + RS * i) * 4);")
+    src = ers(src, "kb[j] = *(const u4*)(KV + (tc + 16 * j) * QSTR + c);",
+              "kb[j] = *(const u4*)(KV + (c >> 2) * (BC * 4) + (tc + 16 * j) * 4);")
+    src = ers(src, "Ph[(tr + RS * i) * (2 * PSTR) + tc + 16 * j] = (f16)s[i][j];",
+              "Ph[2 * (((tc + 16 * j) >> 3) * (BR * 4) + (tr + RS * i) * 4 + (((tc + 16 * j) >> 1) & 3))"
+              " + ((tc + 16 * j) & 1)] = (f16)s[i][j];")
+    return ers(src, "pa[i] = *(const u4*)(Ps + (tr + RS * i) * PSTR + kp4);",
+               "pa[i] = *(const u4*)(Ps + (kp4 >> 2) * (BR * 4) + (tr + RS * i) * 4);")
+
+
 def _avanti128(variante):
     """Vorwaertskernel fuer head_dim 128 waehlen (FLUX.2 klein: 24 Koepfe x 128). La Ruota selbst bleibt unveraendert.
       "alt": SORGENTE_AVANTI, 256 Threads, 64 Queries x 64 Keys, 178 VGPR -> eine Wavefront je SIMD (7,1 TFLOPS)
@@ -82,26 +190,62 @@ def _avanti128(variante):
              (10,0 TFLOPS, 1,38-1,41x; 16 Byte Scratch)
       "v2" : wie v5 mit 256 Threads, 64 x 32, 118 VGPR, ohne Scratch (9,4 TFLOPS, 1,32x)
       "v6" : v5 + V^T per ds_read_b128 + DPP-Zeilenreduktion (10,8 TFLOPS, 1,53x; siehe _v6)
+      "v7" : v6 mit 64 Keys je Block, LDS slot-major ohne Padding, V-Pipeline, ohne Dropout (13,1-13,7 TFLOPS,
+             1,23x gegen v6; siehe _v7). Nur Vorwaerts ohne Dropout (Server); das Training bleibt "alt".
     Messung 29.11.2026 (scripts\\flash_varianten.py): Fehler gegen fp32 bei allen gleich (9,9e-5), Abweichung zum alten
     Kernel max 1,2e-4 (fp16-Rundung, andere Blockung des Online-Softmax). Rueckwaertskernel unveraendert."""
-    if variante == "alt":
-        return
-    nt, br, bc = {"v5": (512, 128, 32), "v2": (256, 64, 32), "v6": (512, 128, 32)}[variante]
-    src = _fa.SORGENTE_AVANTI_256.replace("#define BR 64", f"#define BR {br}").replace("#define BC 32", f"#define BC {bc}")
-    if variante == "v6":
-        src = _v6(src)
-    alt_kernel = _fa.kernel
+    # Seit 01.12.2026 beliebig oft umschaltbar (Server: je Auftrag "flash": "v7"): Kernel und avanti werden immer vom
+    # Original aus gesetzt (keine Huellen-Kette), uebersetzte Kernel bleiben je Variante im Speicher (kein Neukompilieren).
+    global AVANTI128
+    with _fa._lock:
+        vorher = globals().get("AVANTI128")
+        if vorher == variante:
+            return
+        if vorher is not None and ("fa_avanti", 128) in _fa._funzioni:
+            _UEBERSETZT[vorher] = _fa._funzioni[("fa_avanti", 128)]
+        AVANTI128 = variante
+        _fa.kernel, _fa.avanti = _KERNEL_ORIG, _AVANTI_ORIG
+        if variante != "alt":
+            nt, br, bc = {"v5": (512, 128, 32), "v2": (256, 64, 32), "v6": (512, 128, 32),
+                          "v7": (512, 128, 64)}[variante]
+            src = _fa.SORGENTE_AVANTI_256.replace("#define BR 64", f"#define BR {br}").replace("#define BC 32",
+                                                                                              f"#define BC {bc}")
+            if variante == "v6":
+                src = _v6(src)
+            elif variante == "v7":
+                src = _v7(src)
 
-    def kernel(nome, head_dim):
-        if nome == "fa_avanti" and head_dim == 128:
-            return (f"#define NT {nt}\n" + src, nt, br)
-        return alt_kernel(nome, head_dim)
+                def avanti(q, k, v, causale=False, scala=None, dropout=0.0, seme=0):
+                    if dropout and q.shape[-1] == 128:
+                        raise RuntimeError("Flash v7 rechnet ohne Dropout (FT_FLASH_AVANTI128=v6 oder alt verwenden)")
+                    return _AVANTI_ORIG(q, k, v, causale, scala, dropout, seme)
 
-    _fa.kernel = kernel
-    _fa._funzioni.pop(("fa_avanti", 128), None)
+                _fa.avanti = avanti
+
+            def kernel(nome, head_dim, _src=src, _nt=nt, _br=br):
+                if nome == "fa_avanti" and head_dim == 128:
+                    return (f"#define NT {_nt}\n" + _src, _nt, _br)
+                return _KERNEL_ORIG(nome, head_dim)
+
+            _fa.kernel = kernel
+        if variante in _UEBERSETZT:
+            _fa._funzioni[("fa_avanti", 128)] = _UEBERSETZT[variante]
+        else:
+            _fa._funzioni.pop(("fa_avanti", 128), None)
+    if "flash_turbo" in sys.modules:  # Turbo-Kernel passend mitwechseln (v7-Bauart nur bei "v7")
+        sys.modules["flash_turbo"].setze_variante(variante)
 
 
+_KERNEL_ORIG, _AVANTI_ORIG = _fa.kernel, _fa.avanti
+_UEBERSETZT = {}  # Variante -> uebersetzter Vorwaertskernel D=128 (Eintrag aus _fa._funzioni)
 _avanti128(os.environ.get("FT_FLASH_AVANTI128", "alt"))
+
+
+def waehle(variante):
+    """Vorwaertskernel D=128 fuer die folgenden Aufrufe: "v6" oder "v7" (der Turbo-Kernel wechselt mit)."""
+    if variante not in ("alt", "v2", "v5", "v6", "v7"):
+        raise ValueError(f"Flash-Variante {variante!r} unbekannt")
+    _avanti128(variante)
 
 
 def _bus_hip():

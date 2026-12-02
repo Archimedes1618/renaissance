@@ -112,6 +112,46 @@ C:\flux-train\scripts\gen_timed.ps1 -Prompt "..." [-Size 1024] [-Steps 20] [-Dty
 - Mit zwei Workern: Kartenwahl per `HIP_VISIBLE_DEVICES` (0 = Bus 16, 1 = Bus 13), gleiche Seeds ergeben auf
   beiden Karten pixelgleiche Bilder.
 
+## Ergebnisse (Results)
+
+Stand 02.12.2026. Maßstab ist **Gold**: alles in fp32 gerechnet, auch Attention und VAE. Die Gewichte von
+FLUX.2-klein sind bf16 und in fp32 exakt darstellbar, Gold ist also die genaue Auswertung des Modells. Alle Zahlen und
+Quellen stehen in `MESSWERTE.md` (Abschnitte 4.4 und 4.5).
+
+![Übersicht: Zeit, TFLOPS, Speicher und Rauschabstand zu Gold je Stufe und Bildgröße](docs/results/uebersicht.png)
+
+Lauf-Sheets (v4ext2-Endstand, 3 Figuren, 20 Schritte, eine Karte), Mittel 1024 → 1664 px:
+
+| Stufe (`"turbo"`) | Entrauschen 1024 / 1664 px | zu Gold | Bemerkung |
+|---|---|---|---|
+| ohne (v6, Standard) | 118 / 370 s | 36–42 dB | bisheriger Server-Standard |
+| `"hd"` | 112 / 344 s | 38–43 dB | v7-Attention, keine Quantisierung |
+| `"quality"` | 86 / 277 s | 30–32 dB | 40 % der Schritte fp16, dann W8A8; Layout stabil |
+| `"speed"` | 69 / 236 s | 25–28 dB | W8A8 + SmoothQuant |
+| `"superspeed"` | 66 / 210 s | 25–27 dB | W8A8 + SmoothQuant + int8-Q·Kᵀ |
+| Gold (fp32) | 210 / 980 s | – | Referenz |
+
+Bildreihen (Spalten: Originale vom 23.11., Gold und die Entwicklungsstufen; darunter der Abstand zu Gold mit gleicher
+Schrittzahl). Unterhalb von ~35 dB bleiben Komposition, Bäume und Spiegelung gleich; es kippen Details wie die
+Fensterteilung im Innenraum oder bei der Kamera eine statt zwei Linsen über dem Objektiv.
+
+Pavillon, Seed 1234, 5 Schritte (23.11. fp32 liegt mit 74,6 dB praktisch auf Gold):
+![Pavillon 5 Schritte](docs/results/pavillon_s1234_5_schritte.jpg)
+
+Pavillon, Seed 99, 5 Schritte (Original 23.11. in bf16):
+![Pavillon Seed 99](docs/results/pavillon_s99_5_schritte.jpg)
+
+Pavillon, Seed 1234, 20 Schritte:
+![Pavillon 20 Schritte](docs/results/pavillon_s1234_20_schritte.jpg)
+
+Pavillon, Seed 1234, 50 Schritte, oben ganz, unten 1:1-Ausschnitt. Das erste Original (23.11., musubi bf16) zeigt
+als einziges eine Plattform: Der bf16-Rechenweg rechnete damals ungenauer als heute (bf16 heute 38 dB zu Gold) und
+ist kein Referenzkandidat:
+![Pavillon 50 Schritte](docs/results/pavillon_s1234_50_schritte.jpg)
+
+Kamera, 512 px, 28 Schritte, LoRA aus dem Pipeline-Test:
+![Kamera](docs/results/kamera_s1234_28_schritte.jpg)
+
 ## Pruefungen und Werkzeuge
 
 - `scripts\korrektheit_ops.py`: 69 Operationen (sort, topk, cumsum, unique, softmax, Normen ...) gegen die CPU,

@@ -54,6 +54,9 @@ C:\flux-train\api\start_api.ps1
 | `defaults` | Steps 20, Guidance 5.0, 1024×1024, Negativ-Prompt `""` wie diffusers `Flux2KleinPipeline` (seit 29.11.2026; bis dahin `" "`, ein Token mehr und damit eine andere CFG. Ältere Server-Bilder lassen sich mit `"negative_prompt": " "` exakt nachrechnen) |
 
 | `flash_avanti128` | Flash-Vorwärtskernel für head_dim 128 (fehlt = `"v6"`, seit 29.11.2026): `"v5"` 512 Threads, 128×32 Blöcke, 1,38–1,41× schneller als La Ruotas Standard `"alt"` bei gleichem Fehler gegen fp32 (Aktions-Sheet −13 %, Lauf 1024 −7 %). `"v6"` = v5 + V per `ds_read_b128` + DPP-Zeilenreduktion, 1,53× (Aktions-Sheet −16 %). `"v2"` = 256 Threads, 1,32×. Messung: `scripts\flash_varianten.py`, `scripts\profil_schritt.py`. Gilt nur für den Server, das Training bleibt bei `"alt"` |
+| `turbo_stage_flash` | Attention-Kernel der benannten Turbo-Stufen ohne ausdrückliches `flash` (fehlt = `"v7"`, seit 02.12.2026) |
+| `smoothquant` | Kalibrierdatei für SmoothQuant (fehlt = `kalibrierung\smoothquant_v4ext2.pt`, relativ zu `api\`); `false` = speed/superspeed ohne Glättung (der Satz mit 3,4 GB entsteht sonst nur bei Bedarf) |
+| `quality_fp16_share` | Anteil der fp16-Schritte bei `"turbo": "quality"` (fehlt = 0,4) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
 Nach Änderungen den Server neu starten.
@@ -130,6 +133,22 @@ Body von `generate`:
 ```
 
 - `width`/`height`: 16 bis 2048, Vielfache von 16 (seit 30.11.2026; vorher ab 256). 16 px = ein Latent-Token.
+- `model` (optional, seit 01.12.2026, Standard `model.model_version` = `"klein-base-4b"`): DiT des Auftrags.
+  `"klein-4b"` (auch `"distilled"` oder `"black-forest-labs/FLUX.2-klein-4B"`) ist das guidance-destillierte Modell
+  (`model.alternativen`, ab Werk `C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\flux-2-klein-4b.safetensors`):
+  ein Durchlauf je Schritt ohne CFG und Negativ-Prompt, üblich 4–8 Schritte (`guidance` wirkt dort nicht). Der Worker
+  lädt es bei Bedarf **statt** des Base-DiT, nie beide zugleich (Text-Encoder und VAE sind gleich und bleiben);
+  ein Wechsel kostet ~30–60 s und leert den LoRA-Cache. Der Server gibt Aufträge bevorzugt an den Worker, der das
+  passende DiT schon geladen hat. Steht im Cache-Schlüssel, in den Metadaten (`model`, `model_version`) und in
+  `status.models`; GUI: Testbild → „Modell“.
+- `flash` (optional, seit 01.12.2026, Standard aus `flash_avanti128`, ab Werk `"v6"`): Attention-Kernel.
+  `"v7"` (`scripts\flash_gfx906.py`, `_v7`) rechnet 64 statt 32 Keys je Block mit spaltenblockweisem LDS-Layout ohne
+  Padding, liest V^T vorausschauend und lädt V breiter: 1,25x gegenüber v6 (13,3–13,9 statt 10,7–11,1 TFLOPS), der
+  Turbo-Kernel von `true`/`"voll"` in gleicher Bauart 1,3x. Fehler gegen fp32 wie v6, aber nicht bitgleich: Bilder
+  behalten die Komposition, Details können kippen (gleicher Effekt wie beim Wechsel v5 → v6). Deshalb nicht
+  Standard, sondern ein zusätzlicher schneller Pfad, kombinierbar mit jeder Turbo-Stufe. Beide Kernel bleiben
+  im Worker übersetzt (Wechsel je Auftrag in Millisekunden, erster v7-Auftrag nach dem Start +~1 s). Steht im
+  Cache-Schlüssel, in den Metadaten (`flash_kernel`) und in `status.flash_modes`; GUI: Testbild → „Attention“.
 - `vae` (optional, seit 01.12.2026, Standard aus `defaults.vae`, ab Werk `"fp16"`): wie das Latent zum Bild wird.
 
   | Modus | Rechnung | 1024 px | 2048 px | Bild |
@@ -165,6 +184,26 @@ Body von `generate`:
   Flash-Kernel waren schon vorher bitweise reproduzierbar (`test_determinismus.py`). Prüfung über den Server:
   `test_reproduzierbar.py`.
 
+- **Benannte Turbo-Stufen** (seit 02.12.2026, `"turbo": "<stufe>"`, auch „Turbo HD“, `turbo_speed` usw.), nach
+  Qualität geordnet. Gemessen gegen Gold (alles fp32) bei 1024 px, 20 Schritten, drei Lauf-Sheets (MESSWERTE.md 4.5):
+
+  | Stufe | Rechenweg | Entrauschen | zu Gold |
+  |---|---|---|---|
+  | `"hd"` | v7, keine Quantisierung | ~112 s | 36–42 dB |
+  | `"quality"` | erste 40 % der Schritte fp16, dann W8A8 | ~85 s | ~30 dB |
+  | `"speed"` | W8A8 + SmoothQuant | ~70 s | ~28 dB |
+  | `"superspeed"` | W8A8 + SmoothQuant + int8-Q·Kᵀ | ~66 s | ~27 dB |
+
+  Ohne ausdrückliches `flash` rechnen die Stufen mit v7 (Config `turbo_stage_flash`); `"flash": "v6"` geht weiter
+  und kombiniert jede Stufe mit dem bisherigen Kernel. SmoothQuant (`scripts\w8a8.py` `glaetten_laden`, α 0,5):
+  Kanal-Maxima aus `api\kalibrierung\smoothquant_v4ext2.pt` (Kalibrierlauf mit anderen Motiven als die Messung),
+  ein zweiter int8-Gewichtssatz (+3,4 GB je Karte). Er entsteht nur bei Bedarf: beim ersten speed/superspeed-Auftrag
+  (~1 s, pixelgleich), freigegeben beim nächsten Auftrag ohne Glättung und vor großen VAE-Decodes (über 1600×1600 px
+  oder VAE nicht fp16; 2048 px bräuchte sonst ~31,5 GB). Im Leerlauf belegt ein Worker also ~19 GB. Config
+  `"smoothquant": false` schaltet ihn ab (speed/superspeed rechnen dann ohne Glättung). Anteil der fp16-Schritte bei quality: Config
+  `quality_fp16_share` (Standard 0,4, mindestens 1 Schritt). Metadaten: `turbo_stage` und `flash_kernel`
+  (z. B. `v7+turbo-int8qk+w8a8+smoothquant`, `v7+w8a8+fp16x8`). Die Einzelwerte `true`/`"w8a8"`/`"voll"` darunter
+  bleiben unverändert (ohne Glättung). Prüfung: `test_turbo_stufen.py`.
 - `turbo` (optional, Standard `false`, seit 29.11.2026): Attention mit int8-Q·Kᵀ im Stil von SageAttention
   (`scripts\flash_turbo.py`: K um den Sequenz-Mittelwert verschoben, Q und K je Token auf int8, `v_dot4_i32_i8`;
   Softmax und P·V bleiben fp16). Attention 15 % schneller (85,9 → 73,1 ms je Aufruf bei 8.704 Token), ganzes
@@ -181,7 +220,8 @@ Body von `generate`:
   ~18 TFLOPS fp16; ZLUDA selbst lehnt int8 ab). Testbild Aktions-Sheet: Entrauschen 237,7 → 173,7 s (−27 %), mit
   dem Q·K-Turbo zusammen 160,1 s (−33 %); PSNR ~25 dB gegen normal (gleiche Komposition, Details anders).
   Metadaten `flash_kernel: v6+turbo-int8qk+w8a8`. W8A8 nur bei `precision` `"mixed"`; abschaltbar mit
-  `"w8a8": false`. `status.turbo_modes` nennt die verfügbaren Stufen (`[true, "w8a8", "voll"]`).
+  `"w8a8": false`. `status.turbo_modes` nennt die verfügbaren Stufen (`[true, "w8a8", "voll", "hd", "quality", "speed",
+  "superspeed"]`), `status.turbo_stages` die benannten mit Anzeigenamen und Messwerten.
 - **Linear-Gewichte fp16** (seit 29.11.2026, immer bei `"mixed"`): Die Gewichte der Doppel-/Einzelblöcke liegen
   in fp16 statt fp32. autocast wandelt sie dort ohnehin bei jedem Aufruf nach fp16, die Bilder sind pixelgleich
   (geprüft mit `api\test_w8a8.py`). Spart ~7,7 GB je Karte; zusammen mit den int8-Gewichten (~3,9 GB) bleibt mehr
@@ -239,6 +279,16 @@ Zum Vergleich mit dem Stand 30.11.2026 (ohne Turbo, VAE fp32 mit Notfallweg bzw.
 W8A8 + neuer VAE spart damit 42 / 38 / 26 / 29 %, „voll“ 44 / 42 / 34 / 35 %. W8A8 wirkt bei kleinen Bildern am
 stärksten (Linear-Anteil hoch); „voll“ lohnt vor allem ab 1536 px, wo die Attention mehr Anteil hat.
 
+Mit `"flash": "v7"` (01.12.2026, `test_flash_v7.py`, Entrauschen, je Paar auf derselben Karte gemessen):
+
+| Auftrag | ohne Turbo | `"w8a8"` | `"voll"` |
+|---|---|---|---|
+| Lauf-Sheet 1024 px | 116,6 → 112,1 s (−3,9 %) | 72,5 → 67,7 s (−6,6 %) | 68,6 → 64,2 s (−6,4 %) |
+| Aktions-Sheet 1024 px mit Referenz | 235,0 → 219,2 s (−6,7 %) | 172,9 → 156,9 s (−9,3 %) | 159,0 → 142,3 s (−10,5 %) |
+| Lauf-Sheet 2048 px | 646,7 → 591,8 s (−8,5 %) | 485,7 → 429,9 s (−11,5 %) | 432,8 → 370,9 s (−14,3 %) |
+
+(Damals noch ohne die breiteren V-Loads, die im Kernel noch ~1 % bringen.)
+
 Ältere Werte (28.11.2026, Flash-Kernel „alt“, VAE fp32): Lauf-Sheet 512 px 42 s, 1024 px 148 s, Aktions-Sheet 286 s.
 Zum Vergleich: Studio laut Übergabe ~6 min je 1024er-Bild. Das erste Bild nach dem Start dauert etwas länger
 (ZLUDA kompiliert Kernel, Text-Encoder und LoRA werden geladen).
@@ -276,6 +326,7 @@ Zum Vergleich: Studio laut Übergabe ~6 min je 1024er-Bild. Das erste Bild nach 
 | `test_studio_client.py [http://host:8888]` | der echte APG-Client gegen den Server (11 Prüfungen) |
 | `test_vae_vergleich.py [--groessen ...] [--seeds ...] [--fp32]` | VAE vorher (`alt`) / nachher (`fp16`) über den Server: Lauf-Sheets 1024–2048 px und Aktions-Sheet, Differenzbilder, PSNR |
 | `test_turbo_zeiten.py` | Zeiten mit `"turbo": "w8a8"` und `"voll"` (beide Karten gleichzeitig) für Lauf-Sheets 1024–2048 px und Aktions-Sheet |
+| `test_turbo_stufen.py` | benannte Turbo-Stufen über `worker.erzeuge` (freie Karte, `scripts\profil_schritt.ps1 -Karte 1 -Skript ..\api\test_turbo_stufen.py`): pixelgleich zu den Varianten aus `test_w8a8_varianten.py`, Speicher, Zeiten |
 | `test_reproduzierbar.py [--vae fp16]` | je zwei identische Aufträge gleichzeitig (beide Karten), Aktions- und Lauf-Sheet, Pixelvergleich |
 | `test_determinismus.py`, `test_determinismus_ref.py`, `test_atomics_tempo.py` | bitweise Reproduzierbarkeit von DiT-GEMMs, Flash-Kernel, VAE-Kodieren/-Dekodieren; Tempo mit/ohne rocBLAS-Atomics (freie Karte oder neben untätigem Worker) |
 | `test_vae_schnell.py`, `test_vae_streifen.py`, `test_vae_dtype.py`, `test_alloc_probe.py` | VAE-Modi direkt auf einer freien Karte (`scripts\profil_schritt.ps1 -Karte 1 -Praezision fp32 -Skript ..\api\<skript>`); Allokationsgrenze des Treibers |

@@ -13,6 +13,14 @@ Nur ohne Gradienten und unter autocast fp16 (Praezision "mixed"); sonst laeuft d
     import w8a8
     w8a8.einbauen(modell)      # Linear-Schichten der Doppel-/Einzelbloecke umstellbar machen
     w8a8.AKTIV = True          # je Auftrag ein-/ausschalten
+
+SmoothQuant (seit 02.12.2026, gemessen in api\\test_w8a8_varianten.py, MESSWERTE.md 4.5): je Eingangskanal j
+s_j = max|X_j|^a / max|W_j|^(1-a) (a = 0,5, max|X_j| aus einem Kalibrierlauf); gerechnet wird (X/s) @ (W*s)^T mit
+eigenem int8-Satz der geglaetteten Gewichte (_w8s, ~3,4 GB zusaetzlich). Ausreisser-Kanaele der Aktivierungen
+verlieren so weniger Aufloesung (+1 bis +2 dB zu Gold).
+
+    w8a8.glaetten_laden(modell, "kalibrierung.pt")   # nach einbauen(); Satz wird sofort quantisiert
+    w8a8.GLATT = True          # je Auftrag: geglaetteten Satz statt des normalen verwenden
 """
 import ctypes
 import os
@@ -27,6 +35,9 @@ import flash_gfx906  # noqa: E402  (hipRTC 5.7 ueber La Ruotas compila)
 _fa = flash_gfx906._fa
 vp = ctypes.c_void_p
 AKTIV = False
+GLATT = False  # SmoothQuant-Satz verwenden (nur wo glaetten_laden ihn angelegt hat)
+GLATT_SCHICHTEN = 0  # Anzahl Schichten mit SmoothQuant-Satz (letzter Aufruf von glaetten_laden)
+ALPHA = 0.5
 
 QUELLE = r"""
 typedef _Float16 f16;
@@ -189,6 +200,10 @@ def _neues_forward(modul):
             if not hasattr(modul, "_w8"):
                 modul._w8, modul._sw = quant_gewicht(modul.weight)
             x2d = x.reshape(-1, x.shape[-1])
+            if GLATT and hasattr(modul, "_w8s"):
+                # wie api\test_w8a8_varianten.py (Variante "smooth"): X in fp32 durch s, dann int8
+                xs = (x2d.float() / modul._glatt[None, :]).contiguous()
+                return linear_int8(xs, modul._w8s, modul._sws, modul.bias).reshape(*x.shape[:-1], modul.out_features)
             if x2d.dtype not in (torch.float32, torch.float16):
                 x2d = x2d.float()
             if x2d.stride(-1) != 1 or x2d.stride(0) % 4 or x2d.data_ptr() % 16:
@@ -231,6 +246,42 @@ def einbauen(modell, vorab_quantisieren=True, danach_fp16=False):
                 n += 1
     torch.cuda.empty_cache()
     return n
+
+
+def glaetten_laden(modell, pfad, alpha=None):
+    """SmoothQuant-Satz fuer alle eingebauten Schichten anlegen, die in der Kalibrierdatei stehen (Name ->
+    {"amax": Kanal-Maxima [K]}, aus api\\test_w8a8_varianten.py). Rechnung wie dort glaetten_vorbereiten: s aus den
+    aktuellen Gewichten (im Server fp16, wie im Test), W*s je Ausgangskanal neu auf int8. Liefert die Anzahl."""
+    alpha = ALPHA if alpha is None else alpha
+    kal = torch.load(pfad, map_location="cpu")
+    n = 0
+    with torch.no_grad():
+        for name, m in modell.named_modules():
+            if not getattr(m, "_w8_eingebaut", False) or name not in kal:
+                continue
+            ax = kal[name]["amax"].to(m.weight.device).float().clamp(min=1e-5)
+            if ax.shape[0] != m.in_features:
+                continue
+            aw = m.weight.float().abs().amax(dim=0).clamp(min=1e-5)
+            s = (ax.pow(alpha) / aw.pow(1 - alpha)).clamp(min=1e-3, max=1e3)
+            m._glatt = s.contiguous()
+            m._w8s, m._sws = quant_gewicht(m.weight.float() * s[None, :])
+            n += 1
+    torch.cuda.empty_cache()
+    global GLATT_SCHICHTEN
+    GLATT_SCHICHTEN = n
+    return n
+
+
+def glaetten_frei(modell):
+    """SmoothQuant-Satz wieder freigeben (glaetten_laden legt ihn bei Bedarf neu und gleich an)."""
+    for m in modell.modules():
+        for a in ("_glatt", "_w8s", "_sws"):
+            if hasattr(m, a):
+                delattr(m, a)
+    global GLATT_SCHICHTEN
+    GLATT_SCHICHTEN = 0
+    torch.cuda.empty_cache()
 
 
 def _selbsttest():

@@ -257,9 +257,82 @@ void fa_turbo(const unsigned int* __restrict__ Q8, const unsigned int* __restric
 }
 """
 
+QUELLE_V6 = QUELLE
+
+
+def _v7(src):
+    """Turbo-Kernel mit der Technik von flash_gfx906 v7 (01.12.2026, scripts\\flash_turbo_v7.py/_abrollen.py):
+    64 statt 32 Keys je Block (int8-Q/K brauchen nur halb so viel LDS, daher passt das mit Padding: 53,7 KB),
+    P*V liest V^T fuer das naechste Schluesselpaar vor, Q*K-Schleife nicht abgerollt (sonst Spill).
+    1,29-1,31x gegen den bisherigen Turbo-Kernel, gleicher Fehler gegen fp32 (Kosinus 0,999957)."""
+    def ers(s, alt, neu):
+        if s.count(alt) != 1:
+            raise RuntimeError(f"flash_turbo v7: Stelle nicht eindeutig: {alt[:70]!r}")
+        return s.replace(alt, neu)
+
+    src = ers(src, "#define BC 32\n", "#define BC 64\n")
+    src = ers(src, "        #pragma unroll 2\n        for (int c = 0; c < DQ; c += 4) {",
+              "        #pragma unroll 1\n        for (int c = 0; c < DQ; c += 4) {")
+    return ers(src, """            #pragma unroll
+            for (int e = 0; e < 4; ++e)
+                #pragma unroll
+                for (int w = 0; w < DU / 4; ++w) {
+                    const u4 v4 = *(const u4*)(KV + (kp4 + e) * VSTR + 4 * tc + 64 * w);
+                    #pragma unroll
+                    for (int z = 0; z < 4; ++z) {
+                        const h2 vv = come_h2(el(v4, z));
+                        #pragma unroll
+                        for (int i = 0; i < RI; ++i) o[i][4 * w + z] = DOT2(come_h2(el(pa[i], e)), vv, o[i][4 * w + z]);
+                    }
+                }""", """            u4 vcur[DU / 4];
+            #pragma unroll
+            for (int w = 0; w < DU / 4; ++w) vcur[w] = *(const u4*)(KV + kp4 * VSTR + 4 * tc + 64 * w);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                u4 vnext[DU / 4];
+                if (e < 3) {
+                    #pragma unroll
+                    for (int w = 0; w < DU / 4; ++w) vnext[w] = *(const u4*)(KV + (kp4 + e + 1) * VSTR + 4 * tc + 64 * w);
+                }
+                #pragma unroll
+                for (int w = 0; w < DU / 4; ++w)
+                    #pragma unroll
+                    for (int z = 0; z < 4; ++z) {
+                        const h2 vv = come_h2(el(vcur[w], z));
+                        #pragma unroll
+                        for (int i = 0; i < RI; ++i) o[i][4 * w + z] = DOT2(come_h2(el(pa[i], e)), vv, o[i][4 * w + z]);
+                    }
+                if (e < 3) {
+                    #pragma unroll
+                    for (int w = 0; w < DU / 4; ++w) vcur[w] = vnext[w];
+                }
+            }""")
+
+
+QUELLE_V7 = _v7(QUELLE_V6)
+
 _lock = threading.Lock()
 _mod = {}
 _hip = None
+
+
+_module = {}  # Quelltext-Bauart -> uebersetzte Funktionen (_mod), damit Umschalten je Auftrag nicht neu kompiliert
+
+
+def setze_variante(variante):
+    """Turbo-Kernel passend zum fp16-Kernel waehlen: "v7" -> QUELLE_V7, sonst die bisherige Bauart."""
+    global QUELLE
+    neu = QUELLE_V7 if variante == "v7" else QUELLE_V6
+    with _lock:
+        if neu is not QUELLE:
+            if _mod:
+                _module[id(QUELLE)] = dict(_mod)
+            QUELLE = neu
+            _mod.clear()
+            _mod.update(_module.get(id(neu), {}))
+
+
+setze_variante(getattr(flash_gfx906, "AVANTI128", os.environ.get("FT_FLASH_AVANTI128", "alt")))
 
 
 def _funzione(nome):

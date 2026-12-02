@@ -65,6 +65,9 @@ STANDARD_CONFIG = {
         "dit": r"C:\flux-train\models\flux-2-klein-base-4b.safetensors",
         "vae": r"C:\flux-train\models\flux2-ae-bfl.safetensors",
         "text_encoder": r"C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\model-00001-of-00002.safetensors",
+        # Alternative DiTs (seit 01.12.2026): je Auftrag "model": "klein-4b" (distilled). Der Worker laedt sie bei
+        # Bedarf STATT des Standard-DiT (nie beide zugleich); Text-Encoder und VAE bleiben.
+        "alternativen": {"klein-4b": r"C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\flux-2-klein-4b.safetensors"},
     },
 }
 
@@ -94,6 +97,17 @@ os.makedirs(CFG["output_dir"], exist_ok=True)
 os.makedirs(REF_DIR, exist_ok=True)
 ID_MUSTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,150}$")
 VAE_MODI = ("fp16", "fp32", "alt")  # wie api\vae_schnell.py MODI (der Server laedt kein torch)
+FLASH_MODI = ("v6", "v7")  # Attention-Kernel je Aufruf (scripts\flash_gfx906.py waehle)
+TURBO_STUFEN = ("hd", "quality", "speed", "superspeed")  # wie api\worker.py STUFEN, nach Qualitaet geordnet
+TURBO_STUFEN_ALIAS = {"hd": "hd", "quality": "quality", "qualitaet": "quality", "qualität": "quality",
+                      "speed": "speed", "superspeed": "superspeed", "super": "superspeed"}
+# DiT-Varianten: Version -> Datei (Standard aus model.dit, Alternativen aus model.alternativen, nur vorhandene Dateien)
+REPO_FUER = {"klein-base-4b": "black-forest-labs/FLUX.2-klein-base-4B", "klein-4b": "black-forest-labs/FLUX.2-klein-4B"}
+MODELLE = {CFG["model"]["model_version"]: CFG["model"]["dit"]}
+for _v, _pfad in {**STANDARD_CONFIG["model"]["alternativen"], **CFG["model"].get("alternativen", {})}.items():
+    if _v not in MODELLE and _v in REPO_FUER and os.path.exists(_pfad):
+        MODELLE[_v] = _pfad
+MODELL_ALIAS = {"base": "klein-base-4b", "distilled": "klein-4b", **{r.lower(): v for v, r in REPO_FUER.items()}}
 
 
 # --------------------------------------------------------------------------------------------- LoRA-Verzeichnis
@@ -305,8 +319,18 @@ def baue_tasks(body, job_id):
     # PSNR ~26 dB gegen normal); "voll" = beides (-33 %, PSNR ~25 dB, Ausreisser wie fehlende Gliedmassen moeglich).
     turbo = body.get("turbo")
     turbo = d.get("turbo", False) if turbo is None else turbo
+    # Benannte Turbo-Stufen (seit 02.12.2026, api\worker.py STUFEN), nach Qualitaet geordnet: "hd" (ohne
+    # Quantisierung), "quality" (erste 40 % der Schritte fp16, dann W8A8), "speed" (W8A8 + SmoothQuant), "superspeed"
+    # (W8A8 + SmoothQuant + int8-Q·K^T). Ohne ausdrueckliches "flash" rechnen sie mit v7 (Config "turbo_stage_flash").
     stufe = turbo.strip().lower() if isinstance(turbo, str) else None
-    if stufe in ("voll", "full", "2"):
+    name = None
+    if stufe is not None:  # "Turbo HD", "turbo_superspeed", "quality" ...
+        name = stufe.replace("-", " ").replace("_", " ")
+        name = name[len("turbo "):].strip() if name.startswith("turbo ") else name
+        name = name.replace(" ", "")
+    if name in TURBO_STUFEN_ALIAS:
+        turbo = TURBO_STUFEN_ALIAS[name]
+    elif stufe in ("voll", "full", "2"):
         turbo = "voll"
     elif stufe in ("w8a8", "linear", "int8-linear"):
         turbo = "w8a8"
@@ -318,6 +342,24 @@ def baue_tasks(body, job_id):
     vae = str(d.get("vae", "fp16") if vae is None else vae).strip().lower()
     if vae not in VAE_MODI:
         raise HTTPException(400, f"vae: einer von {', '.join(VAE_MODI)}")
+    # Attention-Kernel (seit 01.12.2026, scripts\flash_gfx906.py): "v7" ist ~1,25x schneller (Turbo-Kernel ~1,3x),
+    # das Entrauschen 4-14 % kuerzer; Bilder gleiche Komposition, Details weichen ab. Standard: flash_avanti128 ("v6").
+    # DiT je Aufruf (seit 01.12.2026): "klein-base-4b" (Standard) oder "klein-4b" (distilled, ohne CFG, schneller;
+    # ueblich ~4-8 Schritte). Auch Repo-Namen und "base"/"distilled". Der Worker tauscht das DiT bei Bedarf (~30-60 s).
+    modell = body.get("model")
+    modell = CFG["model"]["model_version"] if modell in (None, "") else str(modell).strip()
+    modell = MODELL_ALIAS.get(modell.lower(), modell)
+    if modell not in MODELLE:
+        raise HTTPException(400, f"model: einer von {', '.join(MODELLE)}")
+    if turbo in TURBO_STUFEN and not (CFG["precision"] == "mixed" and CFG.get("w8a8", True)) and turbo != "hd":
+        raise HTTPException(400, f"turbo {turbo!r} braucht precision \"mixed\" mit W8A8")
+    flash = body.get("flash")
+    if flash is None:
+        flash = str(CFG.get("turbo_stage_flash", "v7") if turbo in TURBO_STUFEN else CFG.get("flash_avanti128", "v6"))
+    else:
+        flash = str(flash).strip().lower()
+        if flash not in FLASH_MODI:
+            raise HTTPException(400, f"flash: einer von {', '.join(FLASH_MODI)}")
 
     loras = []
     for l in body.get("loras") or []:
@@ -343,10 +385,10 @@ def baue_tasks(body, job_id):
             "prompt": prompt, "negative_prompt": negativ, "seed": seed, "width": breite, "height": hoehe,
             "steps": schritte, "guidance": guidance,
             "loras": [{"id": l["id"], "weight": l["weight"]} for l in loras],
-            "ref_sha256": [s for _, s in refs], "vae": vae,
+            "ref_sha256": [s for _, s in refs], "vae": vae, "flash": flash, "model": modell,
         }
         if turbo:
-            params["turbo"] = turbo  # True (Q·K int8), "w8a8" (Linear int8) oder "voll" (beides)
+            params["turbo"] = turbo  # True (Q·K int8), "w8a8" (Linear int8), "voll" (beides) oder eine Stufe
         schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
                        "precision": CFG["precision"], "model": CFG["model"]["dit"]}
         key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
@@ -459,6 +501,7 @@ def _worker_env(gpu):
     # DPP-Reduktion) ist 1,53x schneller als La Ruotas Standard bei gleichem Fehler gegen fp32 (scripts\flash_gfx906.py,
     # 29.11.2026). Nur fuer den Server; das Training nutzt weiter "alt". Zurueck mit "flash_avanti128": "alt".
     env["FT_FLASH_AVANTI128"] = str(CFG.get("flash_avanti128", "v6"))
+    env["FT_DIT_ALTERNATIVEN"] = json.dumps({v: p for v, p in MODELLE.items() if v != CFG["model"]["model_version"]})
     if CFG["precision"] == "mixed":
         env["FT_AUTOCAST"] = "fp16"
     else:
@@ -616,14 +659,17 @@ async def i_register(req: Request):
     return {"ok": True}
 
 
-def _waehle_task(cache):
+def _waehle_task(cache, dit=None):
     queued = [Z.tasks[t] for t in Z.reihenfolge if Z.tasks[t]["status"] == "queued"]
     if not queued:
         return None
-    for t in queued:  # bevorzugt Auftraege, deren LoRAs der Worker schon geladen hat
+    standard = CFG["model"]["model_version"]
+    gleiches_dit = [t for t in queued if (t["params"].get("model") or standard) == (dit or standard)]
+    # bevorzugt Auftraege fuer das geladene DiT (ein Wechsel kostet ~30-60 s), darin solche mit geladenen LoRAs
+    for t in gleiches_dit:
         if all(l["sig"] in cache for l in t["lora_resolved"]):
             return t
-    return queued[0]
+    return gleiches_dit[0] if gleiches_dit else queued[0]
 
 
 @app.post("/internal/next")
@@ -635,7 +681,7 @@ async def i_next(req: Request):
     ende = time.time() + 25
     while True:
         async with SPERRE:
-            t = _waehle_task(set(d.get("lora_cache", [])))
+            t = _waehle_task(set(d.get("lora_cache", [])), d.get("dit"))
             if t:
                 # LoRA-Datei erst jetzt aufloesen (aktuelle Groesse/Zeit)
                 try:
@@ -655,7 +701,8 @@ async def i_next(req: Request):
                 Z.speichere()
                 p = t["params"]
                 meta = {**p, "loras": [{"id": l["id"], "weight": l["weight"], "format": l["format"]} for l in t["lora_resolved"]],
-                        "model": CFG["model"]["repo_id"], "precision": CFG["precision"], "server": "flux-train-api",
+                        "model": REPO_FUER.get(p.get("model"), CFG["model"]["repo_id"]), "model_version": p.get("model"),
+                        "precision": CFG["precision"], "server": "flux-train-api",
                         "image_id": bid, "task_id": t["task_id"], "job_id": t["job_id"],
                         "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
                 return {"task": {"task_id": t["task_id"], **p, "loras": t["lora_resolved"],
@@ -765,7 +812,19 @@ async def status():
         "supports_reference_images": True,
         "supports_img2img": False,
         "supports_turbo": True,  # optional je Aufruf: "turbo": true (int8-Q·K^T), "w8a8" (Linear int8), "voll" (beides)
-        "turbo_modes": [True, "w8a8", "voll"] if CFG["precision"] == "mixed" and CFG.get("w8a8", True) else [True],
+        "turbo_modes": ([True, "w8a8", "voll", *TURBO_STUFEN] if CFG["precision"] == "mixed" and CFG.get("w8a8", True)
+                        else [True, "hd"]),
+        # benannte Stufen (02.12.2026), beste Qualitaet zuerst; Werte aus MESSWERTE.md 4.5 (1024 px, 20 Schritte)
+        "turbo_stages": [{"turbo": "hd", "label": "Turbo HD", "denoise_s_1024_20": 112, "db_to_gold": "36-42"},
+                         {"turbo": "quality", "label": "Turbo Quality", "denoise_s_1024_20": 85, "db_to_gold": "30"},
+                         {"turbo": "speed", "label": "Turbo Speed", "denoise_s_1024_20": 70, "db_to_gold": "28"},
+                         {"turbo": "superspeed", "label": "Turbo Superspeed", "denoise_s_1024_20": 66,
+                          "db_to_gold": "27"}],
+        "turbo_stage_flash": str(CFG.get("turbo_stage_flash", "v7")),
+        "models": [{"model": v, "repo_id": REPO_FUER.get(v), "default": v == CFG["model"]["model_version"]}
+                   for v in MODELLE],  # optional je Aufruf: "model": "klein-4b" (distilled) | "klein-base-4b"
+        "flash_modes": list(FLASH_MODI),  # optional je Aufruf: "flash": "v7" (schneller) | "v6"
+        "default_flash": str(CFG.get("flash_avanti128", "v6")),
         "vae_modes": list(VAE_MODI),  # optional je Aufruf: "vae": "fp16" (Standard) | "fp32" | "alt"
         "default_vae": CFG["defaults"].get("vae", "fp16"),
         "default_steps": CFG["defaults"]["steps"],

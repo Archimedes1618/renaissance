@@ -38,6 +38,47 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+# Turbo-Stufen (02.12.2026, Messung MESSWERTE.md 4.5: 1024 px, 20 Schritte, Lauf-Sheets, Abstand zu Gold):
+#   hd          keine Quantisierung (mit v7: ~112 s Entrauschen, 36-42 dB)
+#   quality     erste 40 % der Schritte ohne int8, danach W8A8 (~85 s, ~30 dB)
+#   speed       W8A8 + SmoothQuant (~70 s, ~28 dB)
+#   superspeed  W8A8 + SmoothQuant + int8-Q·K^T (~66 s, ~27 dB)
+# Die alten Werte true / "w8a8" / "voll" bleiben unveraendert (ohne Glaettung). Den Attention-Kernel (v7 fuer die
+# Stufen) setzt der Server; v6 bleibt je Auftrag waehlbar.
+STUFEN = {"hd": (None, False, 0.0), "quality": ("w8a8", False, None), "speed": ("w8a8", True, 0.0),
+          "superspeed": ("voll", True, 0.0)}
+QUALITY_FP16_ANTEIL = 0.4  # gemessen: 8 von 20 Schritten; Config "quality_fp16_share"
+SMOOTHQUANT_STANDARD = r"kalibrierung\smoothquant_v4ext2.pt"  # relativ zu api\; Config "smoothquant" (false = aus)
+SMOOTHQUANT_PFAD = None  # gesetzt von lade_dit, wenn die Kalibrierdatei da ist (Satz wird bei Bedarf angelegt)
+# Vor dem VAE-Decode wird der Satz freigegeben, wenn der Decode viel Speicher braucht: VAE nicht "fp16" oder Bild
+# groesser als 1600x1600 px (gemessen v7 voll: Decode-Spitze 1664 px 25,3 GB; 2048 px hochgerechnet ~28 GB, mit
+# Satz ~31,5 GB > ~30 GB Grenze). Neu anlegen kostet ~1 s, bei solchen Bildern (>= 300 s) vernachlaessigbar.
+GLATT_FREI_AB_PIXEL = 1600 * 1600
+
+
+def smoothquant_bereitstellen(modell, noetig):
+    """SmoothQuant-Satz anlegen (noetig) oder freigeben (nicht noetig). Liefert True, wenn er bereitsteht."""
+    if noetig and not w8a8.GLATT_SCHICHTEN and SMOOTHQUANT_PFAD:
+        t0 = time.time()
+        n = w8a8.glaetten_laden(modell, SMOOTHQUANT_PFAD)
+        log(f"SmoothQuant-Satz angelegt: {n} Schichten ({time.time() - t0:.1f} s)")
+    elif not noetig and w8a8.GLATT_SCHICHTEN:
+        w8a8.glaetten_frei(modell)
+        log("SmoothQuant-Satz freigegeben")
+    return bool(w8a8.GLATT_SCHICHTEN)
+
+
+def turbo_stufe(turbo, schritte):
+    """Auftragswert "turbo" -> (Basis True/"w8a8"/"voll"/None, SmoothQuant ja/nein, fp16-Schritte am Anfang)."""
+    if turbo in STUFEN:
+        basis, glatt, anteil = STUFEN[turbo]
+        if anteil is None:
+            anteil = QUALITY_FP16_ANTEIL
+        n = min(schritte - 1, max(1, round(schritte * anteil))) if anteil and schritte > 1 else 0
+        return basis, glatt, n
+    return (turbo if turbo in (True, "w8a8", "voll") else None), False, 0
+
+
 def rocblas_ohne_atomics():
     """rocBLAS darf standardmaessig GEMM-Kernel mit atomarer Teilsummen-Addition waehlen; deren Summationsreihenfolge
     schwankt von Lauf zu Lauf. Gesehen 01.12.2026 bei der Shift-Faltung des VAE (kleines K, sehr grosses N): Kodieren
@@ -158,6 +199,8 @@ def main():
     srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
     praezision = cfg.get("precision", "mixed")
     m = cfg["model"]
+    global QUALITY_FP16_ANTEIL
+    QUALITY_FP16_ANTEIL = float(cfg.get("quality_fp16_share", QUALITY_FP16_ANTEIL))
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -174,7 +217,7 @@ def main():
     name = torch.cuda.get_device_name(device)
     log(f"Worker {a.wid}: {name}, PCI-Bus {bus}, Praezision {praezision}, "
         f"VRAM-Grenze fuer PyTorch {vram_grenze / 2**30:.1f} von {vram_gesamt / 2**30:.1f} GiB, "
-        f"Flash-Kernel D=128: {os.environ.get('FT_FLASH_AVANTI128', 'alt')}")
+        f"Flash-Kernel D=128: {os.environ.get('FT_FLASH_AVANTI128', 'alt')} (je Auftrag umschaltbar: flash)")
     srv.post("register", {"state": "loading", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
 
     info = flux2_utils.FLUX2_MODEL_INFO[m["model_version"]]
@@ -185,21 +228,44 @@ def main():
     ae.eval()
     ae = vae_schnell.Vae(ae)  # fp32 + fp16-Decoder, Shift-Faltung, Attention in Bloecken (api\vae_schnell.py)
     dit_dtype = torch.float32  # mixed und fp32: Gewichte fp32 (mixed rechnet die Matmuls per Autocast in fp16)
-    modell = flux2_utils.load_flow_model(device, info, m["dit"], "torch", False, device, dit_dtype)
-    modell.to(device).eval().requires_grad_(False)
-    torch.cuda.empty_cache()
-    if praezision == "mixed":
-        # Turbo "voll" vorbereiten: int8-Gewichte je Ausgangskanal (aus fp32), danach Linear-Gewichte der Bloecke in
-        # fp16 ablegen. Unter autocast fp16 ist das pixelgleich (geprueft 29.11.2026) und spart ~7,7 GB, sodass die
-        # int8-Gewichte (~3,9 GB) und der VAE-Decode (~9 GB am Stueck) Platz haben.
-        t1 = time.time()
-        if cfg.get("w8a8", True):
-            n_w8 = w8a8.einbauen(modell, danach_fp16=True)
-            log(f"W8A8 (Turbo voll) vorbereitet: {n_w8} Linear-Schichten int8, Gewichte fp16 ({time.time() - t1:.1f} s)")
-        else:
-            log(f"Linear-Gewichte fp16: {w8a8.gewichte_fp16(modell)} Schichten (W8A8 abgeschaltet)")
     lora_dtype = torch.float16 if praezision == "mixed" else torch.float32
-    schalter = LoraSchalter(modell, lora_dtype, device, int(cfg.get("lora_cache_per_worker", 2)))
+    # DiT-Varianten (seit 01.12.2026): Standard aus der Config, Alternativen (z. B. distilled "klein-4b") vom Server
+    # in FT_DIT_ALTERNATIVEN. Eine Alternative wird bei Bedarf STATT des geladenen DiT geladen (nie beide zugleich);
+    # Text-Encoder und VAE sind bei FLUX.2-klein-4B base und distilled gleich und bleiben.
+    dit_pfade = {m["model_version"]: m["dit"], **json.loads(os.environ.get("FT_DIT_ALTERNATIVEN", "{}"))}
+
+    def lade_dit(version):
+        info_v = flux2_utils.FLUX2_MODEL_INFO[version]
+        modell_v = flux2_utils.load_flow_model(device, info_v, dit_pfade[version], "torch", False, device, dit_dtype)
+        modell_v.to(device).eval().requires_grad_(False)
+        torch.cuda.empty_cache()
+        if praezision == "mixed":
+            # Turbo "voll" vorbereiten: int8-Gewichte je Ausgangskanal (aus fp32), danach Linear-Gewichte der Bloecke
+            # in fp16 ablegen. Unter autocast fp16 ist das pixelgleich (geprueft 29.11.2026) und spart ~7,7 GB.
+            t1 = time.time()
+            if cfg.get("w8a8", True):
+                n_w8 = w8a8.einbauen(modell_v, danach_fp16=True)
+                log(f"W8A8 (Turbo voll) vorbereitet: {n_w8} Linear-Schichten int8, Gewichte fp16 ({time.time() - t1:.1f} s)")
+                # SmoothQuant-Satz fuer speed/superspeed (+3,4 GB) nur bei Bedarf: erzeuge() legt ihn beim ersten
+                # solchen Auftrag an (~1 s, pixelgleich) und gibt ihn bei anderen Auftraegen und vor grossen
+                # VAE-Decodes wieder frei. Hier nur die Kalibrierdatei pruefen.
+                global SMOOTHQUANT_PFAD
+                w8a8.GLATT_SCHICHTEN = 0
+                SMOOTHQUANT_PFAD = None
+                kal = cfg.get("smoothquant", SMOOTHQUANT_STANDARD)
+                if kal:
+                    kal = kal if os.path.isabs(kal) else os.path.join(os.path.dirname(os.path.abspath(__file__)), kal)
+                    if os.path.exists(kal):
+                        SMOOTHQUANT_PFAD = kal
+                        log(f"SmoothQuant bereit (bei Bedarf): {os.path.basename(kal)}")
+                    else:
+                        log(f"SmoothQuant-Kalibrierung fehlt ({kal}) - speed/superspeed rechnen ohne Glaettung")
+            else:
+                log(f"Linear-Gewichte fp16: {w8a8.gewichte_fp16(modell_v)} Schichten (W8A8 abgeschaltet)")
+        return modell_v, info_v, LoraSchalter(modell_v, lora_dtype, device, int(cfg.get("lora_cache_per_worker", 2)))
+
+    dit_version = m["model_version"]
+    modell, info, schalter = lade_dit(dit_version)
     belegt = torch.cuda.memory_allocated(device) / 2**30
     log(f"Modelle geladen in {time.time() - t0:.0f} s, belegt {belegt:.1f} GB")
 
@@ -237,7 +303,7 @@ def main():
     weg_seit = None
     while True:
         try:
-            antw = srv.post("next", {"lora_cache": schalter.cache_sigs()}, timeout=60)
+            antw = srv.post("next", {"lora_cache": schalter.cache_sigs(), "dit": dit_version}, timeout=60)
             weg_seit = None
         except requests.RequestException as e:
             weg_seit = weg_seit or time.time()
@@ -254,6 +320,23 @@ def main():
         if not auftrag:
             continue
         tid = auftrag["task_id"]
+        wunsch = auftrag.get("model") or m["model_version"]
+        if wunsch != dit_version:
+            if wunsch not in dit_pfade:
+                srv.post("failed", {"task_id": tid, "error": f"Modell {wunsch!r} ist im Worker nicht eingerichtet"})
+                continue
+            # DiT tauschen: erst das alte freigeben (LoRA-Hooks und int8-Gewichte haengen am Modell), dann laden
+            t1 = time.time()
+            log(f"Wechsle DiT {dit_version} -> {wunsch} ({dit_pfade[wunsch]})")
+            srv.post("progress", {"task_id": tid, "step": 0, "total": auftrag.get("steps", 0), "phase": "model"}, timeout=10)
+            modell = schalter = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            modell, info, schalter = lade_dit(wunsch)
+            dit_version = wunsch
+            log(f"DiT gewechselt auf {wunsch} in {time.time() - t1:.0f} s, belegt "
+                f"{torch.cuda.memory_allocated(device) / 2**30:.1f} GB")
+        auftrag["dit_version"] = dit_version
         try:
             ergebnis = erzeuge_mit_reserve(auftrag, srv, schalter, kodiere, ae, modell, info, device, praezision)
             srv.post("done", {"task_id": tid, **ergebnis})
@@ -370,9 +453,17 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     fortschritt(0, t["steps"], "prepare")
     # je Auftrag: Turbo true = int8-Q·K^T (scripts\flash_turbo.py); "w8a8" = Linear-Schichten int8 (scripts\w8a8.py);
     # "voll" = beides
-    stufe = t.get("turbo")
-    flash_gfx906.TURBO = stufe is True or stufe == "voll"
-    w8a8.AKTIV = stufe in ("w8a8", "voll")
+    # Turbo-Stufen (seit 02.12.2026, STUFEN): hd / quality / speed / superspeed
+    basis, glatt, fp16_schritte = turbo_stufe(t.get("turbo"), t["steps"])
+    flash_gfx906.TURBO = basis is True or basis == "voll"
+    w8a8.AKTIV = basis in ("w8a8", "voll")
+    glatt = smoothquant_bereitstellen(modell, glatt and basis in ("w8a8", "voll") and praezision == "mixed")
+    w8a8.GLATT = glatt
+    if fp16_schritte:  # quality: die ersten Schritte ohne int8 (Komposition), Umschalten in der Schleife
+        flash_gfx906.TURBO = w8a8.AKTIV = False
+    # Attention-Kernel je Auftrag (seit 01.12.2026): "v7" (1,25x, Turbo-Kernel 1,3x; Bilder weichen im Detail ab)
+    # oder der Standard aus der Config (flash_avanti128, ab Werk "v6"). Beide bleiben uebersetzt, Wechsel ~ms.
+    flash_gfx906.waehle(t.get("flash") or os.environ.get("FT_FLASH_AVANTI128", "alt"))
     schalter.setze(t["loras"])
     zeiten["lora_s"] = round(time.time() - t_start, 2)
 
@@ -418,7 +509,10 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     t0 = time.time()
     n = len(zeitplan) - 1
     for i, (t_curr, t_prev) in enumerate(zip(zeitplan[:-1], zeitplan[1:])):
-        t_vec = torch.full((x.shape[0],), t_curr, dtype=x.dtype, device=x.device)
+        if fp16_schritte and i == fp16_schritte:
+            flash_gfx906.TURBO = basis is True or basis == "voll"
+            w8a8.AKTIV = basis in ("w8a8", "voll")
+        t_vec =torch.full((x.shape[0],), t_curr, dtype=x.dtype, device=x.device)
         x_in, x_in_ids = x, x_ids
         if ref_tokens is not None:
             x_in = torch.cat((x, ref_tokens), dim=1)
@@ -446,6 +540,8 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     # Modus "alt": Der Decoder braucht bei 1024 px kurzzeitig ~9 GB am Stueck (im2col der Faltung mit 256 Kanaelen bei
     # voller Aufloesung). Liegen zwei grosse LoRAs im Cache, reicht das sonst nicht (gesehen 28.11.2026). Mit der
     # Shift-Faltung ("fp16"/"fp32") sind es 2 bzw. 4 GB, 2048 px am Stueck 8 bzw. 16 GB. Die Notfallwege bleiben.
+    if w8a8.GLATT_SCHICHTEN and (vae_modus != "fp16" or h * w > GLATT_FREI_AB_PIXEL):
+        smoothquant_bereitstellen(modell, False)  # SmoothQuant-Satz (3,4 GB) vor grossem Decode freigeben
     ae_dec = ae.fuer(vae_modus)
 
     def dekodieren(a):
@@ -505,10 +601,14 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
 
     meta = dict(t["meta"])
     meta.update({"duration_s": zeiten["total_s"], "timings": zeiten, "gpu_worker": srv.wid, "precision": praezision,
-                 "vae_decode": zeiten["vae"],
-                 "flash_kernel": os.environ.get("FT_FLASH_AVANTI128", "alt")
-                 + ("+turbo-int8qk" if t.get("turbo") is True or t.get("turbo") == "voll" else "")
-                 + ("+w8a8" if t.get("turbo") in ("w8a8", "voll") and praezision == "mixed" else "")})
+                 "vae_decode": zeiten["vae"], "model_version": t.get("dit_version"),
+                 "flash_kernel": flash_gfx906.AVANTI128
+                 + ("+turbo-int8qk" if basis is True or basis == "voll" else "")
+                 + ("+w8a8" if basis in ("w8a8", "voll") and praezision == "mixed" else "")
+                 + ("+smoothquant" if glatt else "")
+                 + (f"+fp16x{fp16_schritte}" if fp16_schritte else "")})
+    if t.get("turbo") in STUFEN:
+        meta["turbo_stage"] = t["turbo"]
     png = PngImagePlugin.PngInfo()
     text = json.dumps(meta, ensure_ascii=False)
     png.add_text("unsloth", text)

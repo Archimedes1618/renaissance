@@ -369,7 +369,17 @@ class Abfrager(QThread):
             if self.sensoren_an and zaehler % 2 == 0:
                 if self._sens is None:
                     self._sens = sensoren.Sensoren()
+                    self._mitschrift = sensoren.Mitschrift(LOG_DIR)
                 d["sensoren"] = self._sens.lesen() if not self._sens.fehler else {}
+                # Mitschrift (logs\sensoren_*.csv, sensoren_auffaellig.log) mit dem Auftrag je Karte
+                je_bus = None
+                if d.get("health") and isinstance(d.get("status"), dict):
+                    je_bus = {int(w["pci_bus"]): (w.get("id"), w.get("state"), w.get("task"))
+                              for w in d["status"].get("workers", []) if str(w.get("pci_bus", "")).isdigit()}
+                try:
+                    self._mitschrift.schreibe(d["sensoren"], je_bus)
+                except OSError:
+                    pass
             self.daten.emit(d)
             zaehler += 1
             self.jetzt.wait(2.0)
@@ -1092,10 +1102,25 @@ class Hauptfenster(QtWidgets.QMainWindow):
         f.addRow("Referenz", rr)
         self.test_turbo = QtWidgets.QComboBox()
         self.test_turbo.addItem("Aus (Standard, für Vergleichsreihen)", None)
-        self.test_turbo.addItem("Turbo: int8-Q·Kᵀ (~6 % schneller mit Referenz, leichte Abweichung)", True)
-        self.test_turbo.addItem("Turbo W8A8: Linear-Schichten int8 (~27 % schneller, deutlichere Abweichung)", "w8a8")
-        self.test_turbo.addItem("Turbo voll: W8A8 + int8-Q·Kᵀ (~33 % schneller, Ausreißer möglich)", "voll")
+        # benannte Stufen (02.12.2026), nach Qualität geordnet; Zeiten 1024 px, 20 Schritte (MESSWERTE.md 4.5)
+        self.test_turbo.addItem("Turbo HD: v7 ohne Quantisierung (~112 s, am nächsten an Gold)", "hd")
+        self.test_turbo.addItem("Turbo Quality: 40 % der Schritte fp16, dann W8A8 (~85 s)", "quality")
+        self.test_turbo.addItem("Turbo Speed: W8A8 + SmoothQuant (~70 s)", "speed")
+        self.test_turbo.addItem("Turbo Superspeed: W8A8 + SmoothQuant + int8-Q·Kᵀ (~66 s)", "superspeed")
+        self.test_turbo.insertSeparator(self.test_turbo.count())
+        self.test_turbo.addItem("Einzeln: int8-Q·Kᵀ (~6 % schneller mit Referenz, leichte Abweichung)", True)
+        self.test_turbo.addItem("Einzeln: W8A8 Linear-Schichten (~27 % schneller, deutlichere Abweichung)", "w8a8")
+        self.test_turbo.addItem("Einzeln: voll = W8A8 + int8-Q·Kᵀ (~33 % schneller, Ausreißer möglich)", "voll")
         f.addRow("Turbo", self.test_turbo)
+        self.test_flash = QtWidgets.QComboBox()
+        self.test_flash.addItem("Automatisch (v6; Turbo-Stufen mit v7)", None)
+        self.test_flash.addItem("v6 (bisheriger Kernel, für Vergleichsreihen)", "v6")
+        self.test_flash.addItem("v7: schnellere Attention (~4–14 % kürzer, Details weichen ab)", "v7")
+        f.addRow("Attention", self.test_flash)
+        self.test_modell = QtWidgets.QComboBox()
+        self.test_modell.addItem("Base (Standard, mit CFG)", None)
+        self.test_modell.addItem("Distilled klein-4B (ohne CFG, üblich 4–8 Schritte; Wechsel lädt ~30–60 s)", "klein-4b")
+        f.addRow("Modell", self.test_modell)
         links.addLayout(f)
         self.b_test = knopf("Bild erzeugen", primaer=True)
         self.b_test.clicked.connect(self._test_erzeugen)
@@ -1140,6 +1165,10 @@ class Hauptfenster(QtWidgets.QMainWindow):
                 "height": hoehe, "steps": self.test_steps.value(), "guidance": round(self.test_guidance.value(), 2)}
         if self.test_turbo.currentData() is not None:
             body["turbo"] = self.test_turbo.currentData()
+        if self.test_flash.currentData() is not None:
+            body["flash"] = self.test_flash.currentData()
+        if self.test_modell.currentData() is not None:
+            body["model"] = self.test_modell.currentData()
         if self.test_lora.currentIndex() > 0:
             body["loras"] = [{"id": self.test_lora.currentText(), "weight": 1.0}]
         ref = self.test_ref.text().strip()
@@ -1204,7 +1233,8 @@ class Hauptfenster(QtWidgets.QMainWindow):
         r = QtWidgets.QHBoxLayout()
         self.log_wahl = QtWidgets.QComboBox()
         for text, datei in (("Server", "server.log"), ("Worker MI50 #1", "worker0.log"), ("Worker MI50 #2", "worker1.log"),
-                            ("Konsole (Startfehler)", "server_konsole.log")):
+                            ("Konsole (Startfehler)", "server_konsole.log"),
+                            ("Karten: Last ohne Auftrag", "sensoren_auffaellig.log")):
             self.log_wahl.addItem(text, datei)
         self.log_wahl.currentIndexChanged.connect(self._log_laden)
         r.addWidget(self.log_wahl)
