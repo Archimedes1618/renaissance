@@ -349,6 +349,25 @@ FP8/NVFP4/GGUF, torch.compile/Hotswap, FlashAttention-3 und Rank 256 (Abschnitt 
 - **CFG als Batch 2** (nicht im Dokument): cond und uncond in einem Durchlauf. GEMMs mit M = 4608 sind auf rocBLAS
   schon ausgelastet. Gewinn vor allem bei den Text-GEMMs (M = 512) und den Hook-Starts, geschätzt 1–3 %.
   Aktivierungsspeicher etwa doppelt. Nicht pixelgleich (andere GEMM-Kacheln möglich). Erst nach 1/4 prüfen.
+- **Geprüft und verworfen: Gewichte in fp32-Register hochcasten, um Bandbreite zu sparen** (Idee des Nutzers,
+  04.12.2026):
+  - *Bandbreite:* Die Bandbreite hängt allein am Speicherformat. Ein fp16-Gewicht kostet beim Laden 2 Byte, egal
+    ob es danach im Register zu fp32 erweitert wird. Sparen lässt sich nur mit einem schmaleren Speicherformat, und
+    das ist schon umgesetzt: fp16-Gewichte (hd) bzw. int8 (W8A8).
+  - *Register:* Die VGPRs von gfx906 sind 32 Bit breit und werden schon voll genutzt: 2 × fp16 gepackt
+    (`v_dot2_f32_f16`, `v_pk_fma_f16`, 21,8 TF) bzw. 4 × int8 (`sdot4`, 43,5 TOPS). Gerechnet wird mit
+    fp32-Akkumulator. Hochcasten hieße fp32-FMA mit 10,9 TF, also halbe Rechenrate, und doppelt so viele VGPRs je
+    Kachel (v7 liegt mit 124 VGPR schon an der Grenze).
+  - *Gewichte als Engpass:* Die großen GEMMs sind rechen-, nicht gewichtsgebunden. `linear1` hat bei 1024 px
+    ~783 GFLOP auf 85–170 MB Gewicht. Der ganze DiT liest je Durchlauf einmal 3,9 GB (int8) bzw. 7,7 GB (fp16)
+    Gewichte, das sind ~4–8 ms von 1,65–2,8 s (< 0,5 %). rocBLAS erreicht schon 80–91 % der Spitze (MESSWERTE 1).
+  - *Wo der Grundsatz greift* („schmal im Speicher, breit im Register“): bei den bandbreitengebundenen
+    Aktivierungen, nicht bei den Gewichten. In `flux2_models.py` werden heute fp32-Kopien im Speicher angelegt:
+    `_ft_gp` (`gate.float() * out.float()`), RMSNorm (`x.float()`) und `apply_rope` (`xq/xk.float()`). Genau diese
+    fp32-Zwischentensoren würden die Kernel aus Ansatz 7 vermeiden: fp16/int8 laden, im Register fp32 rechnen,
+    schmal speichern. Der Residual-Strom selbst muss fp32 bleiben (Werte bis ~86.600 > fp16-Maximum).
+  - *Einziger gewichtsgebundener Teil:* die Modulations-, `txt_in`- und `img_in`-GEMVs mit fp32-Gewichten, die je
+    Aufruf nach fp16 gewandelt werden. Fällt unter „Modulation je Zeitschritt cachen“ oben, < 0,2 %.
 - **QKV-/MLP-Projektionen fusionieren** (wie im Dokument gefragt): Das ist durch die BFL-Struktur schon erledigt.
   Double-Blöcke haben `qkv` fusioniert, Single-Blöcke `linear1` = qkv+MLP-Eingang und `linear2` = Attention-Ausgang
   + MLP-Ausgang. Bild- und Textstrom haben verschiedene Gewichte und lassen sich nicht in ein GEMM legen. Für die
