@@ -265,9 +265,168 @@ Entrauschen 20,1–21,3 GB, Decode 21,3–24,6 GB (1024–1664 px); speed/supers
 Neuanlegen weiter pixelgleich. Die älteren Stufen wurden in einer anderen Sitzung mit 20,0 GB Grundbelegung gemessen
 (daher ~0,7 GB höher bei gleicher Rechnung).
 
+**2048 px (03.12.2026 nachts, Server-Job `test_reihe_modi.py einreihen_2048` auf Karte 0, Gold/alt/Speicher in-Prozess
+auf Karte 1, v4ext2, 3 Figuren, 20 Schritte):**
+
+| Stufe | Entrauschen 2048 px | TFLOPS | Spitze Entrauschen | zu Gold voll | zu Gold grob 64×64 |
+|---|---|---|---|---|---|
+| Gold (fp32, VAE fp16) | 1853,1 s | 4,1 | 29,3 GB | – | – |
+| alt (Stand 24.11.) | 813,0 s | 9,4 | 23,0 GB | 36,4 dB | 37,4 dB |
+| v6 ohne (Standard) | 641,8 s | 11,9 | 23,0 GB | 45,6 dB | 57,6 dB |
+| v6 w8a8 | 482,3 s (−25 %) | 15,9 | 23,1 GB | 25,5 dB | 32,8 dB |
+| hd | 588,5 s (−8 %) | 13,0 | 23,0 GB | 44,7 dB | 56,3 dB |
+| quality | 492,1 s (−23 %) | 15,6 | 23,1 GB | 27,6 dB | 35,3 dB |
+| speed | 805,0 s (+25 %) | 9,5 | 26,8 GB | 28,0 dB | 37,3 dB |
+| superspeed | 749,4 s (+17 %) | 10,2 | 26,8 GB | 26,3 dB | 35,1 dB |
+| *v7 w8a8 (speed ohne SQ)*¹ | 429,6 s (−33 %) | 17,8 | 23,1 GB | 25,5 dB | 33,5 dB |
+| *v7 voll (superspeed ohne SQ)*¹ | 374,9 s (−42 %) | 20,4 | 23,1 GB | 25,5 dB | 32,9 dB |
+| *speed, Tausch+Stücke*¹ | 453,1 s (−29 %) | 16,9 | 22,3 GB | 28,0 dB | 37,3 dB |
+| *superspeed, Tausch+Stücke*¹ | 395,1 s (−38 %) | 19,4 | 22,3 GB | 26,3 dB | 35,1 dB |
+
+¹ In-Prozess auf Karte 2 (03.12.2026 07:28–08:55, `api\test_referenz_tausch.py`, Bilder `*_tausch_stueck.png` in
+`test_output\referenz\reihe\`). Tausch+Stücke ist pixelgleich zu den Server-Bildern (99 dB, alle 3 Figuren).
+
+Rauschabstand je Figur bei 2048 px (voll, in Klammern grob 64×64), SmoothQuant-Gewinn = mit minus ohne:
+
+| Figur | v7 voll | superspeed | Gewinn | v7 w8a8 | speed | Gewinn | superspeed zu v7 voll direkt |
+|---|---|---|---|---|---|---|---|
+| Zauberer | 28,2 | 26,6 | −1,6 (−1,2) | 28,9 | 29,6 | +0,7 (+1,2) | 25,2 dB |
+| Ritter | 21,9 | 22,4 | +0,5 (+1,1) | 21,8 | 23,9 | +2,2 (+3,8) | 20,8 dB |
+| Frosch | 26,4 | 29,8 | +3,4 (+6,9) | 25,9 | 30,4 | +4,5 (+6,5) | 25,9 dB |
+| Mittel | 25,5 | 26,3 | +0,8 (+2,3) | 25,5 | 28,0 | +2,5 (+3,8) | |
+
+Die Streuung je Figur ist größer als der mittlere Gewinn; drei Figuren reichen für eine Aussage nicht. Bilder mit und
+ohne SmoothQuant sind untereinander nur 21–26 dB entfernt, also so weit wie jedes von Gold: Die Quantisierung
+verschiebt Details, SmoothQuant verschiebt sie nur anders. Die Reihe mit 12 Motiven bei 1024/1536 px steht in 4.6.
+
+Speed und Superspeed brechen bei 2048 px ein: Mit dem SmoothQuant-Satz (3,4 GB) steigt die Spitze von 23,1 auf
+26,8 GB, die Rechenleistung halbiert sich (~37,5 s je Schritt statt ~19–24 s). Die Speichermessung in-Prozess (2 Schritte)
+zeigt dasselbe: v7 w8a8 43,7 s und v7 voll 37,9 s, speed 81,3 s und superspeed 75,5 s. Bis 1664 px (Spitze 24,9 GB) tritt
+das nicht auf.
+
+Gegentest (03.12.2026 morgens, `api\test_smoothquant_2048.py`, Karte 2, 2048 px, 2 Schritte, v7, Ergebnis in
+`test_output\smoothquant_2048\`): v7 voll 37,2 s; v7 voll + 3,4 GB gefüllter Ballast-Tensor 58,9 s; superspeed 75,2 s;
+v7 voll + 5 GB Ballast 81,5 s; v7 voll danach wieder 37,2 s. Bei 1664 px superspeed 21,7 s gegen voll 20,6 s. **Ursache ist
+also der Speicher, nicht die SmoothQuant-Rechnung:** Gleich viel Ballast bremst ebenso. Der Treiber lagert dabei nicht
+aus (Windows-Zähler „Shared Usage“ der Karte bleibt bei 0,24 GB, „Dedicated Usage“ max. 30,4 GB). Stattdessen erreicht
+PyTorchs Speicherverwaltung die Grenze des Workers (VRAM 31,98 GB − `vram_reserve_gb` 2 = 29,98 GB reserviert): Sie gibt
+dann zwischengespeicherte Blöcke frei und fordert neu an, was unter ZLUDA teuer ist. Schon v7 voll ohne alles reserviert
+bei 2048 px 29,85 GB (belegt 27,3 GB mit Decode); jeder zusätzliche GB kostet Zeit, auch beim Decode (7 → 15 s mit Ballast).
+
+Abhilfe erprobt (03.12.2026, Karte 2, 2048 px, 20 Schritte, nur im Test, Worker noch unverändert):
+(a) `api\test_smoothquant_tausch.py` – geglätteter int8-Satz **ersetzt** die normalen int8-Gewichte statt daneben
+zu liegen; beim Freigeben entstehen sie neu aus den fp16-Gewichten (80/80 Schichten bitgleich zu denen aus fp32, nach dem
+Rücktausch wieder bitgleich, Anlegen 0,6–0,7 s): v7 voll 371,6 s, superspeed 585,9 s, speed 643,4 s – besser, aber
+noch zu langsam. Rest: `x2d.float() / s` legt zwei fp32-Kopien der ganzen Aktivierung an (bis ~0,8 GB je Kopie).
+(b) `api\test_smoothquant_stueck.py` – Tausch plus geglättete Schichten in Stücken von 2048 Zeilen
+(`x2d[i:j] / s`, fp32 per Typ-Hochstufung, bitgleich): **superspeed 395,9 s (+6,5 % zu v7 voll), speed 453,7 s
+(+5,5 % zu v7 w8a8 ~430 s)**, beide PIXELGLEICH zu den Server-Bildern mit doppeltem Satz. Bei 1024–1664 px kostete
+SmoothQuant bisher +2–3 %. Die frühere
+Messung „2048 px superspeed, Spitze 27,3 GB ohne Notfallweg“ (`test_turbo_stufen.py`) prüfte nur Pixelgleichheit und
+Speicher, nicht die Zeit. Für 2048 px ist derzeit quality die schnellste Turbo-Stufe. Gold rechnet ab 2048 px den VAE in
+fp16 (fp32-Decode passt nicht). Die LoRAs sind bei 2048 px im Layout weniger stabil: Auch alt liegt grob nur bei 37,4 dB
+(1024–1664 px: 47–49 dB), quality fällt auf 27,6 dB. Decode-Spitze bei 2048 px für alle Stufen 28,1 GB (Satz vorher
+freigegeben).
+
 Quelle: `api\test_w8a8_varianten.py`, `api\test_w8a8_varianten_auswerten.py`, `api\test_bf16_pavillon.ps1`,
 `api\test_output\w8a8_varianten\`
 (ergebnis.txt, tempo_gegen_gold.png, bogen_<figur>.png, bogen_pavillon_50.png, kalibrierung.txt).
+
+### 4.6 Was bringt SmoothQuant? 12 Motive gegen Gold (03.12.2026, In-Prozess, 20 Schritte)
+
+Gold (fp32) auf Karte 1, die vier Stufen v7 w8a8 / speed / v7 voll / superspeed auf Karte 2, je 1024 und 1536 px.
+6 Lauf-Sheets mit v4ext2-LoRA (Guidance 5: Fuchs, Roboter, Pirat, Mädchen, Skelett, Katze) und 6 Fotos ohne LoRA
+(Guidance 4: Fischer, Ramen, Tokio, Berge, Libelle, Bibliothek), je eigener Seed (101–106, 201–206). Keines der Motive
+stammt aus der SmoothQuant-Kalibrierung. Gewinn = Abstand zu Gold mit SmoothQuant minus ohne (voll, in Klammern grob 64×64):
+
+| Motiv | Art | speed 1024 | superspeed 1024 | speed 1536 | superspeed 1536 |
+|---|---|---|---|---|---|
+| Fuchs | Sheet | −1,1 (−1,7) | −0,1 (0,0) | +6,8 (+13,6)¹ | +6,5 (+13,2)¹ |
+| Roboter | Sheet | −0,5 (−0,5) | −1,6 (−0,7) | −0,1 (+1,3) | −0,4 (+1,2) |
+| Pirat | Sheet | −2,6 (−3,7) | −0,5 (−0,5) | −0,7 (−1,6) | −1,5 (−3,6) |
+| Mädchen | Sheet | −3,0 (−2,6) | −2,0 (−2,0) | −1,5 (−2,1) | +1,2 (+0,4) |
+| Skelett | Sheet | +2,7 (+2,2) | +2,5 (+2,8) | −1,7 (−0,2) | −2,0 (−0,9) |
+| Katze | Sheet | −3,1 (−4,2) | −2,7 (−4,2) | +1,7 (+2,7) | +0,9 (+2,2) |
+| Fischer | Foto | −3,5 (−4,5) | −1,6 (−2,9) | −5,4 (−4,9) | −5,6 (−6,2) |
+| Ramen | Foto | −1,7 (−1,1) | −1,5 (−1,1) | +11,1 (+11,5)¹ | +11,4 (+12,0)¹ |
+| Tokio | Foto | −6,5 (−8,0) | −2,2 (−2,7) | +1,2 (+1,9) | −0,5 (−0,3) |
+| Berge | Foto | +0,9 (+1,8) | −0,7 (−0,8) | +3,2 (+2,0) | +4,2 (+3,4) |
+| Libelle | Foto | +0,2 (+0,5) | +0,5 (+0,7) | +0,9 (+0,4) | +1,2 (+0,5) |
+| Bibliothek | Foto | −0,7 (−0,8) | +0,4 (+0,6) | −3,4 (−4,3) | −3,2 (−6,1) |
+| **Mittel** | | **−1,6** (−1,9) | **−0,8** (−0,9) | **+1,0** (+1,7) | **+1,0** (+1,3) |
+| **Median** | | −1,4 | −1,1 | +0,4 | +0,2 |
+| **positiv** | | 3/12 | 3/12 | 6/12 | 6/12 |
+| Mittel ohne ¹ | | | | −0,6 | −0,6 |
+
+¹ Ohne SmoothQuant kippt hier das Layout (v7 w8a8 / v7 voll nur 17,9 bzw. 21,5–21,7 dB zu Gold), mit SmoothQuant
+nicht. Umgekehrt kippt es beim Fischer 1536 px mit SmoothQuant (−5,4 / −5,6 dB).
+
+Ergebnis:
+- **Kein verlässlicher Gewinn.** Bei 1024 px ist SmoothQuant im Mittel schlechter (speed −1,6 dB, superspeed −0,8 dB,
+  nur 3 von 12 Motiven positiv). Bei 1536 px liegt das Mittel bei +1,0 dB, getragen von zwei Motiven, deren Layout
+  ohne SmoothQuant kippt. Ohne diese zwei ist das Mittel −0,6 dB. Über alle 24 Fälle: speed −0,3 dB, superspeed +0,1 dB.
+- Lauf-Sheets profitieren nicht mehr als Fotos (1024 px: Sheets 1 von 6 positiv), obwohl die Kalibrierung aus
+  Lauf-Sheets stammt. Die früheren +1 bis +3,5 dB (3 Figuren, 4.5) galten den Kalibrier-Figuren selbst.
+- SmoothQuant wirkt wie eine andere, ungefähr gleich große Störung: Es verschiebt Details und gelegentlich das
+  Layout in beide Richtungen, ohne die Bilder systematisch näher an Gold zu bringen.
+- Kosten: 3,4 GB Grafikspeicher, +2–3 % Zeit bis 1664 px, bei 2048 px im Server-Stand +87 % / +100 % (4.5).
+
+Quelle: `api\test_referenz.py` (Satz `sqreihe`), `api\test_sq_reihe_auswerten.py`, Bilder in
+`api\test_output\referenz\sqreihe\`, Ergebnis `api\test_output\referenz\sqreihe_ergebnis.txt`, Logs
+`lauf_sqreihe_gold_log.txt` und `lauf_sqreihe_mixed_log.txt`. Die große Reihe mit 20 Motiven und 180 Fällen steht in 4.7.
+
+### 4.7 SmoothQuant, große Reihe: 20 Motive, 180 Fälle (03.–05.12.2026, In-Prozess, 20 Schritte)
+
+Die 12 Motive aus 4.6 und 8 neue (Sheets: Drache, Ninja, Koch, Astronaut; Fotos: Oldtimer, Welpe, Leuchtturm, Wein).
+Bei 1024 px je 5 Seeds (Grundseed + 1000·k), bei 1280, 1536, 1664 und 2048 px je 1 Seed: 100 + 4 × 20 = 180 Fälle.
+Je Fall Gold (fp32) und die Stufen v7 w8a8, speed, v7 voll, superspeed, hd, quality. Beide Karten, Motive
+abwechselnd aufgeteilt, jede Karte rechnet Gold und Stufen ihrer Hälfte selbst. 2048 px über Tausch+Stücke (4.5).
+Gewinn = Abstand zu Gold mit SmoothQuant minus ohne, voll aufgelöst [dB]; KI = 95-%-Bootstrap-Intervall des Medians:
+
+| Größe | Fälle | speed Median [KI] | speed Mittel | pos. | superspeed Median [KI] | superspeed Mittel | pos. |
+|---|---|---|---|---|---|---|---|
+| 1024 | 100 | **−0,9** [−1,6; −0,6] | −1,1 | 31 % | **−1,0** [−1,5; −0,4] | −0,9 | 34 % |
+| 1280 | 20 | −1,9 [−2,5; +0,1] | −1,7 | 6/20 | −1,2 [−2,9; +1,5] | −0,7 | 8/20 |
+| 1536 | 20 | +0,5 [−0,8; +1,0] | +0,6 | 12/20 | +1,0 [−1,8; +1,5] | +0,8 | 11/20 |
+| 1664 | 20 | +0,6 [−0,4; +1,8] | +1,2 | 13/20 | +0,6 [−0,7; +2,1] | +1,1 | 11/20 |
+| 2048 | 20 | +0,1 [−0,7; +0,7] | −0,5 | 11/20 | −0,2 [−1,7; +0,6] | −0,4 | 8/20 |
+| **alle** | 180 | **−0,6** [−1,0; −0,1] | −0,7 | 41 % | **−0,5** [−1,0; −0,2] | −0,4 | 40 % |
+
+Prüfung auf Ausreißer:
+- **Ohne Fälle mit |Gewinn| > 3 dB** (Layout kippt in einer Richtung; 78 von 180 Fällen fallen weg): 1024 px
+  speed −0,5 [−0,9; −0,03], superspeed −0,5 [−1,1; +0,1]; über alle Größen −0,1 bzw. −0,3 dB. Das Vorzeichen bleibt.
+- 10-%-gestutztes Mittel ≈ Median (1024 px: −1,1 / −0,9 dB). Die Ausreißer fallen in beide Richtungen
+  (−14,2 bis +12,6 dB) und heben sich im Mittel ungefähr auf.
+- **Ein Motiv, eine Stimme** (Median über die 5 Seeds bei 1024 px): nur 4 von 20 Motiven positiv bei speed,
+  6 von 20 bei superspeed; Median der Motiv-Mediane −1,1 bzw. −0,9 dB. Deutlich negativ bei allen Seeds:
+  Katze (−3,3 / −3,0), Leuchtturm (−2,8 / −3,3), Pirat (−2,0 / −2,3), Oldtimer (−2,6 / −1,8).
+- Sheets und Fotos verhalten sich gleich (1024 px Median Sheets −0,8 / −0,4, Fotos −1,5 / −1,2 dB); die
+  Kalibrier-Herkunft aus Lauf-Sheets hilft nicht. Grob 64×64 gibt dasselbe Bild (1024 px −1,1 / −1,0 dB).
+- Die positiven Werte bei 1536/1664 px kommen aus je 20 Einzelfällen mit einem Seed, ihre Intervalle schließen
+  0 ein. Die +2,2 dB bei 2048 px aus 4.5 (3 Kalibrier-Figuren) bestätigen sich mit 20 Motiven nicht (Median +0,1 / −0,2).
+
+Rauschabstand der Stufen zu Gold, Median über alle Fälle je Größe, voll (grob 64×64) [dB]:
+
+| Größe | v7 w8a8 | speed | v7 voll | superspeed | hd | quality |
+|---|---|---|---|---|---|---|
+| 1024 | 24,6 (31,9) | 24,0 (30,4) | 24,7 (31,2) | 24,2 (31,1) | 43,0 (52,8) | 29,3 (37,8) |
+| 1280 | 24,1 (32,0) | 23,0 (28,8) | 24,1 (31,1) | 24,9 (29,2) | 41,3 (53,5) | 32,4 (41,7) |
+| 1536 | 24,4 (32,4) | 24,7 (31,6) | 24,2 (33,3) | 25,3 (31,2) | 43,4 (55,8) | 30,8 (41,1) |
+| 1664 | 23,5 (30,0) | 24,4 (29,6) | 23,8 (30,2) | 25,2 (30,8) | 44,6 (56,9) | 30,4 (40,3) |
+| 2048 | 22,6 (27,7) | 22,6 (28,2) | 23,1 (27,5) | 22,7 (28,0) | 40,9 (51,7) | 26,9 (34,4) |
+
+Ergebnis: **SmoothQuant bringt keinen Gewinn.** Der Median ist bei 1024 px und über alle 180 Fälle negativ, sein
+Intervall schließt 0 aus, und das bleibt so ohne Ausreißer und mit einer Stimme je Motiv. Bei den größeren Formaten
+ist es im Rahmen der Streuung neutral. Alle int8-Stufen liegen 23–25 dB von Gold, mit oder ohne SmoothQuant; hd
+(ohne Quantisierung) 41–45 dB, quality (40 % fp16-Schritte) 27–32 dB. SmoothQuant kostet 3,4 GB Grafikspeicher und
+bei 2048 px im Server-Stand die Hälfte der Geschwindigkeit (4.5). Im Bild wirkt SmoothQuant oft wie ein anderer
+Seed, v7 ohne ihn zeigt fast immer dasselbe Bild wie Gold. **Seit 05.12.2026 rechnen speed und superspeed ohne
+SmoothQuant** (= v7 + W8A8 bzw. v7 voll; wieder einschaltbar mit Config `"smoothquant": true`). Die Übersicht (`docs\results\uebersicht.png`)
+zeigt seit 05.12.2026 für Turbo/v7 diese Mediane, für Stand 24.11. und v6 weiter das Mittel der 3 Figuren aus 4.4.
+
+Quelle: `api\test_referenz.py` (Satz `sqgross`), `api\lauf_sqgross.ps1`, `api\test_sqgross_auswerten.py`, Bilder in
+`api\test_output\referenz\sqreihe\` (`sq_<motiv>[_s<seed>]_<größe>_<stufe>[_tausch_stueck].png`), Ergebnis
+`api\test_output\referenz\sqgross_ergebnis.txt`, Einzelwerte `sqgross_faelle.json`, Logs `lauf_sqgross_*.txt`.
 
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 

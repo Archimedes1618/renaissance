@@ -27,7 +27,10 @@ SERVER = f"http://127.0.0.1:{CFG['port']}"
 H = {"Authorization": f"Bearer {CFG['api_key']}"}
 JOBDATEI = os.path.join(AUS, "job.json")
 
-GROESSEN = [1024, 1280, 1536, 1664]
+GROESSEN = [1024, 1280, 1536, 1664, 2048]  # 2048 seit 03.12.2026, eigener Job (einreihen_2048)
+GROESSEN_BASIS = [1024, 1280, 1536, 1664]
+MODI_2048 = ("v6 ohne", "v6 w8a8", "hd", "quality", "speed", "superspeed")  # Linien der Uebersicht
+JOBDATEI_2048 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_output", "reihe_modi", "job_2048.json")
 MODI = {  # Name -> (flash, turbo)
     "v6 ohne": ("v6", None), "v6 w8a8": ("v6", "w8a8"), "v6 voll": ("v6", "voll"),
     "v7 w8a8": ("v7", "w8a8"), "v7 voll": ("v7", "voll"),
@@ -54,12 +57,12 @@ def kennung(p):
     return lora, figur, p["width"], modus
 
 
-def einreihen(nur_stufen=False):
+def einreihen(nur_stufen=False, nur_2048=False):
     items = []
-    loras = {"v4ext2": LORAS["v4ext2"]} if nur_stufen else LORAS
-    modi = {m: v for m, v in MODI.items() if (m in STUFEN_MODI) == nur_stufen}
+    loras = {"v4ext2": LORAS["v4ext2"]} if (nur_stufen or nur_2048) else LORAS
+    modi = {m: v for m, v in MODI.items() if (m in MODI_2048 if nur_2048 else (m in STUFEN_MODI) == nur_stufen)}
     for lora, lid in loras.items():  # nach LoRA gruppiert (Worker behalten sie im Cache), darin nach Groesse
-        for g in GROESSEN:
+        for g in ([2048] if nur_2048 else GROESSEN_BASIS):
             for figur, text in FIGUREN.items():
                 for modus, (flash, turbo) in modi.items():
                     it = {"prompt": VORLAGE.format(text), "seed": 11, "width": g, "height": g, "steps": 20,
@@ -67,13 +70,14 @@ def einreihen(nur_stufen=False):
                     if turbo:
                         it["turbo"] = turbo
                     items.append(it)
-    name = "Reihe Turbo-Stufen x Aufloesungen" if nur_stufen else "Reihe Modi x Aufloesungen"
+    name = ("Reihe 2048 px" if nur_2048 else
+            "Reihe Turbo-Stufen x Aufloesungen" if nur_stufen else "Reihe Modi x Aufloesungen")
     r = requests.post(f"{SERVER}/api/jobs", json={"items": items, "name": name, "skip_existing": False}, headers=H,
                       timeout=60)
     if r.status_code != 200:
         sys.exit(f"HTTP {r.status_code}: {r.text[:400]}")
     j = r.json()
-    with open(JOBDATEI_STUFEN if nur_stufen else JOBDATEI, "w", encoding="utf-8") as f:
+    with open(JOBDATEI_2048 if nur_2048 else JOBDATEI_STUFEN if nur_stufen else JOBDATEI, "w", encoding="utf-8") as f:
         json.dump({"job_id": j["job_id"]}, f)
     print(f"Job {j['job_id']}: {j['tasks']} Auftraege eingereiht")
 
@@ -81,7 +85,7 @@ def einreihen(nur_stufen=False):
 def job():
     """Beide Jobs (Modi und, falls eingereiht, Turbo-Stufen) als ein Ergebnis."""
     ds = []
-    for datei in (JOBDATEI, JOBDATEI_STUFEN):
+    for datei in (JOBDATEI, JOBDATEI_STUFEN, JOBDATEI_2048):
         if os.path.exists(datei):
             with open(datei, encoding="utf-8") as f:
                 jid = json.load(f)["job_id"]
@@ -212,6 +216,8 @@ if befehl == "einreihen":
     einreihen()
 elif befehl == "einreihen_stufen":
     einreihen(nur_stufen=True)
+elif befehl == "einreihen_2048":
+    einreihen(nur_2048=True)
 elif befehl == "status":
     d = job()
     print(f"Job {d['job_id']}: {d['status']} {d['counts']} von {d['total']}")
