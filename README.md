@@ -114,22 +114,47 @@ C:\flux-train\scripts\gen_timed.ps1 -Prompt "..." [-Size 1024] [-Steps 20] [-Dty
 
 ## Ergebnisse (Results)
 
-Stand 02.12.2026. Maßstab ist **Gold**: alles in fp32 gerechnet, auch Attention und VAE. Die Gewichte von
+Stand 05.12.2026. Maßstab ist **Gold**: alles in fp32 gerechnet, auch Attention und VAE. Die Gewichte von
 FLUX.2-klein sind bf16 und in fp32 exakt darstellbar, Gold ist also die genaue Auswertung des Modells. Alle Zahlen und
-Quellen stehen in `MESSWERTE.md` (Abschnitte 4.4 und 4.5).
+Quellen stehen in `MESSWERTE.md` (Abschnitte 4.4 bis 4.7). Den Rauschabstand der Turbo-Stufen zeigt die Übersicht
+als Median über 20 Motive und 180 Fälle (4.7), alles andere über die 3 Figuren der Tabelle.
 
 ![Übersicht: Zeit, TFLOPS, Speicher und Rauschabstand zu Gold je Stufe und Bildgröße](docs/results/uebersicht.png)
 
-Lauf-Sheets (v4ext2-Endstand, 3 Figuren, 20 Schritte, eine Karte), Mittel 1024 → 1664 px:
+Lauf-Sheets (v4ext2-Endstand, 3 Figuren, 20 Schritte, eine Karte), Mittel über die Figuren:
 
-| Stufe (`"turbo"`) | Entrauschen 1024 / 1664 px | zu Gold | Bemerkung |
-|---|---|---|---|
-| ohne (v6, Standard) | 118 / 370 s | 36–42 dB | bisheriger Server-Standard |
-| `"hd"` | 112 / 344 s | 38–43 dB | v7-Attention, keine Quantisierung |
-| `"quality"` | 86 / 277 s | 30–32 dB | 40 % der Schritte fp16, dann W8A8; Layout stabil |
-| `"speed"` | 69 / 236 s | 25–28 dB | W8A8 + SmoothQuant |
-| `"superspeed"` | 66 / 210 s | 25–27 dB | W8A8 + SmoothQuant + int8-Q·Kᵀ |
-| Gold (fp32) | 210 / 980 s | – | Referenz |
+| Stufe (`"turbo"`) | Entrauschen 1024 / 1664 / 2048 px | zu Gold 1024–1664 px | zu Gold 2048 px | Bemerkung |
+|---|---|---|---|---|
+| ohne (v6, Standard) | 118 / 370 / 642 s | 36–42 dB | 45,6 dB | bisheriger Server-Standard |
+| `"hd"` | 112 / 344 / 589 s | 38–43 dB | 44,7 dB | v7-Attention, keine Quantisierung |
+| `"quality"` | 86 / 277 / 492 s | 30–32 dB | 27,6 dB | 40 % der Schritte fp16, dann W8A8; Layout stabil |
+| `"speed"` | 68 / 231 / 430 s | 22–26 dB | 25,5 dB | v7 + W8A8 (seit 05.12.2026 ohne SmoothQuant) |
+| `"superspeed"` | 65 / 206 / 375 s | 22–26 dB | 25,5 dB | v7 + W8A8 + int8-Q·Kᵀ (seit 05.12.2026 ohne SmoothQuant) |
+| *speed mit SmoothQuant (bis 04.12.)* | 69 / 236 / 805 s¹ | 25–28 dB | 28,0 dB | abgeschaltet, Config `"smoothquant": true` |
+| *superspeed mit SmoothQuant (bis 04.12.)* | 66 / 210 / 749 s¹ | 25–27 dB | 26,3 dB | abgeschaltet, Config `"smoothquant": true` |
+| Gold (fp32) | 210 / 980 / 1853 s | – | – | Referenz |
+
+¹ Server-Stand. Mit getauschtem SmoothQuant-Satz und Glättung in Zeilenstücken (erprobt, pixelgleich, noch nicht im
+Server): `"speed"` 453 s, `"superspeed"` 395 s bei 2048 px. Die Übersicht oben zeigt diese erprobten Werte.
+
+Bis 04.12.2026 (mit SmoothQuant) brachen `"speed"` und `"superspeed"` bei 2048 px ein: Mit dem SmoothQuant-Satz liegt die Spitze beim Entrauschen bei
+26,8 GB statt 23,1 GB, die Rechenleistung fällt von ~20 auf ~10 TFLOPS und beide sind langsamer als `"hd"`. Ohne
+SmoothQuant (v7 + W8A8 bzw. v7 voll) läuft 2048 px normal schnell. Ein Gegentest mit 3,4 GB Ballast statt SmoothQuant
+bremst genauso: Ursache ist die Speichergrenze des Workers (PyTorch gibt Zwischenspeicher frei und fordert neu an),
+nicht die SmoothQuant-Rechnung. Für 2048 px ist im Server-Stand derzeit `"quality"` die schnellste Stufe. Erprobte
+Abhilfe: Die geglätteten int8-Gewichte ersetzen die normalen statt daneben zu liegen, und die Glättung läuft in
+Stücken zu 2048 Zeilen. Damit bleibt die Spitze bei 22,3 GB und SmoothQuant kostet bei 2048 px noch ~6 % Zeit.
+Der Gewinn an Rauschabstand streut bei 2048 px stark je Figur (superspeed −1,6 bis +3,4 dB, speed +0,7 bis +4,5 dB). Gold rechnet bei 2048 px den VAE in fp16 (fp32 passt nicht in den Speicher). Die LoRAs sind bei 2048 px im
+Layout weniger stabil; auch der Stand 24.11. liegt dort nur bei 36,4 dB zu Gold.
+
+**SmoothQuant bringt keinen Gewinn (große Reihe, 4.7).** Mit 20 Motiven (Sheets und Fotos), bei 1024 px je 5 Seeds,
+sonst je 1 Seed, zusammen 180 Fällen, liegt der Median des Gewinns bei 1024 px bei −0,9 dB (speed) bzw. −1,0 dB
+(superspeed), über alle Fälle bei −0,6 / −0,5 dB; das 95-%-Intervall schließt 0 aus. Das bleibt ohne Ausreißer
+(Fälle mit kippendem Layout) und mit einer Stimme je Motiv (4 bzw. 6 von 20 Motiven positiv). Die positiven Werte der
+3 Kalibrier-Figuren oben gelten nur für diese. Alle int8-Stufen liegen 23–25 dB von Gold, mit oder ohne SmoothQuant.
+Im Bild wirkt SmoothQuant oft wie ein anderer Seed, während v7 ohne ihn trotz gleichen Rauschabstands fast immer
+dasselbe Bild wie Gold zeigt. **Seit 05.12.2026 rechnen speed und superspeed deshalb ohne SmoothQuant**; das spart
+3,4 GB und beseitigt den Einbruch bei 2048 px.
 
 Bildreihen (Spalten: Originale vom 23.11., Gold und die Entwicklungsstufen; darunter der Abstand zu Gold mit gleicher
 Schrittzahl). Unterhalb von ~35 dB bleiben Komposition, Bäume und Spiegelung gleich; es kippen Details wie die

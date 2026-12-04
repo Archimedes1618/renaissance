@@ -27,11 +27,19 @@ TITEL = {"gold": "Gold (alles fp32)", "alt": "Stand 24.11. (alt)", "v6_w8a8_vaea
 # (bisherige Turbo-Stufe) und die vier benannten Turbo-Stufen. Die uebrigen Zwischenstaende stehen in ergebnis.txt
 # und in den Boegen. Farben: dataviz-Referenzpalette, Reihenfolge so, dass Nachbarn trennbar bleiben (validate_palette:
 # alles PASS, Kontrast-WARN fuer Gruen/Gelb/Rosa -> Legende + Tabelle); Gold in neutraler Tinte als Bezug.
-UEBERSICHT = ["gold", "alt", "v6_ohne", "v6_w8a8", "hd", "quality", "speed", "superspeed"]
+# Seit 03.12.2026 zusaetzlich v7 + w8a8 und v7 + voll (= speed / superspeed ohne SmoothQuant): gleiche Farbe wie die
+# Stufe mit SmoothQuant, aber gestrichelt und mit hohlen Punkten (doppelte Kodierung statt 9./10. Farbton).
+# Seit 05.12.2026 sind speed/superspeed im Server ohne SmoothQuant (= v7 + w8a8 / v7 + voll, MESSWERTE.md 4.7):
+# durchgezogen jetzt die heutigen Stufen, gestrichelt/hohl die alten Stufen mit SmoothQuant (bis 04.12.2026).
+UEBERSICHT = ["gold", "alt", "v6_ohne", "v6_w8a8", "hd", "quality", "v7_w8a8", "speed", "v7_voll", "superspeed"]
+GESTRICHELT = {"speed": "v7_w8a8", "superspeed": "v7_voll"}
+LEGENDE = {"v7_w8a8": "Turbo Speed (v7 + w8a8)", "v7_voll": "Turbo Superspeed (v7 + voll)",
+           "speed": "Speed mit SmoothQuant (bis 04.12.)", "superspeed": "Superspeed mit SQ (bis 04.12.)"}
 FARBE = {"gold": "#52514e", "alt": "#2a78d6", "v6_ohne": "#1baf7a", "v6_w8a8": "#eda100", "hd": "#e87ba4",
-         "quality": "#008300", "speed": "#6250d6", "superspeed": "#eb6834"}
+         "quality": "#008300", "v7_w8a8": "#6250d6", "v7_voll": "#eb6834"}
+FARBE.update({k: FARBE[v] for k, v in GESTRICHELT.items()})
 FLAECHE, TINTE, TINTE2, GITTER = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e5e1"
-GROESSEN = [1024, 1280, 1536, 1664]
+GROESSEN = [1024, 1280, 1536, 1664, 2048]
 FIGUREN = ["zauberer", "ritter", "frosch"]
 
 
@@ -84,10 +92,32 @@ def grob(a):
     return np.asarray(Image.fromarray(a.astype(np.uint8)).resize((64, 64), Image.BOX), dtype=np.float64)
 
 
-def feld(z, box, titel, einheit, daten, ymin=None):
+def sqgross_psnr():
+    """Seit 05.12.2026: Rauschabstand der Turbo-Stufen (und v7 ohne SQ) aus der grossen SmoothQuant-Reihe
+    (test_sqgross_auswerten.py, 20 Motive, 1024 px mit 5 Seeds, sonst 1 Seed): Median je Groesse, voll und grob.
+    Liefert ({stufe: {groesse: dB}}, {stufe: {groesse: dB}}, Fallzahl je Groesse) oder None."""
+    p = os.path.join(REF, "sqgross_faelle.json")
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        faelle = json.load(f)
+    voll, grob_, n = {}, {}, {}
+    for s in ("hd", "quality", "speed", "v7_w8a8", "superspeed", "v7_voll"):
+        for g in GROESSEN:
+            sel = [x for x in faelle if x["groesse"] == g and s in x["voll"]]
+            if sel:
+                voll.setdefault(s, {})[g] = statistics.median(x["voll"][s] for x in sel)
+                grob_.setdefault(s, {})[g] = statistics.median(x["grob"][s] for x in sel)
+                n[g] = len(sel)
+    return voll, grob_, n
+
+
+def feld(z, box, titel, einheit, daten, ymin=None, unter=None):
     """Liniendiagramm in box=(x0,y0,x1,y1): daten {stufe: {groesse: wert}}; eine Achse, Gitter dezent."""
     x0, y0, x1, y1 = box
     z.text((x0, y0), f"{titel} [{einheit}]", font=F_TITEL, fill=TINTE)
+    if unter:
+        z.text((x0, y0 + 22), unter, font=F_KLEIN, fill=TINTE2)
     L, R, O, U = x0 + 52, x1 - 12, y0 + 44, y1 - 34
     werte = [w for s, d in daten.items() if s in UEBERSICHT for w in d.values()]
     if not werte:
@@ -114,19 +144,46 @@ def feld(z, box, titel, einheit, daten, ymin=None):
             continue
         pkt = [(xv(g), yv(d[g])) for g in GROESSEN if g in d]
         if len(pkt) > 1:
-            z.line(pkt, fill=FARBE[stufe], width=2, joint="curve")
+            if stufe in GESTRICHELT:
+                for a, b in zip(pkt, pkt[1:]):
+                    strich(z, a, b, FARBE[stufe])
+            else:
+                z.line(pkt, fill=FARBE[stufe], width=2, joint="curve")
         for x, y in pkt:  # 2px Flaechenring um die Markierung, damit sich Punkte nicht verschmelzen
-            z.ellipse([x - 6, y - 6, x + 6, y + 6], fill=FLAECHE)
-            z.ellipse([x - 4.5, y - 4.5, x + 4.5, y + 4.5], fill=FARBE[stufe])
+            punkt(z, x, y, stufe)
+
+
+def strich(z, a, b, farbe, an=7, aus=5):
+    """gestrichelte Linie von a nach b"""
+    lang = math.hypot(b[0] - a[0], b[1] - a[1])
+    if not lang:
+        return
+    t = 0.0
+    while t < lang:
+        t1 = min(t + an, lang)
+        z.line([(a[0] + (b[0] - a[0]) * t / lang, a[1] + (b[1] - a[1]) * t / lang),
+                (a[0] + (b[0] - a[0]) * t1 / lang, a[1] + (b[1] - a[1]) * t1 / lang)], fill=farbe, width=2)
+        t += an + aus
+
+
+def punkt(z, x, y, stufe):
+    z.ellipse([x - 6, y - 6, x + 6, y + 6], fill=FLAECHE)
+    if stufe in GESTRICHELT:  # hohl
+        z.ellipse([x - 4.5, y - 4.5, x + 4.5, y + 4.5], fill=FLAECHE, outline=FARBE[stufe], width=2)
+    else:
+        z.ellipse([x - 4.5, y - 4.5, x + 4.5, y + 4.5], fill=FARBE[stufe])
 
 
 def legende(z, x, y, stufen):
     for i, s in enumerate(stufen):
-        xx = x + (i % 4) * 250
-        yy = y + (i // 4) * 24
-        z.line([(xx, yy + 9), (xx + 22, yy + 9)], fill=FARBE[s], width=2)
-        z.ellipse([xx + 6.5, yy + 4.5, xx + 15.5, yy + 13.5], fill=FARBE[s])
-        z.text((xx + 30, yy), TITEL[s], font=F, fill=TINTE)
+        xx = x + (i % 5) * 326
+        yy = y + (i // 5) * 24
+        if s in GESTRICHELT:
+            strich(z, (xx, yy + 9), (xx + 22, yy + 9), FARBE[s], an=5, aus=3)
+        else:
+            z.line([(xx, yy + 9), (xx + 22, yy + 9)], fill=FARBE[s], width=2)
+        punkt(z, xx + 11, yy + 9, s)
+        z.text((xx + 30, yy), LEGENDE.get(s, TITEL[s]), font=F, fill=TINTE)
 
 
 def reihe_daten(zeilen):
@@ -136,7 +193,7 @@ def reihe_daten(zeilen):
     for r in zeilen:
         if r["satz"] == "reihe":
             _, figur, g = r["name"].split("_")
-            d[(figur, int(g), r["stufe"])] = {"pfad": os.path.join(REF, "reihe", f"{r['name']}_{r['stufe']}.png"),
+            d[(figur, int(g), r["stufe"])] = {"pfad": r.get("pfad") or os.path.join(REF, "reihe", f"{r['name']}_{r['stufe']}.png"),
                                               "denoise_s": r["denoise_s"]}
             flops[(figur, int(g))] = r["flops"]
     csvp = os.path.join(MODI, "zeiten.csv")
@@ -149,6 +206,11 @@ def reihe_daten(zeilen):
                 d[(r["figur"], int(r["groesse"]), stufe)] = {
                     "pfad": os.path.join(MODI, f"v4ext2_{r['figur']}_{r['groesse']}_{stufe}.png"),
                     "denoise_s": float(r["entrauschen_s"])}
+    # Zeilen mit "variante" (z. B. SmoothQuant Tausch + Stuecke, test_referenz_tausch.py) gehen den Server-Zeiten vor
+    for r in zeilen:
+        if r["satz"] == "reihe" and r.get("variante"):
+            _, figur, g = r["name"].split("_")
+            d[(figur, int(g), r["stufe"])] = {"pfad": r["pfad"], "denoise_s": r["denoise_s"]}
     for (figur, g, s), e in d.items():
         e["flops"] = flops.get((figur, g))
     return d
@@ -187,6 +249,13 @@ def main():
     tf = mittel(d, lambda e, f, g: e["flops"] / e["denoise_s"] / 1e12 if e.get("flops") else None)
     ps = mittel(d, lambda e, f, g: zu_gold(e, f, g))
     psg = mittel(d, lambda e, f, g: zu_gold(e, f, g, True))
+    ps3, psg3 = {k: dict(v) for k, v in ps.items()}, {k: dict(v) for k, v in psg.items()}  # 3 Figuren, fuer die Tabelle
+    sqg = sqgross_psnr()
+    unter_ps = None
+    if sqg:
+        ps.update(sqg[0])
+        psg.update(sqg[1])
+        unter_ps = f"Turbo/v7: Median 20 Motive (bei 1024: {sqg[2].get(1024, 0)} Faelle); alt/v6: 3 Figuren"
     sp_e, sp_d = {}, {}
     for r in zeilen:
         if r["satz"] == "speicher":
@@ -194,33 +263,38 @@ def main():
             sp_d.setdefault(r["stufe"], {})[r["groesse"]] = r["spitze_dec_gb"]
 
     # Uebersicht 3 x 2 Felder
-    B, H = 1680, 1060
+    B, H = 1680, 1084
     img = Image.new("RGB", (B, H), FLAECHE)
     z = ImageDraw.Draw(img)
     z.text((24, 16), "FLUX.2-klein-base-4B auf MI50 (gfx906): Entwicklungsstufen von Gold bis heute", font=schrift(22, True),
            fill=TINTE)
     z.text((24, 48), "Lauf-Sheets v4ext2-Endstand (Zauberer, Ritter, Frosch), Seed 11, 20 Schritte, Guidance 5, eine Karte; "
                      "Mittel ueber 3 Figuren. Speicher: Spitze mit 2 Schritten; "
-                     + ("Turbo-Stufen mit SmoothQuant bei Bedarf wie im Server."
+                     + ("SmoothQuant-Stufen mit Satz bei Bedarf."
                         if any(r.get("stufe") == "speed" and r["satz"] == "speicher" for r in zeilen)
                         else "Speicher der Turbo-Stufen noch nicht gemessen."), font=F, fill=TINTE2)
-    legende(z, 24, 80, UEBERSICHT)
-    w, h = (B - 48) // 3, (H - 150) // 2
+    z.text((24, 70), "Seit 05.12.2026 rechnen Speed/Superspeed ohne SmoothQuant (durchgezogen). Gestrichelt: der alte Stand "
+                     "mit SmoothQuant, bei 2048 px mit getauschtem Satz und Glaettung in Stuecken.", font=F, fill=TINTE2)
+    legende(z, 24, 98, UEBERSICHT)
+    w, h = (B - 48) // 3, (H - 174) // 2
     felder = [("Entrauschen je Bild", "s", zeit, None), ("Effektive Rechenleistung (DiT)", "TFLOPS", tf, None),
               ("Spitzen-Grafikspeicher Entrauschen", "GB", sp_e, None),
               ("Spitzen-Grafikspeicher VAE-Decode", "GB", sp_d, None),
               ("Rauschabstand zu Gold, volle Aufloesung", "dB", ps, None),
               ("Rauschabstand zu Gold, grob 64x64 (Layout)", "dB", psg, None)]
     for i, (t, e, daten, ymin) in enumerate(felder):
-        x0, y0 = 24 + (i % 3) * w, 140 + (i // 3) * h
-        feld(z, (x0, y0, x0 + w - 24, y0 + h - 16), t, e, daten, ymin)
+        x0, y0 = 24 + (i % 3) * w, 164 + (i // 3) * h
+        feld(z, (x0, y0, x0 + w - 24, y0 + h - 16), t, e, daten, ymin, unter_ps if e == "dB" else None)
     img.save(os.path.join(REF, "uebersicht.png"))
 
     # Tabelle
     txt = []
     for titel, daten, fmt in (("Entrauschen je Bild [s]", zeit, "{:8.1f}"), ("Effektive TFLOPS (DiT)", tf, "{:8.2f}"),
                               ("Spitze Entrauschen [GB]", sp_e, "{:8.1f}"), ("Spitze VAE-Decode [GB]", sp_d, "{:8.1f}"),
-                              ("PSNR zu Gold [dB]", ps, "{:8.1f}"), ("PSNR grob 64x64 zu Gold [dB]", psg, "{:8.1f}")):
+                              ("PSNR zu Gold [dB], Mittel 3 Figuren", ps3, "{:8.1f}"),
+                              ("PSNR grob 64x64 zu Gold [dB], Mittel 3 Figuren", psg3, "{:8.1f}"),
+                              ("PSNR zu Gold [dB], Uebersicht (Turbo/v7: Median 20 Motive)", ps, "{:8.1f}"),
+                              ("PSNR grob 64x64 zu Gold [dB], Uebersicht", psg, "{:8.1f}")):
         txt += ["", titel, f"{'Stufe':<16}" + "".join(f"{g:>8}" for g in GROESSEN)]
         for s in STUFEN:
             if s in daten:

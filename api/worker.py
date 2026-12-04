@@ -41,14 +41,17 @@ def log(*a):
 # Turbo-Stufen (02.12.2026, Messung MESSWERTE.md 4.5: 1024 px, 20 Schritte, Lauf-Sheets, Abstand zu Gold):
 #   hd          keine Quantisierung (mit v7: ~112 s Entrauschen, 36-42 dB)
 #   quality     erste 40 % der Schritte ohne int8, danach W8A8 (~85 s, ~30 dB)
-#   speed       W8A8 + SmoothQuant (~70 s, ~28 dB)
-#   superspeed  W8A8 + SmoothQuant + int8-Q·K^T (~66 s, ~27 dB)
+#   speed       W8A8 (~68 s, ~25 dB)
+#   superspeed  W8A8 + int8-Q·K^T (~65 s, ~25 dB)
+# SmoothQuant ist seit 05.12.2026 standardmaessig aus (MESSWERTE.md 4.7: 20 Motive, 180 Faelle, Gewinn im Median
+# -0,5 bis -1 dB, wirkt eher wie ein anderer Seed; dazu 3,4 GB und der Einbruch bei 2048 px). Config "smoothquant":
+# true (Standarddatei) oder ein Pfad schaltet die Glaettung fuer speed/superspeed wieder ein.
 # Die alten Werte true / "w8a8" / "voll" bleiben unveraendert (ohne Glaettung). Den Attention-Kernel (v7 fuer die
 # Stufen) setzt der Server; v6 bleibt je Auftrag waehlbar.
 STUFEN = {"hd": (None, False, 0.0), "quality": ("w8a8", False, None), "speed": ("w8a8", True, 0.0),
           "superspeed": ("voll", True, 0.0)}
 QUALITY_FP16_ANTEIL = 0.4  # gemessen: 8 von 20 Schritten; Config "quality_fp16_share"
-SMOOTHQUANT_STANDARD = r"kalibrierung\smoothquant_v4ext2.pt"  # relativ zu api\; Config "smoothquant" (false = aus)
+SMOOTHQUANT_STANDARD = r"kalibrierung\smoothquant_v4ext2.pt"  # relativ zu api\; Config "smoothquant" (Standard aus)
 SMOOTHQUANT_PFAD = None  # gesetzt von lade_dit, wenn die Kalibrierdatei da ist (Satz wird bei Bedarf angelegt)
 # Vor dem VAE-Decode wird der Satz freigegeben, wenn der Decode viel Speicher braucht: VAE nicht "fp16" oder Bild
 # groesser als 1600x1600 px (gemessen v7 voll: Decode-Spitze 1664 px 25,3 GB; 2048 px hochgerechnet ~28 GB, mit
@@ -252,8 +255,12 @@ def main():
                 global SMOOTHQUANT_PFAD
                 w8a8.GLATT_SCHICHTEN = 0
                 SMOOTHQUANT_PFAD = None
-                kal = cfg.get("smoothquant", SMOOTHQUANT_STANDARD)
-                if kal:
+                kal = cfg.get("smoothquant", False)  # seit 05.12.2026 Standard aus (MESSWERTE.md 4.7)
+                if kal is True:
+                    kal = SMOOTHQUANT_STANDARD
+                if not kal:
+                    log("SmoothQuant aus (Standard): speed = v7 + W8A8, superspeed = v7 voll")
+                else:
                     kal = kal if os.path.isabs(kal) else os.path.join(os.path.dirname(os.path.abspath(__file__)), kal)
                     if os.path.exists(kal):
                         SMOOTHQUANT_PFAD = kal

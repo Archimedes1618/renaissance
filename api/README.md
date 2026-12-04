@@ -55,7 +55,7 @@ C:\flux-train\api\start_api.ps1
 
 | `flash_avanti128` | Flash-Vorwärtskernel für head_dim 128 (fehlt = `"v6"`, seit 29.11.2026): `"v5"` 512 Threads, 128×32 Blöcke, 1,38–1,41× schneller als La Ruotas Standard `"alt"` bei gleichem Fehler gegen fp32 (Aktions-Sheet −13 %, Lauf 1024 −7 %). `"v6"` = v5 + V per `ds_read_b128` + DPP-Zeilenreduktion, 1,53× (Aktions-Sheet −16 %). `"v2"` = 256 Threads, 1,32×. Messung: `scripts\flash_varianten.py`, `scripts\profil_schritt.py`. Gilt nur für den Server, das Training bleibt bei `"alt"` |
 | `turbo_stage_flash` | Attention-Kernel der benannten Turbo-Stufen ohne ausdrückliches `flash` (fehlt = `"v7"`, seit 02.12.2026) |
-| `smoothquant` | Kalibrierdatei für SmoothQuant (fehlt = `kalibrierung\smoothquant_v4ext2.pt`, relativ zu `api\`); `false` = speed/superspeed ohne Glättung (der Satz mit 3,4 GB entsteht sonst nur bei Bedarf) |
+| `smoothquant` | SmoothQuant für speed/superspeed (fehlt/`false` = aus, Standard seit 05.12.2026, MESSWERTE.md 4.7); `true` = `kalibrierung\smoothquant_v4ext2.pt` oder ein Pfad zur Kalibrierdatei (relativ zu `api\`); der Satz mit 3,4 GB entsteht dann nur bei Bedarf |
 | `quality_fp16_share` | Anteil der fp16-Schritte bei `"turbo": "quality"` (fehlt = 0,4) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
@@ -185,22 +185,25 @@ Body von `generate`:
   `test_reproduzierbar.py`.
 
 - **Benannte Turbo-Stufen** (seit 02.12.2026, `"turbo": "<stufe>"`, auch „Turbo HD“, `turbo_speed` usw.), nach
-  Qualität geordnet. Gemessen gegen Gold (alles fp32) bei 1024 px, 20 Schritten, drei Lauf-Sheets (MESSWERTE.md 4.5):
+  Qualität geordnet. Entrauschen bei 1024 px, 20 Schritten (Lauf-Sheets, MESSWERTE.md 4.4/4.5); Abstand zu Gold
+  (alles fp32) als Median über 20 Motive, 1024–1664 px (MESSWERTE.md 4.7):
 
   | Stufe | Rechenweg | Entrauschen | zu Gold |
   |---|---|---|---|
-  | `"hd"` | v7, keine Quantisierung | ~112 s | 36–42 dB |
-  | `"quality"` | erste 40 % der Schritte fp16, dann W8A8 | ~85 s | ~30 dB |
-  | `"speed"` | W8A8 + SmoothQuant | ~70 s | ~28 dB |
-  | `"superspeed"` | W8A8 + SmoothQuant + int8-Q·Kᵀ | ~66 s | ~27 dB |
+  | `"hd"` | v7, keine Quantisierung | ~112 s | 41–45 dB |
+  | `"quality"` | erste 40 % der Schritte fp16, dann W8A8 | ~85 s | 29–32 dB |
+  | `"speed"` | W8A8 | ~68 s | 23–25 dB |
+  | `"superspeed"` | W8A8 + int8-Q·Kᵀ | ~65 s | 23–25 dB |
 
   Ohne ausdrückliches `flash` rechnen die Stufen mit v7 (Config `turbo_stage_flash`); `"flash": "v6"` geht weiter
-  und kombiniert jede Stufe mit dem bisherigen Kernel. SmoothQuant (`scripts\w8a8.py` `glaetten_laden`, α 0,5):
+  und kombiniert jede Stufe mit dem bisherigen Kernel. **SmoothQuant ist seit 05.12.2026 standardmäßig aus:** In der
+  großen Reihe (20 Motive, 180 Fälle) war der Gewinn im Median negativ (−0,5 bis −1 dB); SmoothQuant verschiebt
+  Details und Layout eher wie ein anderer Seed, während v7 ohne ihn fast immer dasselbe Bild wie Gold zeigt. Mit
+  Config `"smoothquant": true` wieder einschaltbar. Funktionsweise (`scripts\w8a8.py` `glaetten_laden`, α 0,5):
   Kanal-Maxima aus `api\kalibrierung\smoothquant_v4ext2.pt` (Kalibrierlauf mit anderen Motiven als die Messung),
   ein zweiter int8-Gewichtssatz (+3,4 GB je Karte). Er entsteht nur bei Bedarf: beim ersten speed/superspeed-Auftrag
   (~1 s, pixelgleich), freigegeben beim nächsten Auftrag ohne Glättung und vor großen VAE-Decodes (über 1600×1600 px
-  oder VAE nicht fp16; 2048 px bräuchte sonst ~31,5 GB). Im Leerlauf belegt ein Worker also ~19 GB. Config
-  `"smoothquant": false` schaltet ihn ab (speed/superspeed rechnen dann ohne Glättung). Anteil der fp16-Schritte bei quality: Config
+  oder VAE nicht fp16; 2048 px bräuchte sonst ~31,5 GB). Im Leerlauf belegt ein Worker also ~19 GB. Anteil der fp16-Schritte bei quality: Config
   `quality_fp16_share` (Standard 0,4, mindestens 1 Schritt). Metadaten: `turbo_stage` und `flash_kernel`
   (z. B. `v7+turbo-int8qk+w8a8+smoothquant`, `v7+w8a8+fp16x8`). Die Einzelwerte `true`/`"w8a8"`/`"voll"` darunter
   bleiben unverändert (ohne Glättung). Prüfung: `test_turbo_stufen.py`.

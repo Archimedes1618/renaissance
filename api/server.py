@@ -320,8 +320,8 @@ def baue_tasks(body, job_id):
     turbo = body.get("turbo")
     turbo = d.get("turbo", False) if turbo is None else turbo
     # Benannte Turbo-Stufen (seit 02.12.2026, api\worker.py STUFEN), nach Qualitaet geordnet: "hd" (ohne
-    # Quantisierung), "quality" (erste 40 % der Schritte fp16, dann W8A8), "speed" (W8A8 + SmoothQuant), "superspeed"
-    # (W8A8 + SmoothQuant + int8-Q·K^T). Ohne ausdrueckliches "flash" rechnen sie mit v7 (Config "turbo_stage_flash").
+    # Quantisierung), "quality" (erste 40 % der Schritte fp16, dann W8A8), "speed" (W8A8), "superspeed"
+    # (W8A8 + int8-Q·K^T); SmoothQuant seit 05.12.2026 nur mit Config "smoothquant". Ohne ausdrueckliches "flash" rechnen sie mit v7 (Config "turbo_stage_flash").
     stufe = turbo.strip().lower() if isinstance(turbo, str) else None
     name = None
     if stufe is not None:  # "Turbo HD", "turbo_superspeed", "quality" ...
@@ -814,12 +814,13 @@ async def status():
         "supports_turbo": True,  # optional je Aufruf: "turbo": true (int8-Q·K^T), "w8a8" (Linear int8), "voll" (beides)
         "turbo_modes": ([True, "w8a8", "voll", *TURBO_STUFEN] if CFG["precision"] == "mixed" and CFG.get("w8a8", True)
                         else [True, "hd"]),
-        # benannte Stufen (02.12.2026), beste Qualitaet zuerst; Werte aus MESSWERTE.md 4.5 (1024 px, 20 Schritte)
-        "turbo_stages": [{"turbo": "hd", "label": "Turbo HD", "denoise_s_1024_20": 112, "db_to_gold": "36-42"},
-                         {"turbo": "quality", "label": "Turbo Quality", "denoise_s_1024_20": 85, "db_to_gold": "30"},
-                         {"turbo": "speed", "label": "Turbo Speed", "denoise_s_1024_20": 70, "db_to_gold": "28"},
-                         {"turbo": "superspeed", "label": "Turbo Superspeed", "denoise_s_1024_20": 66,
-                          "db_to_gold": "27"}],
+        # benannte Stufen (02.12.2026), beste Qualitaet zuerst; Zeiten MESSWERTE.md 4.4/4.5 (1024 px, 20 Schritte),
+        # Abstand zu Gold seit 05.12.2026 Median ueber 20 Motive (4.7); speed/superspeed ohne SmoothQuant
+        "turbo_stages": [{"turbo": "hd", "label": "Turbo HD", "denoise_s_1024_20": 112, "db_to_gold": "41-45"},
+                         {"turbo": "quality", "label": "Turbo Quality", "denoise_s_1024_20": 85, "db_to_gold": "29-32"},
+                         {"turbo": "speed", "label": "Turbo Speed", "denoise_s_1024_20": 68, "db_to_gold": "23-25"},
+                         {"turbo": "superspeed", "label": "Turbo Superspeed", "denoise_s_1024_20": 65,
+                          "db_to_gold": "23-25"}],
         "turbo_stage_flash": str(CFG.get("turbo_stage_flash", "v7")),
         "models": [{"model": v, "repo_id": REPO_FUER.get(v), "default": v == CFG["model"]["model_version"]}
                    for v in MODELLE],  # optional je Aufruf: "model": "klein-4b" (distilled) | "klein-base-4b"
