@@ -167,6 +167,41 @@ def quant_gewicht(w):
     return w8, sw.contiguous()
 
 
+def gemm_int8(x2d, w8):
+    """(y32 [N, out] int32 = (int8 x2d) @ w8^T, Skalen sx [N]) - Quantisierung und GEMM ohne Rueckskalierung
+    (fuer fusionierte Epiloge, scripts\\gate_res.py)."""
+    _init()
+    n, k = x2d.shape
+    out = w8.shape[0]
+    x8, sx = quant_akt(x2d)
+    y32 = torch.empty(n, out, device=x2d.device, dtype=torch.int32)
+    rb, h = _k["rb"], _k["handle"]
+    assert rb.rocblas_set_stream(h, vp(torch.cuda.current_stream().cuda_stream)) == 0
+    eins, null = ctypes.c_int32(1), ctypes.c_int32(0)
+    st = rb.rocblas_gemm_ex(h, OP_T, OP_N, out, n, k, ctypes.byref(eins), vp(w8.data_ptr()), I8, k,
+                            vp(x8.data_ptr()), I8, k, ctypes.byref(null), vp(y32.data_ptr()), I32, out,
+                            vp(y32.data_ptr()), I32, out, I32, 0, 0, PACK_INT8X4)
+    if st != 0:
+        raise RuntimeError(f"rocblas_gemm_ex Status {st}")
+    return y32, sx
+
+
+def int8_eingang(modul, x):
+    """Wie _neues_forward: (x2d, w8, sw), wenn die Schicht jetzt in int8 rechnen wuerde (nur ohne Bias), sonst None."""
+    if not (AKTIV and hasattr(modul, "_w8") and modul.bias is None and x.is_cuda and not torch.is_grad_enabled()
+            and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.float16
+            and x.shape[-1] % 4 == 0 and modul.out_features % 4 == 0):
+        return None
+    x2d = x.reshape(-1, x.shape[-1])
+    if GLATT and hasattr(modul, "_w8s"):
+        return (x2d.float() / modul._glatt[None, :]).contiguous(), modul._w8s, modul._sws
+    if x2d.dtype not in (torch.float32, torch.float16):
+        x2d = x2d.float()
+    if x2d.stride(-1) != 1 or x2d.stride(0) % 4 or x2d.data_ptr() % 16:
+        x2d = x2d.contiguous()
+    return x2d, modul._w8, modul._sw
+
+
 def linear_int8(x2d, w8, sw, bias=None):
     """y [N, out] fp16 = (int8 x2d) @ w8^T, zurueckskaliert."""
     _init()

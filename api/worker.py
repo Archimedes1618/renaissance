@@ -36,6 +36,7 @@ import flash_gfx906  # Turbo-Schalter je Auftrag (flash_gfx906.TURBO)
 import w8a8  # Turbo "voll": Linear-Schichten in int8 (w8a8.AKTIV)
 import lora_formate
 import qk_rope  # QK-Norm + RoPE als ein Kernel (Plan Ansatz 7)
+import gate_res  # Dequant + Gate + Residual als ein Kernel (Plan Ansatz 7)
 
 
 def log(*a):
@@ -89,6 +90,17 @@ def qk_rope_setzen(an):
 
 
 qk_rope_setzen(os.environ.get("FT_QK_ROPE", "1") == "1")
+
+
+# x + gate * linear(eingang) als ein Kernel (05.12.2026, Plan Ansatz 7, scripts\gate_res.py): int8-Dequant bzw.
+# fp16-Ausgabe, Gate und Residual-Addition direkt in den fp32-Residual-Strom; gleiche Rundungspunkte wie PyTorch.
+# Nur ohne Forward-Hooks an der Schicht (LoRA "merge"), sonst PyTorch-Weg. Config "gate_res" (fehlt = an),
+# FT_GATE_RES=0 schaltet fuer Tests ab.
+def gate_res_setzen(an):
+    flux2_models.FT_GATE_RES = gate_res.anwenden if an else None
+
+
+gate_res_setzen(os.environ.get("FT_GATE_RES", "1") == "1")
 
 
 def text_maske(embedder, prompt, mindest=1):
@@ -363,6 +375,9 @@ def main():
     if not cfg.get("qk_rope", True):
         qk_rope_setzen(False)
     log(f"QK-Norm + RoPE: {'ein Kernel' if flux2_models.FT_QK_ROPE else 'PyTorch'}")
+    if not cfg.get("gate_res", True):
+        gate_res_setzen(False)
+    log(f"Dequant + Gate + Residual: {'ein Kernel' if flux2_models.FT_GATE_RES else 'PyTorch'}")
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)

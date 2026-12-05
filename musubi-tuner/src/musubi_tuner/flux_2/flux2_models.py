@@ -38,6 +38,21 @@ def _ft_qkr(qkv: Tensor, *pes: Tensor) -> bool:
             and qkv.shape[0] == 1 and qkv.stride(-1) == 1 and all(p.dtype == torch.float32 for p in pes))
 
 
+# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 7): x + gate * linear(eingang) als ein Kernel (int8-
+# Dequant bzw. fp16-Ausgabe, Gate und Residual-Addition in-place in den fp32-Residual-Strom). FT_GATE_RES vom
+# API-Worker gesetzt (scripts\gate_res.anwenden, liefert None wenn nicht anwendbar); None = PyTorch-Weg.
+FT_GATE_RES = None
+
+
+def _ft_gate_res(x: Tensor, gate: Tensor, linear: nn.Module, eingang: Tensor) -> Tensor:
+    if (FT_GATE_RES is not None and _FT_RESIDUAL_FP32 and not torch.is_grad_enabled() and torch.is_autocast_enabled()
+            and x.dtype == torch.float32 and x.is_contiguous() and x.shape[0] == 1):
+        r = FT_GATE_RES(x, gate, linear, eingang)
+        if r is not None:
+            return r
+    return x + _ft_gp(gate, linear(eingang))
+
+
 def _ft_attention_fertig(q: Tensor, k: Tensor, v: Tensor, attn_params) -> Tensor:
     """attention() ohne RoPE: q, k schon normiert und gedreht, alle [B, H, L, D]."""
     return unified_attention([q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)], attn_params=attn_params)
@@ -791,8 +806,7 @@ class SingleStreamBlock(nn.Module):
             del qkv_list, pe
 
         # compute activation in mlp stream, cat again and run second linear layer
-        output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
-        return x + _ft_gp(mod_gate, output)
+        return _ft_gate_res(x, mod_gate, self.linear2, torch.cat((attn, self.mlp_act(mlp)), 2))
 
     def forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, Tensor], attn_params: AttentionParams) -> Tensor:
         if self.training and self.gradient_checkpointing:
@@ -914,15 +928,18 @@ class DoubleStreamBlock(nn.Module):
         del attn
 
         # calculate the img blocks
-        img = img + _ft_gp(img_mod1_gate, self.img_attn.proj(img_attn))
+        img = _ft_gate_res(img, img_mod1_gate, self.img_attn.proj, img_attn)
         del img_mod1_gate, img_attn
-        img = img + _ft_gp(img_mod2_gate, self.img_mlp((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift))
-        del img_mod2_gate, img_mod2_scale, img_mod2_shift
+        img_h = self.img_mlp[1](self.img_mlp[0]((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift))
+        img = _ft_gate_res(img, img_mod2_gate, self.img_mlp[2], img_h)
+        del img_mod2_gate, img_mod2_scale, img_mod2_shift, img_h
 
         # calculate the txt blocks
-        txt = txt + _ft_gp(txt_mod1_gate, self.txt_attn.proj(txt_attn))
+        txt = _ft_gate_res(txt, txt_mod1_gate, self.txt_attn.proj, txt_attn)
         del txt_mod1_gate, txt_attn
-        txt = txt + _ft_gp(txt_mod2_gate, self.txt_mlp((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift))
+        txt_h = self.txt_mlp[1](self.txt_mlp[0]((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift))
+        txt = _ft_gate_res(txt, txt_mod2_gate, self.txt_mlp[2], txt_h)
+        del txt_h
         del txt_mod2_gate, txt_mod2_scale, txt_mod2_shift
         return img, txt
 

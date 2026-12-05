@@ -59,6 +59,7 @@ C:\flux-train\api\start_api.ps1
 | `lora_hook` | Rechenweg der LoRAs (MESSWERTE.md 4.8): `"merge"` (fehlt = Standard seit 05.12.2026) LoRA in die Gewichte gemergt (fp16 und int8 neu aus W + ΔW, ~3 s je LoRA-Wechsel, danach ohne Zusatzkosten: 1024 px −6 % hd, −12 % speed/superspeed); `"neu"` Forward-Hook mit `addmm_` direkt in die Ausgabe; `"alt"` Hook bis 04.12.2026 |
 | `quality_fp16_share` | Anteil der fp16-Schritte bei `"turbo": "quality"` (fehlt = 0,4) |
 | `qk_rope` | QK-Norm + RoPE als ein Kernel (`scripts\qk_rope.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): je Durchlauf −5 % hd, −7 % quality, −9 % speed/superspeed bei 1024 px; hd pixelnah (55 dB), gegen Gold neutral. `false` = PyTorch-Weg wie bisher |
+| `gate_res` | Dequant + Gate + Residual als ein Kernel (`scripts\gate_res.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): bitgleich, je Durchlauf ~−1 % bei 1024 px, ~−0,5 % bei 2048 px. `false` = PyTorch-Weg |
 | `defaults.text_kurz` | Standard für den Auftragsparameter `text_kurz` (fehlt = 0 = aus; erlaubt 256 oder 128, siehe unten) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
@@ -298,6 +299,7 @@ Was je Auftrag oder in der Config Zeit spart und was es am Bild ändert. Zeiten:
 | `flash` = `"v7"` | Auftrag (Turbo-Stufen: Standard) | −4 bis −14 % | gleiche Komposition, Details können kippen |
 | `lora_hook` = `"merge"` | Config (Standard) | LoRA kostet nichts mehr: −6 % hd, −12 % speed/superspeed | hd gleich; int8 ab 1280 px −0,5 dB zu Gold |
 | `qk_rope` (QK-Norm + RoPE in einem Kernel) | Config (Standard) | −5 % hd, −7 % quality, −9 % speed/superspeed (1024 px); 2048 px −5 bis −7 % | hd pixelnah, int8 gegen Gold neutral |
+| `gate_res` (Dequant + Gate + Residual in einem Kernel) | Config (Standard) | ~−1 % (1024 px), ~−0,5 % (2048 px) | bitgleich |
 | `text_kurz` = `256` / `128` | Auftrag oder `defaults.text_kurz` | −6 bis −8 % bzw. ~−10 % in allen Stufen | **anderes Bild** (14–22 bzw. 13–17 dB zu heute), sauber |
 | `vae` = `"fp16"` | Auftrag (Standard) | Decode 2,4× schneller, 2048 px ohne Kacheln | 72–75 dB zu fp32 |
 | `model` = `"klein-4b"` | Auftrag | ein Durchlauf je Schritt, 4–8 Schritte statt 20 | anderes Modell (distilled) |

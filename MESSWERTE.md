@@ -623,7 +623,23 @@ und k im dichten [H, L, D]-Layout schneller als im bisherigen token-major Layout
 hd bleibt pixelnah (55 dB zum alten Bild). quality und die int8-Stufen zeigen den bekannten int8-Kippeffekt (22–39 dB
 zum alten Bild), gegen Gold neutral: Alle Intervalle schließen 0 ein; Ausreißer Ramen superspeed −4,6 dB.
 
-Quelle: `api\test_rest_profil.py`, `api\test_qk_rope.py`, `api\test_referenz.py` (`FT_SQG_MOTIVE`, `FT_AUS`),
+**Kernel `dequant_gate_res` / `gate_res`** (`scripts\gate_res.py`, Config `gate_res`, Standard an): x + gate ·
+linear(eingang) in einem Schritt an den fünf Ausgangsschichten je Block (`img_attn.proj`, `img_mlp[2]`,
+`txt_attn.proj`, `txt_mlp[2]`, `linear2`). int8: Dequant schreibt direkt in den fp32-Residual-Strom (fp16-Rundung
+von y bleibt), fp16 (hd): eigener Gate-Residual-Kernel. Nur ohne Forward-Hooks an der Schicht (LoRA `merge`).
+DiT-Ausgabe **bitgleich** in allen Stufen (`api\test_gate_res.py`), Bilder also unverändert, auch quality:
+
+| Durchlauf | hd | speed | superspeed |
+|---|---|---|---|
+| 1024 px | −0 bis −15 ms (−0,6 %) | −15 ms (−1,1 %) | −15 ms (−1,2 %) |
+| 2048 px | −25 bis −74 ms (−0,2 bis −0,5 %) | −46 bis −56 ms (−0,5 %) | −43 bis −53 ms (−0,5 %) |
+
+Weniger als das Profil versprach (Gate 17 ms + Dequant 57 ms): Der Dequant-Kernel bleibt (er liest das int32-
+Ergebnis von rocBLAS), gespart werden nur das fp16-Zwischenergebnis und die drei Elementweise-Durchgänge (~22 Byte je
+Wert); das Profil mit Synchronisation je Aufruf überzeichnet kleine Kernel. Für die übrigen Kandidaten (SwiGLU + cat +
+Quant, LayerNorm + Modulation) ist nach derselben Rechnung je ~1 % zu erwarten.
+
+Quelle: `api\test_rest_profil.py`, `api\test_gate_res.py`, `api\test_qk_rope.py`, `api\test_referenz.py` (`FT_SQG_MOTIVE`, `FT_AUS`),
 `api\test_hook_auswerten.py` (`FT_ORDNER=qk_rope`); Ergebnisse in `api\test_output\rest_profil\`,
 `api\test_output\qk_rope\`.
 

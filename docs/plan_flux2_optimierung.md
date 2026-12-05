@@ -39,7 +39,10 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   je Durchlauf bei 1024 px, größter Posten außerhalb GEMM/Attention; danach int8-Dequant 57 ms, SwiGLU + cat 47 ms,
   Gate 17 ms, Quant 22 ms. Kernel `qk_norm_rope` (QK-Norm + RoPE + q/k/v-Verkettung, Config `qk_rope`, Standard an):
   Bild 1024 px hd −4,9 %, quality −6,6 %, speed −9,1 %, superspeed −9,3 %; 2048 px −5 bis −7 % je Durchlauf. hd
-  pixelnah, gegen Gold neutral (MESSWERTE 4.10). Offen: Dequant + Gate + Residual, SwiGLU + cat + Quant.
+  pixelnah, gegen Gold neutral (MESSWERTE 4.10).
+- *Ansatz 7, zweiter Kernel*: Dequant + Gate + Residual (Config `gate_res`, Standard an), bitgleich, aber nur ~−1 %
+  (1024 px) bzw. ~−0,5 % (2048 px): der Dequant bleibt, das Profil überzeichnete die kleinen Kernel. Übrige
+  Kandidaten (SwiGLU + cat + Quant, LayerNorm + Modulation) nach derselben Rechnung je ~1 %.
   Damit fällt auch 8a (Text-Kürzung im Training). Details MESSWERTE 4.9.
 
 ---
