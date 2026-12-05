@@ -16,6 +16,18 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   übrigen Ansätze behalten ihre Nummern, damit Verweise gültig bleiben.
 - Alle Grundmessungen laufen gegen den neuen Stand (speed/superspeed ohne SmoothQuant).
 
+**Ergebnisse ab 05.12.2026 (GPU-Läufe nach Archis Freigabe, Details MESSWERTE 4.8):**
+- *Grundmessung* (Schritt 1): Die LoRA kostet je Durchlauf ~200 ms bei 1024 px und ~500 ms bei 2048 px, in allen Stufen
+  gleich (1024: hd +7,8 %, speed +13,4 %, superspeed +14,3 %). Die Schätzung aus 0.2 stimmt. Zeitaufteilung ohne LoRA
+  gemessen (ersetzt 0.3): 1024 superspeed Attention 28 %, Linear 54 %, Rest 18 %; 2048 superspeed 59 / 32 / 9 %.
+- *Ansatz 1 umgesetzt* (`worker.py`, `lora_hook` `"neu"`, jetzt Standard): LoRA-Kosten 200 → 152 ms je Durchlauf, ~2 s
+  je Bild bei 1024 px (−1,3 % hd, −2,5 bis −2,8 % speed/superspeed), 2048 px ~5 s. Gegen Gold neutral.
+- *Ansatz 4 umgesetzt* (`lora_hook` `"merge"`, fp16 und int8 neu aus W + ΔW in fp32, Zurücksetzen bitgleich, Wechsel
+  ~3 s): LoRA-Kosten ~0. Bild 1024 px: hd −6,4 %, speed −11,4 %, superspeed −11,8 %; 1664 px −3,4 / −5,8 / −6,5 %;
+  2048 px −20 s. Qualität: hd neutral; int8 bei 1024 px über 50 Fälle neutral, bei 1664 px (10 Fälle) Tendenz −0,4 dB
+  gegen Hook neu, nicht signifikant. **Offen: Entscheidung, ob `"merge"` Standard wird.** Die Server-Auftragswahl
+  bevorzugt im Merge-Betrieb Aufträge mit genau den gemergten LoRAs.
+
 ---
 
 ## 0. Grundlage: Wohin geht die Zeit heute?

@@ -205,6 +205,10 @@ class LoraSchalter:
         if not namen:
             return
         t0 = time.time()
+        # bis alles gesetzt ist, gelten alle beruehrten Module als gemergt (bricht es ab, setzt der naechste Aufruf
+        # sie zurueck) und kein LoRA-Satz als aktiv
+        self.gemergt = set(namen)
+        self.aktiv_sig = None
         with torch.no_grad(), safe_open(self.dit_pfad, framework="pt", device="cpu") as f:
             for name in namen:
                 m = self.module[name]
@@ -279,9 +283,15 @@ class LoraSchalter:
     def cache_sigs(self):
         return list(self.cache.keys())
 
+    def gemergte_sigs(self):
+        """Merge-Betrieb: LoRA-Signaturen, die gerade in den Gewichten stecken (fuer die Auftragswahl); sonst None."""
+        if LORA_HOOK != "merge" or self.aktiv_sig is None:
+            return None
+        return [s for s, _ in self.aktiv_sig]
+
     def cache_leeren(self):
         """Wirft alle gerade nicht aktiven LoRAs aus dem Cache (Speicher fuer den VAE-Decoder); liefert die Anzahl."""
-        aktiv = {s for s, _ in self.aktiv_sig}
+        aktiv = {s for s, _ in (self.aktiv_sig or ())}
         weg = [s for s in self.cache if s not in aktiv]
         for s in weg:
             del self.cache[s]
@@ -299,8 +309,12 @@ def main():
     srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
     praezision = cfg.get("precision", "mixed")
     m = cfg["model"]
-    global QUALITY_FP16_ANTEIL
+    global QUALITY_FP16_ANTEIL, LORA_HOOK
     QUALITY_FP16_ANTEIL = float(cfg.get("quality_fp16_share", QUALITY_FP16_ANTEIL))
+    LORA_HOOK = cfg.get("lora_hook", LORA_HOOK)
+    if LORA_HOOK not in ("merge", "neu", "alt"):
+        raise SystemExit(f"Config lora_hook: unbekannter Wert {LORA_HOOK!r} (merge, neu oder alt)")
+    log(f"LoRA-Rechnung: {LORA_HOOK}")
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -408,7 +422,8 @@ def main():
     weg_seit = None
     while True:
         try:
-            antw = srv.post("next", {"lora_cache": schalter.cache_sigs(), "dit": dit_version}, timeout=60)
+            antw = srv.post("next", {"lora_cache": schalter.cache_sigs(), "dit": dit_version,
+                                     "lora_aktiv": schalter.gemergte_sigs()}, timeout=60)
             weg_seit = None
         except requests.RequestException as e:
             weg_seit = weg_seit or time.time()

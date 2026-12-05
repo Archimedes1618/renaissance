@@ -56,6 +56,7 @@ C:\flux-train\api\start_api.ps1
 | `flash_avanti128` | Flash-Vorwärtskernel für head_dim 128 (fehlt = `"v6"`, seit 29.11.2026): `"v5"` 512 Threads, 128×32 Blöcke, 1,38–1,41× schneller als La Ruotas Standard `"alt"` bei gleichem Fehler gegen fp32 (Aktions-Sheet −13 %, Lauf 1024 −7 %). `"v6"` = v5 + V per `ds_read_b128` + DPP-Zeilenreduktion, 1,53× (Aktions-Sheet −16 %). `"v2"` = 256 Threads, 1,32×. Messung: `scripts\flash_varianten.py`, `scripts\profil_schritt.py`. Gilt nur für den Server, das Training bleibt bei `"alt"` |
 | `turbo_stage_flash` | Attention-Kernel der benannten Turbo-Stufen ohne ausdrückliches `flash` (fehlt = `"v7"`, seit 02.12.2026) |
 | `smoothquant` | SmoothQuant für speed/superspeed (fehlt/`false` = aus, Standard seit 05.12.2026, MESSWERTE.md 4.7); `true` = `kalibrierung\smoothquant_v4ext2.pt` oder ein Pfad zur Kalibrierdatei (relativ zu `api\`); der Satz mit 3,4 GB entsteht dann nur bei Bedarf |
+| `lora_hook` | Rechenweg der LoRAs (MESSWERTE.md 4.8): `"neu"` (fehlt = Standard) Forward-Hook mit `addmm_` direkt in die Ausgabe; `"merge"` LoRA in die Gewichte gemergt (fp16 und int8 neu, ~3 s je LoRA-Wechsel, danach ohne Zusatzkosten: 1024 px −6 % hd, −12 % speed/superspeed); `"alt"` Hook bis 04.12.2026 |
 | `quality_fp16_share` | Anteil der fp16-Schritte bei `"turbo": "quality"` (fehlt = 0,4) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 

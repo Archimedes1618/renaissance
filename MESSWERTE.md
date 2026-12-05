@@ -428,6 +428,86 @@ Quelle: `api\test_referenz.py` (Satz `sqgross`), `api\lauf_sqgross.ps1`, `api\te
 `api\test_output\referenz\sqreihe\` (`sq_<motiv>[_s<seed>]_<größe>_<stufe>[_tausch_stueck].png`), Ergebnis
 `api\test_output\referenz\sqgross_ergebnis.txt`, Einzelwerte `sqgross_faelle.json`, Logs `lauf_sqgross_*.txt`.
 
+### 4.8 LoRA-Kosten: Hook alt / neu / Merge (05.12.2026, In-Prozess, SmoothQuant aus)
+
+Plan `docs\plan_flux2_optimierung.md`, Ansätze 1 und 4. LoRA v4ext2-Endstand (PEFT, Rank 128, 60 Paare auf 50 Module:
+`img_attn.qkv` als drei Drittel und `img_attn.proj` der Double-Blöcke, `linear1`/`linear2` der Single-Blöcke).
+Rechenwege (`worker.LORA_HOOK`, Config `"lora_hook"`):
+- **alt** (bis 04.12.2026): Forward-Hook `d = (x·Aᵀ)·Bᵀ`, `d·Skala`, `out + d` bzw. `torch.cat` über die qkv-Drittel.
+- **neu**: Skala in B, A-Matrizen eines Moduls gestapelt (ein GEMM für `x·Aᵀ`), `addmm_` mit β = 1 direkt in die
+  Ausgabe bzw. ihr Spalten-Teilstück.
+- **merge**: `W + Σ s·w·B·A` in fp32 aus den Originalgewichten der DiT-Datei, daraus fp16-Gewichte und int8-Satz neu,
+  kein Hook. Wechsel 2,9–3,7 s; Zurücksetzen lädt die Originale und ist **bitgleich** zum Ladezustand (fp16 und int8,
+  geprüft in `test_lora_kosten.py`).
+
+**Zeit je DiT-Durchlauf** (Zufallseingaben in Bildform, 512 Text-Token, Mittel aus 2 Runden mit wechselnder
+Reihenfolge; ein Bild = 20 Schritte × 2 Durchläufe):
+
+| Größe | Stufe | ohne LoRA | Hook alt | Hook neu | merge | je Bild: alt → neu → merge |
+|---|---|---|---|---|---|---|
+| 1024 | hd | 2592 ms | +202 ms (+7,8 %) | +155 ms (+6,0 %) | +13 ms (+0,5 %) | +8,1 → +6,2 → +0,5 s |
+| 1024 | speed | 1489 ms | +199 ms (+13,4 %) | +151 ms (+10,1 %) | +0 ms | +8,0 → +6,0 → 0 s |
+| 1024 | superspeed | 1398 ms | +200 ms (+14,3 %) | +152 ms (+10,9 %) | +1 ms | +8,0 → +6,1 → 0 s |
+| 2048 | hd | 14343 ms | +506 ms (+3,5 %) | +391 ms (+2,7 %) | +29 ms (+0,2 %) | +20,3 → +15,7 → +1,2 s |
+| 2048 | speed | 10297 ms | +494 ms (+4,8 %) | +379 ms (+3,7 %) | +2 ms | +19,8 → +15,2 → 0 s |
+| 2048 | superspeed | 8826 ms | +502 ms (+5,7 %) | +373 ms (+4,2 %) | +5 ms | +20,1 → +14,9 → 0 s |
+
+Die LoRA kostet in allen Stufen gleich viel (fp16-Rechnung im Hook), ihr Anteil wächst also mit der Turbo-Stufe. Der
+neue Hook spart ein Viertel; der Rest sind die schmalen Rank-128-GEMMs selbst (~8 TF effektiv).
+
+**Zeitaufteilung ohne LoRA** (ein Durchlauf mit synchronisierenden Messhaken, `test_lora_kosten.py`; ersetzt für v7 die
+Werte aus Abschnitt 7):
+
+| Größe | Stufe | Attention | Linear (inkl. Quant/Dequant) | Rest |
+|---|---|---|---|---|
+| 1024 | hd | 498 ms (18,8 %) | 1884 ms (71,1 %) | 269 ms (10,1 %) |
+| 1024 | speed | 497 ms (32,2 %) | 785 ms (50,8 %) | 262 ms (17,0 %) |
+| 1024 | superspeed | 408 ms (28,0 %) | 786 ms (53,8 %) | 266 ms (18,2 %) |
+| 2048 | hd | 6704 ms (46,5 %) | 6860 ms (47,6 %) | 848 ms (5,9 %) |
+| 2048 | speed | 6703 ms (64,7 %) | 2812 ms (27,1 %) | 844 ms (8,1 %) |
+| 2048 | superspeed | 5238 ms (58,9 %) | 2814 ms (31,6 %) | 846 ms (9,5 %) |
+
+**Bildzeiten Entrauschen**, 10 Lauf-Sheets der sqgross-Reihe (Seed wie dort), Mittel:
+
+| Größe | Stufe | Hook alt (sqgross) | Hook neu | merge |
+|---|---|---|---|---|
+| 1024 | hd | 112,1 s | 110,6 s (−1,3 %) | 104,9 s (−6,4 %) |
+| 1024 | speed (`v7_w8a8`) | 67,5 s | 65,8 s (−2,5 %) | 59,8 s (−11,4 %, 50 Bilder) |
+| 1024 | superspeed (`v7_voll`) | 64,0 s | 62,2 s (−2,8 %) | 56,2 s (−11,8 %, 50 Bilder) |
+| 1664 | hd | 342,3 s | – | 330,8 s (−3,4 %) |
+| 1664 | speed | 230,5 s | – | 217,1 s (−5,8 %) |
+| 1664 | superspeed | 204,3 s | – | 191,0 s (−6,5 %) |
+
+**Abstand zu Gold** (Rauschabstand voll, gepaart gegen die sqgross-Bilder mit altem Hook, Diff = neu − alt;
+KI = 95-%-Bootstrap-Intervall des Medians):
+
+| Größe | Stufe | Fälle | Hook neu: Diff Median | merge: Diff Median [KI] | merge besser |
+|---|---|---|---|---|---|
+| 1024 | hd | 10 | +0,07 dB | +0,71 [−1,24; +2,90] | 6/10 |
+| 1024 | speed | 10 / 50 | −0,25 dB | −0,19 [−0,85; +0,39] | 23/50 |
+| 1024 | superspeed | 10 / 50 | −0,38 dB | +0,14 [−0,82; +0,46] | 27/50 |
+| 1664 | hd | 10 | – | −0,21 [−2,01; +1,88] | 5/10 |
+| 1664 | speed | 10 | +0,07 dB | −0,33 [−1,43; +0,87] | 3/10 |
+| 1664 | superspeed | 10 | +0,11 dB | −0,92 [−1,29; +0,07] | 3/10 |
+
+Gepaart merge gegen Hook neu bei 1664 px (gleiche 10 Fälle): speed −0,45 dB [−2,01; +0,83] (5/10 besser), superspeed
+−0,36 dB [−1,34; +0,36] (3/10 besser).
+
+Ergebnis:
+- **Hook neu** ist pixelnah zum alten (hd 38–46 dB zueinander) und gegen Gold neutral. In den int8-Stufen liegen alt und
+  neu nur 22–29 dB auseinander: Winzige Unterschiede kippen einzelne int8-Rundungen der Aktivierungen und wachsen über
+  die 25 Blöcke (DiT-Ausgabe eines Durchlaufs: hd 0,12 %, int8 6 % relativ); gegen Gold gleicht sich das aus.
+- **merge** nimmt die LoRA-Kosten ganz weg. hd ist neutral. Bei int8 (Neuquantisierung von W + ΔW) ist 1024 px über
+  50 Fälle neutral (beide Intervalle schließen 0 ein, etwa halb besser/halb schlechter). Bei 1664 px liegt merge bei
+  10 Fällen um −0,4 dB unter Hook neu (Hook neu selbst +0,1 dB zu alt), die Intervalle schließen 0 ein; im Bild wie
+  ein leicht anderer Seed, Raster und Stil bleiben (`bogen_1664.png`). Eine leichte Tendenz bei großen Formaten in
+  int8 ist also möglich, aber nicht belegt; sie ist klein gegen den Abstand der int8-Stufen zu Gold (23–25 dB).
+
+Quelle: `api\test_lora_kosten.py` (`FT_HOOKS`, `FT_GROESSEN`), `api\test_referenz.py` (Satz `sqgross` mit
+`FT_SQG_SEEDS`/`FT_SQG_STUFEN`/`FT_SQG_ART`, `FT_AUS`, `FT_LORA_HOOK`), `api\test_hook_auswerten.py`
+(`FT_ORDNER`, `FT_GROESSE`); Ergebnisse in `api\test_output\lora_kosten\` (`grund_*`, `hook_*`, `merge_*`) und
+`api\test_output\hook_neu\` bzw. `hook_merge\` (`ergebnis_<größe>.txt`, `bogen_1024.png`, `bogen_1664.png`).
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).

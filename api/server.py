@@ -659,13 +659,18 @@ async def i_register(req: Request):
     return {"ok": True}
 
 
-def _waehle_task(cache, dit=None):
+def _waehle_task(cache, dit=None, aktiv=None):
     queued = [Z.tasks[t] for t in Z.reihenfolge if Z.tasks[t]["status"] == "queued"]
     if not queued:
         return None
     standard = CFG["model"]["model_version"]
     gleiches_dit = [t for t in queued if (t["params"].get("model") or standard) == (dit or standard)]
-    # bevorzugt Auftraege fuer das geladene DiT (ein Wechsel kostet ~30-60 s), darin solche mit geladenen LoRAs
+    # bevorzugt Auftraege fuer das geladene DiT (ein Wechsel kostet ~30-60 s), darin solche mit genau den gerade
+    # gemergten LoRAs (Worker mit lora_hook "merge" meldet sie; ein Wechsel kostet dort ~3 s), dann mit geladenen LoRAs
+    if aktiv is not None:
+        for t in gleiches_dit:
+            if {l["sig"] for l in t["lora_resolved"]} == aktiv:
+                return t
     for t in gleiches_dit:
         if all(l["sig"] in cache for l in t["lora_resolved"]):
             return t
@@ -681,7 +686,8 @@ async def i_next(req: Request):
     ende = time.time() + 25
     while True:
         async with SPERRE:
-            t = _waehle_task(set(d.get("lora_cache", [])), d.get("dit"))
+            aktiv = d.get("lora_aktiv")
+            t = _waehle_task(set(d.get("lora_cache", [])), d.get("dit"), set(aktiv) if aktiv is not None else None)
             if t:
                 # LoRA-Datei erst jetzt aufloesen (aktuelle Groesse/Zeit)
                 try:

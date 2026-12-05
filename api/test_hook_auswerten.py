@@ -37,7 +37,7 @@ def main():
     for p in sorted(glob.glob(os.path.join(NEU, "*.png"))):
         datei = os.path.basename(p)
         stufe = next((s for s in NAMEN if datei.endswith(f"_{s}.png")), None)
-        if stufe is None:
+        if stufe is None or (os.environ.get("FT_GROESSE") and f"_{os.environ['FT_GROESSE']}_" not in datei):
             continue
         basis = datei[: -len(f"_{stufe}.png")]
         alt, gold = os.path.join(ALT, datei), os.path.join(ALT, f"{basis}_gold.png")
@@ -56,13 +56,18 @@ def main():
         med = {k: statistics.median(x[k] for x in liste) for k in ("neu_alt", "gold_alt", "gold_neu",
                                                                      "grob_gold_alt", "grob_gold_neu")}
         diff = [x["gold_neu"] - x["gold_alt"] for x in liste]
+        rng = np.random.default_rng(0)  # 95-%-Bootstrap-Intervall des Medians (wie test_sqgross_auswerten.py)
+        boot = np.median(rng.choice(np.array(diff), size=(10000, len(diff)), replace=True), axis=1)
+        ki = (float(np.percentile(boot, 2.5)), float(np.percentile(boot, 97.5)))
         zeilen.append(f"  {NAMEN[stufe]:10s} ({len(liste)} Bilder): neu<->alt {med['neu_alt']:5.1f} dB, Gold alt "
-                      f"{med['gold_alt']:5.1f} / neu {med['gold_neu']:5.1f} dB (Diff Median {statistics.median(diff):+5.2f}, "
+                      f"{med['gold_alt']:5.1f} / neu {med['gold_neu']:5.1f} dB (Diff Median {statistics.median(diff):+5.2f} "
+                      f"[{ki[0]:+.2f}; {ki[1]:+.2f}], "
                       f"Mittel {statistics.mean(diff):+5.2f}, besser {sum(d > 0 for d in diff)}/{len(diff)}), grob "
                       f"{med['grob_gold_alt']:5.1f} / {med['grob_gold_neu']:5.1f}")
     text = "\n".join(zeilen)
     print(text)
-    with open(os.path.join(API, "test_output", ORDNER, "ergebnis.txt"), "w", encoding="utf-8") as f:
+    endung = f"_{os.environ['FT_GROESSE']}" if os.environ.get("FT_GROESSE") else ""
+    with open(os.path.join(API, "test_output", ORDNER, f"ergebnis{endung}.txt"), "w", encoding="utf-8") as f:
         f.write(text + "\n")
 
 
