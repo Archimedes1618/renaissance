@@ -68,6 +68,10 @@ Anmerkungen:
   `qk_rope`/`ln_mod`), neue Stufe **`"hdfast"`** (auch `"hd_neutral"`, `"hd+"`) = hd mit LoRA-Merge und allen vier
   Kerneln. Kontrolle über `worker.erzeuge`: beide Stufen pixelgleich zu den Varianten oben, Zeiten 109,6 / 98,8 s
   (Kamera) und 109,4 / 98,2 s (Fischer); Wechsel hd ↔ hdfast mit derselben LoRA ~4 s, hd danach weiter bitgleich.
+- **Zwei weitere Kamera-Seeds** (11, 22): hdfast zu Gold 35,0 / 31,2 dB statt hd 33,0 / 30,7 dB (grob 41,9 / 40,7
+  statt 38,6 / 40,7), Zeit 98,6 / 97,9 statt 109,4 / 109,1 s. Seed 11: hd zeigt einen braunen Trageriemen, Gold und
+  hdfast einen grauen. Über alle 4 Bilder mit LoRA liegt hdfast 3-mal näher an Gold (+0,4 bis +2,0 dB), einmal
+  gleich (Fischer −0,2 dB). Plausibel: Der Merge rechnet W + ΔW in fp32 wie Gold, der Hook die LoRA getrennt in fp16.
 - **quality** mit Merge statt Hook neu wäre ~6 s schneller (~72 s, 19,3 TF; Aktions-Sheet 157 s gemessen, 19,6 TF);
   Merge ist in quality aber nicht gegen Gold gemessen und kostet in den int8-Stufen ab 1280 px −0,5 dB. Deshalb hier
   Hook neu (kostet je Durchlauf ~150 ms bei 1024 px, beim Aktions-Sheet etwa doppelt so viel).
