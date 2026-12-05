@@ -10,7 +10,7 @@ from datetime import datetime
 
 AUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_output",
                    os.environ.get("FT_ORDNER", "training_8b"))  # auch training_11 (Plan Ansatz 11)
-SCHRITT = re.compile(r"^(\d\d:\d\d:\d\d) steps:.*?\| *(\d+)/30 \[[^,]*, *([\d.]+)s/it, avr_loss=([\d.]+)")
+SCHRITT = re.compile(r"^(\d\d:\d\d:\d\d) steps:.*?\| *(\d+)/(\d+) \[[^,]*, *([\d.]+)s/it, avr_loss=([\d.]+)")
 
 
 def lesen(p):
@@ -25,12 +25,14 @@ def auswerten(fall):
         if m:
             n = int(m.group(2))
             erst.setdefault(n, datetime.strptime(m.group(1), "%H:%M:%S"))
-            loss[n] = float(m.group(4))
-            sit = float(m.group(3))
-    je = (erst[30] - erst[5]).total_seconds() / 25
-    vram = [float(z.split()[1].replace(",", ".")) for z in lesen(os.path.join(AUS, f"vram_{fall}.txt")).splitlines()
-            if len(z.split()) == 2]
-    return {"je": je, "sit": sit, "loss": [loss.get(n) for n in range(1, 31)], "vram": max(vram) if vram else None}
+            loss[n] = float(m.group(5))
+            sit = float(m.group(4))
+            gesamt = int(m.group(3))
+    je = (erst[gesamt] - erst[5]).total_seconds() / (gesamt - 5)
+    pv = os.path.join(AUS, f"vram_{fall}.txt")  # optional (bei parallelen Laeufen ohne Mitschnitt)
+    vram = ([float(z.split()[1].replace(",", ".")) for z in lesen(pv).splitlines() if len(z.split()) == 2]
+            if os.path.exists(pv) else [])
+    return {"je": je, "sit": sit, "loss": [loss.get(n) for n in range(1, gesamt + 1)], "vram": max(vram) if vram else None}
 
 
 def lora_vergleich(a, b):
@@ -64,10 +66,13 @@ def main():
             zeilen.append(f"{f}: nicht auswertbar ({e})")
             continue
         w = r[f]
-        zeilen.append(f"{f:12s} {w['je']:5.2f} s/Schritt (Schritt 5-30), musubi {w['sit']:.2f} s/it, VRAM-Spitze "
-                      f"{w['vram']:5.2f} GB, Loss Ende {w['loss'][-1]}")
+        vr = f"{w['vram']:5.2f} GB" if w["vram"] is not None else "-"
+        zeilen.append(f"{f:12s} {w['je']:5.2f} s/Schritt (ab Schritt 5), musubi {w['sit']:.2f} s/it, VRAM-Spitze {vr}, "
+                      f"Loss Ende {w['loss'][-1]}")
     for f in r:
-        zeilen.append(f"  Loss {f:12s} " + " ".join(f"{v:.3f}" if v is not None else "-" for v in r[f]["loss"]))
+        ls = r[f]["loss"]
+        ls = ls if len(ls) <= 30 else ls[9::10]  # lange Laeufe: jeden 10. Schritt
+        zeilen.append(f"  Loss {f:12s} " + " ".join(f"{v:.3f}" if v is not None else "-" for v in ls))
     mit = [r[f]["je"] for f in r if f.startswith("mit_gc")]
     ohne = [r[f]["je"] for f in r if f.startswith("ohne_gc")]
     if mit and ohne:

@@ -69,8 +69,9 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   (Block-Gewichte fp16). Loss-Verlauf gleich (±0,002). Gelernte LoRA-Änderung 0,56–0,59 rel. von der ohne int8,
   bei 0,44 für eine harmlose Rechenabweichung (ohne Flash) und 1,39 für einen anderen Seed. Bilder mit den
   30-Schritte-LoRAs (4 Prompts, 1024 px hd): keine Entstellung, `vor`/`voll` 18,8/20,6 dB zur LoRA ohne int8, so nah
-  wie der harmlose Vergleichslauf (18,1). Drift über viele Schritte offen (längerer Lauf, Freigabe durch Archi).
-  Details MESSWERTE 8.
+  wie der harmlose Vergleichslauf (18,1). **300 Schritte (Freigabe Archi): keine Drift** – ΔW 0,46 zur LoRA ohne
+  int8 (fp32-Rechnung 0,54, anderer Seed 1,08), Loss gleich, Bilder `vor`/`voll` 17,4/19,5 dB (fp32 18,2), gleicher
+  Stil, keine Entstellung. Details MESSWERTE 8.
 
 ---
 

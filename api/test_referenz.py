@@ -274,9 +274,12 @@ def auftraege():
             # 05.12.2026, Plan Ansatz 11: Bilder mit den 30-Schritte-LoRAs des Pipeline-Tests (512 px; ohne int8, vor,
             # voll, ohne Flash, Seed 43) und ohne LoRA, gleiche Rechnung (Stufe FT_L11_STUFE, Standard hd).
             # FT_TEIL "k/n" verteilt die LoRA-Varianten auf die Karten.
-            ordner = os.path.join(API, "test_output", "training_11", "lora")
-            varianten = ["ohne"] + [v for v in ("aus", "vor", "voll", "noflash", "seed43")
+            # FT_L11_LORA: Ordner der LoRAs (Standard training_11\lora; 300 Schritte: training_11_300\lora)
+            ordner = os.environ.get("FT_L11_LORA") or os.path.join(API, "test_output", "training_11", "lora")
+            varianten = ["ohne"] + [v for v in ("aus", "vor", "voll", "noflash", "fp32", "seed43")
                                     if os.path.exists(os.path.join(ordner, f"w8_{v}_512.safetensors"))]
+            nur_v = [x.strip() for x in os.environ.get("FT_L11_VARIANTEN", "").split(",") if x.strip()]
+            varianten = [v for v in varianten if not nur_v or v in nur_v]
             k_teil, n_teil = (int(x) for x in os.environ.get("FT_TEIL", "0/1").split("/"))
             stufe_l11 = os.environ.get("FT_L11_STUFE", "hd")
             for i, v in enumerate(varianten):

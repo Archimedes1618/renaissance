@@ -1,7 +1,8 @@
 # Technischer Pipeline-Test: kurzes FLUX.2-klein-base-4B-LoRA-Training auf einer MI60 ueber ZLUDA.
-# Testlaeufe hoechstens 30 Schritte (Vorgabe des Nutzers).
+# Testlaeufe hoechstens 30 Schritte (Vorgabe des Nutzers); laengere Laeufe nur mit seiner Freigabe (-Freigabe).
 param(
-    [ValidateRange(1, 30)][int]$Steps = 30,
+    [ValidateRange(1, 1000)][int]$Steps = 30,
+    [switch]$Freigabe,   # erlaubt mehr als 30 Schritte (nur nach ausdruecklicher Freigabe durch den Nutzer)
     [string]$OutputName = 'pipeline_test_lora',
     [switch]$NoFlash,   # ohne gfx906-Flash-Attention (Standard: an, FT_FLASH=2)
     [ValidateSet('zluda', 'rocm')][string]$Backend = 'zluda',   # rocm = natives AMD-PyTorch (venv-rocm, Phase B)
@@ -18,6 +19,8 @@ param(
     # Eingangsgradient fp16; voll = auch der Eingangsgradient int8
     [ValidateSet('aus', 'vor', 'voll')][string]$W8A8 = 'aus'
 )
+if ($Steps -gt 30 -and -not $Freigabe) { throw 'Mehr als 30 Schritte nur mit -Freigabe (Vorgabe des Nutzers)' }
+$speichern = [Math]::Min($Steps, 100)   # Zwischenstaende alle 100 Schritte (bei <= 30 Schritten nur am Ende)
 if ($W8A8 -ne 'aus' -and $Dtype -ne 'mixed') { throw '-W8A8 braucht -Dtype mixed' }
 if ($W8A8 -eq 'aus') { Remove-Item Env:FT_TRAIN_W8A8 -ErrorAction SilentlyContinue } else { $env:FT_TRAIN_W8A8 = $W8A8 }
 $wurzel = Split-Path $PSScriptRoot   # musubi-tuner aus diesem Checkout (auch aus einem Worktree)
@@ -58,7 +61,7 @@ zl $py src\musubi_tuner\flux_2_train_network.py `
     --optimizer_type adamw --learning_rate 1e-4 @gc `
     --max_data_loader_n_workers 0 `
     --network_module networks.lora_flux_2 --network_dim 16 --network_alpha 16 `
-    --max_train_steps $Steps --save_every_n_steps $Steps --seed $Seed `
+    --max_train_steps $Steps --save_every_n_steps $speichern --seed $Seed `
     --output_dir $OutputDir --output_name $OutputName `
     *>&1 | Where-Object { "$_" -notmatch 'Compilation is in progress|zluda_env.ps1|^\s*\+|CategoryInfo|FullyQualified|RemoteException' } | ForEach-Object { "{0:HH:mm:ss} {1}" -f (Get-Date), "$_" }
 "{0:HH:mm:ss} ENDE" -f (Get-Date)

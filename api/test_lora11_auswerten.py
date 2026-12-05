@@ -11,8 +11,9 @@ from PIL import Image, ImageDraw
 from test_hook_auswerten import grob, psnr, rgb
 L11_MOTIVE = ["objektiv", "kamera", "teekanne", "huette"]  # wie test_referenz.L11_PROMPTS (ohne torch-Import)
 
-AUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_output", "training_11", "bilder")
-VARIANTEN = ["ohne", "aus", "noflash", "vor", "voll", "seed43"]
+AUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_output",
+                   os.environ.get("FT_ORDNER", "training_11"), "bilder")  # 300 Schritte: training_11_300
+VARIANTEN = ["ohne", "aus", "noflash", "fp32", "vor", "voll", "seed43"]
 STUFE = os.environ.get("FT_L11_STUFE", "hd")
 
 

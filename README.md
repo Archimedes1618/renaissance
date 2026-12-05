@@ -93,8 +93,9 @@ C:\flux-train\scripts\gen_timed.ps1 -Prompt "..." [-Size 1024] [-Steps 20] [-Dty
 - int8-Basis (seit 05.12.2026, nur `-Dtype mixed`, Standard aus): `-W8A8 vor` rechnet die eingefrorenen
   Block-Linears vorwaerts in int8 (`scripts\w8a8_training.py`), `-W8A8 voll` auch den Eingangsgradienten.
   Gemessen (30 Schritte): 512 px 1,80 bzw. 1,60 statt 2,32 s/Schritt, 1024 px 9,96 bzw. 9,16 statt 12,2 s/Schritt,
-  weniger VRAM. Loss-Verlauf gleich, die gelernte LoRA weicht etwas mehr ab als bei einer harmlosen
-  Rechenabweichung; Bildqualitaet nach einem laengeren Lauf noch offen (MESSWERTE 8).
+  weniger VRAM. Loss-Verlauf gleich; nach 300 Schritten liegt die LoRA so nah an der ohne int8 wie eine
+  fp32-Rechnung, gleicher Stil in den Bildern, keine Drift (MESSWERTE 8).
+- Mehr als 30 Schritte nur mit `-Freigabe` (Vorgabe des Nutzers); Zwischenstaende alle 100 Schritte.
 
 ## Phase B: natives PyTorch (Alternative, `venv-rocm`)
 

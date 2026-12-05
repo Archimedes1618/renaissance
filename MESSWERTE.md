@@ -813,9 +813,26 @@ neue, 1024 px, hd, Seed 1234, Guidance 4), Rauschabstand zum Bild mit der LoRA o
 
 Schon kleinste LoRA-Unterschiede ändern die Bilder deutlich (Kippeffekt über die 20 Schritte), die int8-LoRAs liegen
 aber nicht weiter weg als der harmlose Vergleichslauf. Keine Entstellung: alle Varianten sauber, gleicher Stil
-(Raster `raster_*.png`). Ob sich int8-Gradientenfehler über viele Schritte aufsummieren (Drift), zeigt erst ein
-längerer Lauf.
+(Raster `raster_*.png`).
+
+**Drift-Prüfung, 300 Schritte** (Freigabe Archi, 05.12.2026; 512 px, sonst gleich, `-Freigabe`; Vergleich fp32 =
+genauere Rechnung statt ohne Flash, der bei 300 Schritten zu lange dauert). Die LoRA hat den Stil jetzt deutlich
+gelernt (dunkler, fotografischer, gedämpft; ohne LoRA 14,2 dB zur LoRA).
+
+| Variante | je Schritt | Loss Ende | ΔW-Abstand zur LoRA ohne int8 | Bilder: dB zu LoRA ohne int8 (voll / grob) |
+|---|---|---|---|---|
+| ohne int8 | 2,32 s | 0,445 | – | – |
+| fp32 (genauere Rechnung) | 4,25 s | 0,446 | 0,54 | 18,2 / 20,1 |
+| `vor` | 1,80 s (−22 %) | 0,447 | 0,46 | 17,4 / 19,0 |
+| `voll` | 1,59 s (−31 %) | 0,447 | 0,46 | 19,5 / 21,3 |
+| Seed 43 (anderes Training) | 2,33 s | 0,565 | 1,08 | 15,2 / 16,6 |
+| ohne LoRA | – | – | – | 14,2 / 14,9 |
+
+**Keine Drift:** Die int8-LoRAs liegen nach 300 Schritten so nah (ΔW sogar näher) an der LoRA ohne int8 wie die
+fp32-Rechnung, der Loss-Verlauf ist über alle 300 Schritte praktisch gleich. In den Bildern derselbe Stil, keine
+Entstellung (Raster `api\test_output\training_11_300\bilder\raster_*.png`).
 
 Quelle: `scripts\w8a8_training.py` (Selbsttest), `api\test_output\training_11\lauf.ps1`, `lauf_eichung.ps1`,
 `api\test_training_8b_auswerten.py` (`FT_ORDNER=training_11`), `api\test_referenz.py` (`FT_SAETZE=lora11`),
-`api\test_lora11_auswerten.py`; Ergebnisse in `api\test_output\training_11\` (`auswertung_log.txt`, `bilder\`).
+`api\test_lora11_auswerten.py`; Ergebnisse in `api\test_output\training_11\` (`auswertung_log.txt`, `bilder\`);
+300 Schritte: `api\test_output\training_11_300\` (`lauf.ps1`, `FT_ORDNER=training_11_300`, `FT_L11_LORA`).
