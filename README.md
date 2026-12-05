@@ -85,6 +85,10 @@ C:\flux-train\scripts\gen_timed.ps1 -Prompt "..." [-Size 1024] [-Steps 20] [-Dty
   - Training: `FT_TRAIN_DIT_DTYPE=float32` + `--mixed_precision fp16` (Accelerate-Autocast + Grad-Scaler).
 - Gemessen 23.11.2026, 1024 px, Flash: **Bild 6,4 s/Schritt statt 7,8** (47,4 dB PSNR zu fp32);
   **Training 12,2 s/Schritt statt 15,3**, VRAM 18,7 statt 19,8 GB, Loss-Verlauf gleich (0,546), LoRA-Norm 2,82 vs 2,86.
+- Gradient Checkpointing (Standard an) bei 512 px abschaltbar mit `train_pipeline_test.ps1 -NoCheckpointing`:
+  gemessen 05.12.2026 (mixed, 30 Schritte) **2,32 statt 3,38 s/Schritt**, VRAM-Spitze 27,9 statt 16,3 GB,
+  LoRA bitgleich. Bei 1024 px reicht der Speicher dafuer nicht (MESSWERTE 8). `-OutputDir` setzt den Ausgabeordner;
+  musubi kommt aus dem Checkout, in dem das Skript liegt.
 
 ## Phase B: natives PyTorch (Alternative, `venv-rocm`)
 

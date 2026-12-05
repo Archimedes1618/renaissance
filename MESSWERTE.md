@@ -723,3 +723,22 @@ Farben weichen ab (kräftiges statt olives Grün). Quelle: `test_output\xl64_nac
 | Aktions-Sheet 1024 px (8704 Token) | 6,70 s | 48 % | 45 % |
 
 Quelle: `scripts\profil_schritt.py`, `output\profil_schritt_*.txt`.
+
+## 8. Training: Gradient Checkpointing bei 512 px aus (05.12.2026, Plan Ansatz 8b)
+
+Pipeline-Test `scripts\train_pipeline_test.ps1` (klein-base-4b, LoRA dim 16, 3 Bilder 512 px, gecachte Latents und
+Text, `-Dtype mixed`, Flash, adamw, Seed 42), 30 Schritte, Karte 0, je Fall zweimal (Reihenfolge vertauscht).
+Zeit je Schritt aus den Log-Zeitstempeln von Schritt 5 bis 30; VRAM-Spitze = dedizierter GPU-Speicher des Prozesses
+(`scripts\vram_mitschnitt.ps1`, 1 s).
+
+| Fall | je Schritt | VRAM-Spitze | Loss Ende |
+|---|---|---|---|
+| mit Checkpointing (bisher) | 3,36 / 3,40 s | 16,3 GB | 0,625 |
+| ohne Checkpointing (`-NoCheckpointing`) | 2,32 / 2,32 s | 27,9 GB | 0,625 |
+
+**−31 % je Schritt.** Loss-Verlauf in allen vier Läufen Schritt für Schritt gleich, die gelernten LoRAs bitgleich
+(Checkpointing rechnet den Vorwärtslauf nur neu). Der Speicher reicht bei 512 px (Batch 1) mit ~4 GB Rest; bei
+1024 px (mit Checkpointing schon 18,7 GB, vierfache Tokenzahl) nicht, daher dort nicht versucht.
+
+Quelle: `api\test_output\training_8b\lauf.ps1`, `api\test_training_8b_auswerten.py`; Ergebnis in
+`api\test_output\training_8b\ergebnis.txt`.

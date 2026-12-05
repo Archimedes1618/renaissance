@@ -50,7 +50,12 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   (wie `qk_rope`), −2 % speed/superspeed, −1 % hd. **Alle vier zusammen**, Bild 1024 px: hd −5,5 %, quality −7,8 %,
   speed −10,6 %, superspeed −10,8 %; gegen Gold in quality und int8 neutral, hd ~−1 dB (bei 47 dB, unsichtbar).
   Für Nähe zu früheren Bildern: `qk_rope` und `ln_mod` abschaltbar, `gate_res`/`swiglu` sind bitgleich.
-  Damit fällt auch 8a (Text-Kürzung im Training). Details MESSWERTE 4.9.
+- *Trainingspunkt 8b* (05.12.2026, 512 px mixed, 30 Schritte, je zweimal): ohne Gradient Checkpointing
+  **2,32 statt 3,38 s/Schritt (−31 %)**, VRAM-Spitze 27,9 statt 16,3 GB (von 32 GB). Loss-Verlauf und gelernte LoRA
+  **bitgleich** (Checkpointing rechnet nur neu, ändert nichts). Schalter `train_pipeline_test.ps1 -NoCheckpointing`,
+  Standard bleibt mit Checkpointing. 1024 px nicht versucht: schon 512 px braucht ohne Checkpointing ~11,6 GB mehr,
+  bei vierfacher Tokenzahl reichen 32 GB nicht. 8a (Text-Kürzung im Training) entfällt mit Ansatz 5. Details
+  MESSWERTE 8.
 
 ---
 
@@ -273,6 +278,7 @@ Das Auflösungs-Curriculum (früher Teilpunkt b) hat Archi am 05.12.2026 gestric
   - (a) **Text-Kürzung** wie Ansatz 5: bei 512 px ~−30 % je Schritt, nur wenn Ansatz 5 qualitativ besteht.
   - (b) **Gradient Checkpointing bei 512 px aus:** Bei 8,6–16,6 GB Spitze ist Platz, der Forward wird nicht doppelt
     gerechnet. Erwartet ~−20 bis −25 % je Schritt. Bei 1024 px reicht der Speicher vermutlich nicht.
+    **Gemessen 05.12.2026:** −31 % (2,32 statt 3,38 s/Schritt), 27,9 GB Spitze, LoRA bitgleich (MESSWERTE 8).
   - (c) **Rank:** Für die Trainingszeit egal. Für die Inferenz zählt der Rank nur ungemergt (Ansatz 1/4).
     Empfehlung aus dem Dokument für neue LoRAs: r = 32 (α = 32), Rank 128 nur bei Textur-/Kornstil, dann α = 64.
 - **Aufwand / Risiko:** (b) ist S, (a) hängt an Ansatz 5. Risiko mittel: Die LoRA-Qualität muss mit
