@@ -734,7 +734,7 @@ Zeit je Schritt aus den Log-Zeitstempeln von Schritt 5 bis 30; VRAM-Spitze = ded
 | Fall | je Schritt | VRAM-Spitze | Loss Ende |
 |---|---|---|---|
 | mit Checkpointing (bisher) | 3,36 / 3,40 s | 16,3 GB | 0,625 |
-| ohne Checkpointing (`-NoCheckpointing`) | 2,32 / 2,32 s | 27,9 GB | 0,625 |
+| ohne Checkpointing (`-Checkpointing aus`, seit 05.12.2026 Standard bei 512 px) | 2,32 / 2,32 s | 27,9 GB | 0,625 |
 
 **−31 % je Schritt.** Loss-Verlauf in allen vier Läufen Schritt für Schritt gleich, die gelernten LoRAs bitgleich
 (Checkpointing rechnet den Vorwärtslauf nur neu). Der Speicher reicht bei 512 px (Batch 1) mit ~4 GB Rest; bei

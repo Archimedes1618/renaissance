@@ -52,8 +52,8 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   Für Nähe zu früheren Bildern: `qk_rope` und `ln_mod` abschaltbar, `gate_res`/`swiglu` sind bitgleich.
 - *Trainingspunkt 8b* (05.12.2026, 512 px mixed, 30 Schritte, je zweimal): ohne Gradient Checkpointing
   **2,32 statt 3,38 s/Schritt (−31 %)**, VRAM-Spitze 27,9 statt 16,3 GB (von 32 GB). Loss-Verlauf und gelernte LoRA
-  **bitgleich** (Checkpointing rechnet nur neu, ändert nichts). Schalter `train_pipeline_test.ps1 -NoCheckpointing`,
-  Standard bleibt mit Checkpointing. 1024 px nicht versucht: schon 512 px braucht ohne Checkpointing ~11,6 GB mehr,
+  **bitgleich** (Checkpointing rechnet nur neu, ändert nichts). **Seit 05.12.2026 Standard** (Archi): `train_pipeline_test.ps1
+  -Checkpointing auto` schaltet es bei <= 512 px, Batch 1 und mixed/bf16 ab, sonst an (`an`/`aus` erzwingen). 1024 px nicht versucht: schon 512 px braucht ohne Checkpointing ~11,6 GB mehr,
   bei vierfacher Tokenzahl reichen 32 GB nicht. 8a (Text-Kürzung im Training) entfällt mit Ansatz 5. Details
   MESSWERTE 8.
 
