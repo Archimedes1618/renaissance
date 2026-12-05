@@ -117,6 +117,14 @@ SQ_MOTIVE = OrderedDict([
     ("wein", ("foto", "a glass of red wine on a marble kitchen counter, candle light, bokeh", 210)),
 ])
 SQ_STUFEN = ["v7_w8a8", "speed", "v7_voll", "superspeed"]
+# Satz lora11 (05.12.2026, Plan Ansatz 11): Stil-Trigger der Pipeline-Test-LoRA, ein Trainingsmotiv und drei neue
+L11_PROMPTS = OrderedDict([
+    ("objektiv", "vgflx style, product photo of a titanium 50mm f/1.4 camera lens with blue anodized rings on a dark "
+                 "slate stone, studio lighting"),
+    ("kamera", "vgflx style, product photo of a vintage camera on a dark slate stone, studio lighting"),
+    ("teekanne", "vgflx style, a ceramic teapot on a wooden table by a window, soft morning light"),
+    ("huette", "vgflx style, a small wooden mountain cabin in the snow at dusk, warm light in the windows"),
+])
 SQ_GROESSEN = [1024, 1536]
 # Satz sqgross (03.12.2026): 20 Motive; 1024 px mit 5 Seeds (Basis + 1000*k), sonst 1 Seed; dazu hd und quality fuer
 # die Uebersicht. Basis-Seed heisst wie in sqreihe (sq_<motiv>_<g>), vorhandene Bilder werden wiederverwendet.
@@ -262,6 +270,23 @@ def auftraege():
             p = {"prompt": VORLAGE.format(FIGUREN["zauberer"]), "negative_prompt": "", "seed": 11, "width": 2048,
                  "height": 2048, "steps": 2, "guidance": 5.0, "lora": ENDSTAND}
             liste += [("speicher", "zauberer_2048", s, p) for s in wahl]
+        elif satz == "lora11":
+            # 05.12.2026, Plan Ansatz 11: Bilder mit den 30-Schritte-LoRAs des Pipeline-Tests (512 px; ohne int8, vor,
+            # voll, ohne Flash, Seed 43) und ohne LoRA, gleiche Rechnung (Stufe FT_L11_STUFE, Standard hd).
+            # FT_TEIL "k/n" verteilt die LoRA-Varianten auf die Karten.
+            ordner = os.path.join(API, "test_output", "training_11", "lora")
+            varianten = ["ohne"] + [v for v in ("aus", "vor", "voll", "noflash", "seed43")
+                                    if os.path.exists(os.path.join(ordner, f"w8_{v}_512.safetensors"))]
+            k_teil, n_teil = (int(x) for x in os.environ.get("FT_TEIL", "0/1").split("/"))
+            stufe_l11 = os.environ.get("FT_L11_STUFE", "hd")
+            for i, v in enumerate(varianten):
+                if i % n_teil != k_teil:
+                    continue
+                lora = "" if v == "ohne" else os.path.join(ordner, f"w8_{v}_512.safetensors")
+                for motiv, prompt in L11_PROMPTS.items():
+                    p = {"prompt": prompt, "negative_prompt": " ", "seed": 1234, "width": 1024, "height": 1024,
+                         "steps": 20, "guidance": 4.0, "lora": lora}
+                    liste += [(satz, f"l11_{motiv}_{v}", s, p) for s in (["gold"] if GOLD else [stufe_l11])]
         elif satz == "aktion":
             # 05.12.2026, Plan Ansatz 9: Aktions-Sheets mit Referenzbild aus state.json, Referenz-K/V-Cache mit den
             # Intervallen FT_RC (Komma-Liste, 0 = aus; Gold nur ohne Cache), Stufen FT_AKT_STUFEN

@@ -798,7 +798,24 @@ Loss-Verlauf Schritt für Schritt bis auf ±0,002 gleich. Gelernte Änderung ΔW
 int8: `vor` 0,57 / 0,56, `voll` 0,59 / 0,57 rel. Abstand (512 / 1024 px). Zur Einordnung (512 px): ohne
 Flash-Attention (harmlose Rechenabweichung) 0,44, anderer Seed 1,39 (≈ √2, unabhängig). In 30 Schritten mit AdamW
 wirkt jede Rechenabweichung stark auf ΔW (Adam normiert die Schritte); int8 liegt etwas über dem Rauschboden, weit
-unter einem anderen Training. Ob die LoRA in Bildern gleich gut wird, zeigt erst ein längerer Lauf (Freigabe offen).
+unter einem anderen Training.
+
+Bilder mit diesen 30-Schritte-LoRAs (512 px trainiert; 4 Prompts mit „vgflx style“, ein Trainingsmotiv und drei
+neue, 1024 px, hd, Seed 1234, Guidance 4), Rauschabstand zum Bild mit der LoRA ohne int8, Median (voll / grob):
+
+| Variante | dB zu LoRA ohne int8 |
+|---|---|
+| ohne LoRA | 16,1 / 17,1 (so stark ändert die LoRA das Bild) |
+| ohne Flash trainiert (harmlose Rechenabweichung) | 18,1 / 19,4 |
+| `vor` | 18,8 / 20,1 |
+| `voll` | 20,6 / 22,5 |
+| Seed 43 (anderes Training) | 16,3 / 17,6 |
+
+Schon kleinste LoRA-Unterschiede ändern die Bilder deutlich (Kippeffekt über die 20 Schritte), die int8-LoRAs liegen
+aber nicht weiter weg als der harmlose Vergleichslauf. Keine Entstellung: alle Varianten sauber, gleicher Stil
+(Raster `raster_*.png`). Ob sich int8-Gradientenfehler über viele Schritte aufsummieren (Drift), zeigt erst ein
+längerer Lauf.
 
 Quelle: `scripts\w8a8_training.py` (Selbsttest), `api\test_output\training_11\lauf.ps1`, `lauf_eichung.ps1`,
-`api\test_training_8b_auswerten.py` (`FT_ORDNER=training_11`); Ergebnis in `api\test_output\training_11\auswertung_log.txt`.
+`api\test_training_8b_auswerten.py` (`FT_ORDNER=training_11`), `api\test_referenz.py` (`FT_SAETZE=lora11`),
+`api\test_lora11_auswerten.py`; Ergebnisse in `api\test_output\training_11\` (`auswertung_log.txt`, `bilder\`).

@@ -67,8 +67,10 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   `train_pipeline_test.ps1 -W8A8 vor|voll`, Standard aus): `vor` (vorwärts int8, Eingangsgradient fp16) 512 px
   −22 %, 1024 px −18 %; `voll` (auch der Eingangsgradient int8) −31 % bzw. −25 % je Schritt, dazu weniger VRAM
   (Block-Gewichte fp16). Loss-Verlauf gleich (±0,002). Gelernte LoRA-Änderung 0,56–0,59 rel. von der ohne int8,
-  bei 0,44 für eine harmlose Rechenabweichung (ohne Flash) und 1,39 für einen anderen Seed. Bildqualität der LoRA
-  offen: braucht einen längeren Lauf (Freigabe durch Archi). Details MESSWERTE 8.
+  bei 0,44 für eine harmlose Rechenabweichung (ohne Flash) und 1,39 für einen anderen Seed. Bilder mit den
+  30-Schritte-LoRAs (4 Prompts, 1024 px hd): keine Entstellung, `vor`/`voll` 18,8/20,6 dB zur LoRA ohne int8, so nah
+  wie der harmlose Vergleichslauf (18,1). Drift über viele Schritte offen (längerer Lauf, Freigabe durch Archi).
+  Details MESSWERTE 8.
 
 ---
 
