@@ -37,6 +37,7 @@ import w8a8  # Turbo "voll": Linear-Schichten in int8 (w8a8.AKTIV)
 import lora_formate
 import qk_rope  # QK-Norm + RoPE als ein Kernel (Plan Ansatz 7)
 import gate_res  # Dequant + Gate + Residual als ein Kernel (Plan Ansatz 7)
+import ln_mod  # LayerNorm + Modulation + int8-Quant als ein Kernel (Plan Ansatz 7)
 
 
 def log(*a):
@@ -111,6 +112,16 @@ def swiglu_setzen(an):
 
 
 swiglu_setzen(os.environ.get("FT_SWIGLU", "1") == "1")
+
+
+# LayerNorm + Modulation + int8-Quantisierung (bzw. fp16-Wandlung) vor linear1, qkv und mlp[0] in einem Kernel
+# (05.12.2026, Plan Ansatz 7, scripts\ln_mod.py). Nicht bitgleich (Mittelwert/Varianz in anderer Reihenfolge als
+# PyTorchs Welford). Config "ln_mod" (fehlt = an), FT_LN_MOD=0 schaltet fuer Tests ab.
+def ln_mod_setzen(an):
+    flux2_models.FT_LN_MOD = ln_mod.anwenden if an else None
+
+
+ln_mod_setzen(os.environ.get("FT_LN_MOD", "1") == "1")
 
 
 def text_maske(embedder, prompt, mindest=1):
@@ -390,6 +401,9 @@ def main():
     log(f"Dequant + Gate + Residual: {'ein Kernel' if flux2_models.FT_GATE_RES else 'PyTorch'}")
     if not cfg.get("swiglu", True):
         swiglu_setzen(False)
+    if not cfg.get("ln_mod", True):
+        ln_mod_setzen(False)
+    log(f"LayerNorm + Modulation + Quant: {'ein Kernel' if flux2_models.FT_LN_MOD else 'PyTorch'}")
     log(f"SwiGLU + Quant: {'ein Kernel' if flux2_models.FT_SWIGLU_RES and flux2_models.FT_GATE_RES else 'PyTorch'}")
 
     device = torch.device("cuda:0")

@@ -240,6 +240,17 @@ def linear_int8(x2d, w8, sw, bias=None):
     return y
 
 
+def linear_vorquant(x8, sx, w8, sw):
+    """Wie linear_int8 ohne Bias, Eingang schon quantisiert (x8 [N, K] int8, sx [N]): y [N, out] fp16."""
+    n, out = x8.shape[0], w8.shape[0]
+    y32 = gemm_i8(x8, w8)
+    y = torch.empty(n, out, device=x8.device, dtype=torch.float16)
+    _lancia("w8_dequant", (n * out // 4 + 255) // 256,
+            [vp(y32.data_ptr()), vp(sx.data_ptr()), vp(sw.data_ptr()), vp(0), ctypes.c_int(out),
+             ctypes.c_longlong(n * out), vp(y.data_ptr())])
+    return y
+
+
 def _neues_forward(modul):
     orig = modul.forward
 

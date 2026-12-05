@@ -61,10 +61,12 @@ def main():
     modell.to(device).eval().requires_grad_(False)
     w8a8.einbauen(modell, danach_fp16=True)
     worker.qk_rope_setzen(True)
-    setzen = worker.swiglu_setzen if SCHALTER == "swiglu" else worker.gate_res_setzen
+    setzen = {"swiglu": worker.swiglu_setzen, "ln_mod": worker.ln_mod_setzen}.get(SCHALTER, worker.gate_res_setzen)
     worker.gate_res_setzen(True)
-    if SCHALTER != "swiglu":
+    if SCHALTER == "gate_res":
         worker.swiglu_setzen(False)
+    if SCHALTER != "ln_mod":
+        worker.ln_mod_setzen(False)
     aus(f"Kernel-Pruefung {SCHALTER} {time.strftime('%Y-%m-%d %H:%M')}: {torch.cuda.get_device_name(device)}, PCI-Bus {bus}, "
         f"Groessen {groessen}, flux2_models aus {fm.__file__}")
     os.makedirs(AUS, exist_ok=True)

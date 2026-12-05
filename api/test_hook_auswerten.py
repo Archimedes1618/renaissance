@@ -14,6 +14,9 @@ API = os.path.dirname(os.path.abspath(__file__))
 ORDNER = os.environ.get("FT_ORDNER", "hook_neu")  # z. B. hook_merge
 NEU = os.path.join(API, "test_output", ORDNER, "sqreihe")
 ALT = r"C:\flux-train\api\test_output\referenz\sqreihe"
+# FT_ALT: Ordner der Vergleichsbilder (z. B. test_output\qk_rope\sqreihe); Gold kommt immer aus der Referenz
+GOLD = ALT
+ALT = os.environ.get("FT_ALT") or ALT
 NAMEN = {"hd": "hd", "quality": "quality", "v7_w8a8": "speed", "v7_voll": "superspeed"}
 
 
@@ -40,7 +43,7 @@ def main():
         if stufe is None or (os.environ.get("FT_GROESSE") and f"_{os.environ['FT_GROESSE']}_" not in datei):
             continue
         basis = datei[: -len(f"_{stufe}.png")]
-        alt, gold = os.path.join(ALT, datei), os.path.join(ALT, f"{basis}_gold.png")
+        alt, gold = os.path.join(ALT, datei), os.path.join(GOLD, f"{basis}_gold.png")
         if not os.path.exists(alt):  # 2048 px: sqgross rechnete ueber test_referenz_tausch.py (ohne SmoothQuant gleich)
             alt = os.path.join(ALT, f"{basis}_{stufe}_tausch_stueck.png")
         if not (os.path.exists(alt) and os.path.exists(gold)):

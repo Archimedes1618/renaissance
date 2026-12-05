@@ -70,6 +70,22 @@ def _ft_swiglu_res(x: Tensor, gate: Tensor, linear: nn.Module, act: nn.Module, a
     return _ft_gate_res(x, gate, linear, eingang)
 
 
+# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 7): linear((1 + scale) * LayerNorm(x) + shift) mit
+# LayerNorm, Modulation und int8-Quantisierung (bzw. fp16-Wandlung) in einem Kernel. FT_LN_MOD vom API-Worker gesetzt
+# (scripts\ln_mod.anwenden, liefert None wenn nicht anwendbar); None = PyTorch-Weg. Nicht bitgleich (Welford).
+FT_LN_MOD = None
+
+
+def _ft_ln_mod_linear(x: Tensor, norm: nn.Module, scale: Tensor, shift: Tensor, linear: nn.Module) -> Tensor:
+    if (FT_LN_MOD is not None and not torch.is_grad_enabled() and torch.is_autocast_enabled()
+            and x.dtype == torch.float32 and x.is_contiguous() and x.shape[0] == 1
+            and type(norm) is nn.LayerNorm and norm.weight is None and norm.bias is None):
+        r = FT_LN_MOD(x, scale, shift, linear, norm.eps)
+        if r is not None:
+            return r
+    return linear((1 + scale) * norm(x) + shift)
+
+
 def _ft_attention_fertig(q: Tensor, k: Tensor, v: Tensor, attn_params) -> Tensor:
     """attention() ohne RoPE: q, k schon normiert und gedreht, alle [B, H, L, D]."""
     return unified_attention([q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)], attn_params=attn_params)
@@ -798,10 +814,11 @@ class SingleStreamBlock(nn.Module):
     def _forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, Tensor], attn_params: AttentionParams) -> Tensor:
         mod_shift, mod_scale, mod_gate = mod
         del mod
-        x_mod = (1 + mod_scale) * self.pre_norm(x) + mod_shift
+        lin1 = _ft_ln_mod_linear(x, self.pre_norm, mod_scale, mod_shift, self.linear1)
         del mod_scale, mod_shift
 
-        qkv, mlp = torch.split(self.linear1(x_mod), [3 * self.hidden_size, self.mlp_hidden_dim * self.mlp_mult_factor], dim=-1)
+        qkv, mlp = torch.split(lin1, [3 * self.hidden_size, self.mlp_hidden_dim * self.mlp_mult_factor], dim=-1)
+        del lin1
 
         if _ft_qkr(qkv, pe):  # lokale Erweiterung: QK-Norm + RoPE in einem Kernel, v bleibt eine Sicht auf qkv
             H, L = self.num_heads, qkv.shape[1]
@@ -894,19 +911,12 @@ class DoubleStreamBlock(nn.Module):
         del img_mod1, img_mod2, txt_mod1, txt_mod2
 
         # prepare image for attention
-        img_modulated = self.img_norm1(img)
-        img_modulated = (1 + img_mod1_scale) * img_modulated + img_mod1_shift
+        img_qkv = _ft_ln_mod_linear(img, self.img_norm1, img_mod1_scale, img_mod1_shift, self.img_attn.qkv)
         del img_mod1_scale, img_mod1_shift
 
-        img_qkv = self.img_attn.qkv(img_modulated)
-        del img_modulated
-
         # prepare txt for attention
-        txt_modulated = self.txt_norm1(txt)
-        txt_modulated = (1 + txt_mod1_scale) * txt_modulated + txt_mod1_shift
+        txt_qkv = _ft_ln_mod_linear(txt, self.txt_norm1, txt_mod1_scale, txt_mod1_shift, self.txt_attn.qkv)
         del txt_mod1_scale, txt_mod1_shift
-        txt_qkv = self.txt_attn.qkv(txt_modulated)
-        del txt_modulated
 
         if _ft_qkr(img_qkv, pe, pe_ctx) and _ft_qkr(txt_qkv):
             # lokale Erweiterung: QK-Norm + RoPE je Strom in einem Kernel, direkt an die Stelle im verketteten q/k/v
@@ -947,14 +957,14 @@ class DoubleStreamBlock(nn.Module):
         # calculate the img blocks
         img = _ft_gate_res(img, img_mod1_gate, self.img_attn.proj, img_attn)
         del img_mod1_gate, img_attn
-        img_h = self.img_mlp[0]((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift)
+        img_h = _ft_ln_mod_linear(img, self.img_norm2, img_mod2_scale, img_mod2_shift, self.img_mlp[0])
         img = _ft_swiglu_res(img, img_mod2_gate, self.img_mlp[2], self.img_mlp[1], None, img_h)
         del img_mod2_gate, img_mod2_scale, img_mod2_shift, img_h
 
         # calculate the txt blocks
         txt = _ft_gate_res(txt, txt_mod1_gate, self.txt_attn.proj, txt_attn)
         del txt_mod1_gate, txt_attn
-        txt_h = self.txt_mlp[0]((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift)
+        txt_h = _ft_ln_mod_linear(txt, self.txt_norm2, txt_mod2_scale, txt_mod2_shift, self.txt_mlp[0])
         txt = _ft_swiglu_res(txt, txt_mod2_gate, self.txt_mlp[2], self.txt_mlp[1], None, txt_h)
         del txt_h
         del txt_mod2_gate, txt_mod2_scale, txt_mod2_shift

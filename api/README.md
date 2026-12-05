@@ -58,9 +58,10 @@ C:\flux-train\api\start_api.ps1
 | `smoothquant` | SmoothQuant für speed/superspeed (fehlt/`false` = aus, Standard seit 05.12.2026, MESSWERTE.md 4.7); `true` = `kalibrierung\smoothquant_v4ext2.pt` oder ein Pfad zur Kalibrierdatei (relativ zu `api\`); der Satz mit 3,4 GB entsteht dann nur bei Bedarf |
 | `lora_hook` | Rechenweg der LoRAs (MESSWERTE.md 4.8): `"merge"` (fehlt = Standard seit 05.12.2026) LoRA in die Gewichte gemergt (fp16 und int8 neu aus W + ΔW, ~3 s je LoRA-Wechsel, danach ohne Zusatzkosten: 1024 px −6 % hd, −12 % speed/superspeed); `"neu"` Forward-Hook mit `addmm_` direkt in die Ausgabe; `"alt"` Hook bis 04.12.2026 |
 | `quality_fp16_share` | Anteil der fp16-Schritte bei `"turbo": "quality"` (fehlt = 0,4) |
-| `qk_rope` | QK-Norm + RoPE als ein Kernel (`scripts\qk_rope.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): je Durchlauf −5 % hd, −7 % quality, −9 % speed/superspeed bei 1024 px; hd pixelnah (55 dB), gegen Gold neutral. `false` = PyTorch-Weg wie bisher |
+| `qk_rope` | QK-Norm + RoPE als ein Kernel (`scripts\qk_rope.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): je Durchlauf −5 % hd, −7 % quality, −9 % speed/superspeed bei 1024 px; hd pixelnah (55 dB), gegen Gold neutral. **Einer von zwei Fusionskerneln, die nicht bitgleich rechnen** (mit `ln_mod`; Summe der RMS-Norm in anderer Reihenfolge; int8-Stufen kippen dadurch wie bei einem anderen Rechenweg). `false` = PyTorch-Weg wie bisher, z. B. um den Rauschabstand zu früheren Bildern zugunsten der Qualität bzw. Reproduzierbarkeit zurückzuholen |
 | `gate_res` | Dequant + Gate + Residual als ein Kernel (`scripts\gate_res.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): bitgleich, je Durchlauf ~−1 % bei 1024 px, ~−0,5 % bei 2048 px. `false` = PyTorch-Weg |
 | `swiglu` | SwiGLU + Verkettung + int8-Quant vor `linear2`/`mlp[2]` als ein Kernel (`scripts\gate_res.py`, fehlt/`true` = an seit 05.12.2026, braucht `gate_res`): bitgleich, ~−2,5 % speed/superspeed, ~−0,6 % hd bei 1024 px. `false` = PyTorch-Weg |
+| `ln_mod` | LayerNorm + Modulation + int8-Quant (bzw. fp16-Wandlung) vor `linear1`/`qkv`/`mlp[0]` als ein Kernel (`scripts\ln_mod.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): je Durchlauf ~−2 % speed/superspeed, ~−1 % hd bei 1024 px. **Nicht bitgleich** (wie `qk_rope`; Mittelwert/Varianz in anderer Reihenfolge als PyTorchs Welford): hd 54 dB zum alten Bild, gegen Gold in den int8-Stufen und quality neutral, hd ~−1 dB (bei 47 dB Abstand, unsichtbar). `false` = PyTorch-Weg |
 | `defaults.text_kurz` | Standard für den Auftragsparameter `text_kurz` (fehlt = 0 = aus; erlaubt 256 oder 128, siehe unten) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
@@ -299,12 +300,16 @@ Was je Auftrag oder in der Config Zeit spart und was es am Bild ändert. Zeiten:
 | `turbo` = `"quality"` / `"speed"` / `"superspeed"` | Auftrag | hd 112 s → 85 / 68 / 65 s | 29–32 bzw. 23–25 dB zu Gold, meist dasselbe Bild |
 | `flash` = `"v7"` | Auftrag (Turbo-Stufen: Standard) | −4 bis −14 % | gleiche Komposition, Details können kippen |
 | `lora_hook` = `"merge"` | Config (Standard) | LoRA kostet nichts mehr: −6 % hd, −12 % speed/superspeed | hd gleich; int8 ab 1280 px −0,5 dB zu Gold |
-| `qk_rope` (QK-Norm + RoPE in einem Kernel) | Config (Standard) | −5 % hd, −7 % quality, −9 % speed/superspeed (1024 px); 2048 px −5 bis −7 % | hd pixelnah, int8 gegen Gold neutral |
+| `qk_rope` (QK-Norm + RoPE in einem Kernel) | Config (Standard) | −5 % hd, −7 % quality, −9 % speed/superspeed (1024 px); 2048 px −5 bis −7 % | **nicht bitgleich** (wie `ln_mod`): hd pixelnah, int8 gegen Gold neutral; zurückdrehbar mit `"qk_rope": false` |
 | `gate_res` (Dequant + Gate + Residual in einem Kernel) | Config (Standard) | ~−1 % (1024 px), ~−0,5 % (2048 px) | bitgleich |
 | `swiglu` (SwiGLU + cat + int8-Quant in einem Kernel) | Config (Standard) | ~−2,5 % speed/superspeed, ~−0,6 % hd (1024 px) | bitgleich |
+| `ln_mod` (LayerNorm + Modulation + Quant in einem Kernel) | Config (Standard) | ~−2 % speed/superspeed, ~−1 % hd (1024 px); 2048 px ~−1 % | **nicht bitgleich** (wie `qk_rope`): hd pixelnah, gegen Gold neutral bzw. hd ~−1 dB; zurückdrehbar mit `"ln_mod": false` |
 | `text_kurz` = `256` / `128` | Auftrag oder `defaults.text_kurz` | −6 bis −8 % bzw. ~−10 % in allen Stufen | **anderes Bild** (14–22 bzw. 13–17 dB zu heute), sauber |
 | `vae` = `"fp16"` | Auftrag (Standard) | Decode 2,4× schneller, 2048 px ohne Kacheln | 72–75 dB zu fp32 |
 | `model` = `"klein-4b"` | Auftrag | ein Durchlauf je Schritt, 4–8 Schritte statt 20 | anderes Modell (distilled) |
+
+Für maximale Nähe zu früheren Bildern bzw. zum PyTorch-Weg lassen sich die beiden nicht bitgleichen Fusionskernel
+abschalten (`"qk_rope": false`, `"ln_mod": false`); `gate_res` und `swiglu` ändern kein Bit.
 
 Die Stellschrauben lassen sich kombinieren; `text_kurz` wirkt zusätzlich zu jeder Turbo-Stufe (gemessen mit allen
 vier Stufen, MESSWERTE.md 4.9).

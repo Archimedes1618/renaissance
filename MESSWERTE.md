@@ -651,10 +651,35 @@ Danach GEMM und `dequant_gate_res`. hd: ein Kernel schreibt den verketteten fp16
 
 **Ansatz 7 zusammen** (alle drei Kernel, Durchlauf ohne LoRA, gegen den Stand vor 4.10): 1024 px hd 2572 → ~2430 ms
 (−5,5 %), speed 1482 → ~1310 ms (−11,6 %), superspeed 1393 → ~1220 ms (−12,5 %); 2048 px hd 14308 → ~13500 ms
-(−5,7 %), speed 10290 → ~9380 ms (−8,8 %), superspeed 8827 → ~8120 ms (−8,0 %). Bildwirkung nur durch `qk_rope`
+(−5,7 %), speed 10290 → ~9380 ms (−8,8 %), superspeed 8827 → ~8120 ms (−8,0 %). Bildwirkung nur durch `qk_rope` (**nicht bitgleich**, ebenso `ln_mod` unten; als Stellschraube zurückdrehbar mit
+Config `"qk_rope": false`, wenn Bilder wieder exakt dem PyTorch-Weg entsprechen sollen)
 (siehe oben); `gate_res` und `swiglu` sind bitgleich.
 
-Quelle: `api\test_rest_profil.py`, `api\test_gate_res.py` (`FT_SCHALTER=gate_res|swiglu`), `api\test_qk_rope.py`, `api\test_referenz.py` (`FT_SQG_MOTIVE`, `FT_AUS`),
+**Kernel `ln_mod`** (`scripts\ln_mod.py`, Config `ln_mod`, Standard an): LayerNorm (fp32, ohne Affine), Modulation
+`fp16(1 + scale) · y + shift` (fp32, ohne FMA) und int8-Quantisierung je Zeile (speed/superspeed) bzw. fp16-Wandlung
+(hd) in einem Kernel vor `linear1`, `img/txt_attn.qkv` und `img/txt_mlp[0]`. **Nicht bitgleich** (wie `qk_rope`):
+Mittelwert und Varianz in zwei Durchgängen statt PyTorchs Welford, rstd weicht in der letzten Stelle ab.
+
+| Durchlauf | hd | speed | superspeed |
+|---|---|---|---|
+| 1024 px | −15 bis −25 ms (−0,6 bis −1,0 %) | −25 ms (−1,9 %) | −25 ms (−2,0 %) |
+| 2048 px | −69 bis −91 ms (−0,5 bis −0,7 %) | −79 bis −85 ms (−0,8 bis −0,9 %) | −81 bis −89 ms (−1,0 bis −1,1 %) |
+
+DiT-Ausgabe: hd rel. 1,6·10⁻³ (wie `qk_rope`), int8 ~9 % (Kippeffekt). Bilder (6 Fotomotive, 1024 px):
+
+| Stufe | nur `ln_mod` (gegen die `qk_rope`-Bilder): neu ↔ alt, Diff zu Gold [KI] | alle vier Kernel gegen ohne: Entrauschen, Diff zu Gold [KI] |
+|---|---|---|
+| hd | 53,6 dB, −1,06 [−1,33; +0,93] | 104,3 → 98,5 s (−5,5 %), −0,87 [−1,63; +0,36] |
+| quality | 33,1 dB, −0,17 [−0,77; +0,65] | 77,6 → 71,5 s (−7,8 %), −0,25 [−0,71; +0,80] |
+| speed | 28,3 dB, +1,03 [−0,43; +1,96] | 59,9 → 53,5 s (−10,6 %), +0,30 [−0,80; +2,73] |
+| superspeed | 25,1 dB, +0,74 [−0,96; +4,22] | 56,2 → 50,1 s (−10,8 %), −1,02 [−1,26; +2,85] |
+
+Die hd-Tendenz (~−1 dB bei 47 dB Abstand zu Gold) ist die erwartbare Folge jeder kleinen, vom Gold-Fehler
+unabhängigen Abweichung: Eine Störung von 54 dB addiert sich zum Fehler (MSE 1,3 → ~1,55, also −0,8 dB); sichtbar
+ist das nicht. In quality und den int8-Stufen gegen Gold neutral. Wer hd möglichst nah an früheren Bildern will,
+schaltet `qk_rope` und `ln_mod` ab (die beiden nicht bitgleichen Fusionskernel).
+
+Quelle: `api\test_rest_profil.py`, `api\test_gate_res.py` (`FT_SCHALTER=gate_res|swiglu|ln_mod`), `api\test_qk_rope.py`, `api\test_referenz.py` (`FT_SQG_MOTIVE`, `FT_AUS`),
 `api\test_hook_auswerten.py` (`FT_ORDNER=qk_rope`); Ergebnisse in `api\test_output\rest_profil\`,
 `api\test_output\qk_rope\`.
 

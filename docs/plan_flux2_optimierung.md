@@ -45,7 +45,11 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   Kandidaten (SwiGLU + cat + Quant, LayerNorm + Modulation) nach derselben Rechnung je ~1 %.
 - *Ansatz 7, dritter Kernel*: SwiGLU + cat + int8-Quant (Config `swiglu`, Standard an), bitgleich, −2,5 % speed/
   superspeed, −0,6 % hd (1024 px). **Ansatz 7 zusammen:** Durchlauf 1024 px hd −5,5 %, speed −11,6 %, superspeed
-  −12,5 %; 2048 px −5,7 / −8,8 / −8,0 %. Offen nur noch LayerNorm + Modulation (~1 %).
+  −12,5 %; 2048 px −5,7 / −8,8 / −8,0 %.
+- *Ansatz 7, vierter Kernel*: LayerNorm + Modulation + int8-Quant (Config `ln_mod`, Standard an), **nicht bitgleich**
+  (wie `qk_rope`), −2 % speed/superspeed, −1 % hd. **Alle vier zusammen**, Bild 1024 px: hd −5,5 %, quality −7,8 %,
+  speed −10,6 %, superspeed −10,8 %; gegen Gold in quality und int8 neutral, hd ~−1 dB (bei 47 dB, unsichtbar).
+  Für Nähe zu früheren Bildern: `qk_rope` und `ln_mod` abschaltbar, `gate_res`/`swiglu` sind bitgleich.
   Damit fällt auch 8a (Text-Kürzung im Training). Details MESSWERTE 4.9.
 
 ---
