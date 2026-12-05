@@ -41,6 +41,8 @@ def main():
             continue
         basis = datei[: -len(f"_{stufe}.png")]
         alt, gold = os.path.join(ALT, datei), os.path.join(ALT, f"{basis}_gold.png")
+        if not os.path.exists(alt):  # 2048 px: sqgross rechnete ueber test_referenz_tausch.py (ohne SmoothQuant gleich)
+            alt = os.path.join(ALT, f"{basis}_{stufe}_tausch_stueck.png")
         if not (os.path.exists(alt) and os.path.exists(gold)):
             continue
         n, a, g = rgb(p), rgb(alt), rgb(gold)

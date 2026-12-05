@@ -4,8 +4,8 @@ Kartenwahl per HIP_VISIBLE_DEVICES, im Prozess immer cuda:0).
 
 Rechnung wie musubi flux_2_generate_image.py (gleiche Funktionen aus flux2_utils): Startrauschen auf der CPU mit
 festem torch.Generator, CFG mit Negativ-Prompt "" (wie diffusers; bis 28.11.2026 " "), Referenzbilder als zusaetzliche Latent-Sequenz (FLUX.2-Edit,
-kein img2img). LoRAs werden nicht ins Modell gemischt, sondern per Forward-Hook dazugerechnet (schneller Wechsel,
-keine Rundungsdrift).
+kein img2img). LoRAs werden seit 05.12.2026 standardmaessig in die Gewichte gemergt (Config "lora_hook": "merge", ~3 s je Wechsel,
+Originale bitgleich aus der DiT-Datei zurueck); "neu"/"alt" rechnen sie per Forward-Hook dazu.
 """
 import argparse
 import gc
@@ -57,12 +57,12 @@ SMOOTHQUANT_PFAD = None  # gesetzt von lade_dit, wenn die Kalibrierdatei da ist 
 # groesser als 1600x1600 px (gemessen v7 voll: Decode-Spitze 1664 px 25,3 GB; 2048 px hochgerechnet ~28 GB, mit
 # Satz ~31,5 GB > ~30 GB Grenze). Neu anlegen kostet ~1 s, bei solchen Bildern (>= 300 s) vernachlaessigbar.
 GLATT_FREI_AB_PIXEL = 1600 * 1600
-# LoRA-Hook (05.12.2026, docs\plan_flux2_optimierung.md Ansatz 1): "neu" = Skala in B eingerechnet, A-Matrizen eines
-# Moduls (z. B. die qkv-Drittel) gestapelt, ein GEMM fuer x·A^T, dann addmm_ direkt in die Ausgabe bzw. ihr
+# LoRA-Rechnung (05.12.2026, docs\plan_flux2_optimierung.md Ansaetze 1 und 4; Config "lora_hook").
+# "neu" = Skala in B eingerechnet, A-Matrizen eines Moduls (z. B. die qkv-Drittel) gestapelt, ein GEMM fuer x·A^T, dann addmm_ direkt in die Ausgabe bzw. ihr
 # Spalten-Teilstueck (kein Zwischentensor, keine torch.cat-Kopien). "alt" = Rechnung bis 04.12.2026.
 # "merge" (Ansatz 4): W + Summe s*w*B*A in fp32 aus den Originalgewichten der DiT-Datei, daraus fp16-Gewichte und
 # int8-Satz neu; kein Hook. Zuruecksetzen laedt die Originale wieder aus der Datei (bitgleich zum Laden).
-LORA_HOOK = os.environ.get("FT_LORA_HOOK", "neu")
+LORA_HOOK = os.environ.get("FT_LORA_HOOK", "merge")  # Standard seit 05.12.2026 (MESSWERTE.md 4.8)
 
 
 def smoothquant_bereitstellen(modell, noetig):
