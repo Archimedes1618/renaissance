@@ -577,6 +577,56 @@ Quelle: `api\worker.py` (`text_kurz`, `text_null`), `api\test_referenz.py` (`FT_
 `FT_SQG_MOTIVE`, `FT_VARIANTE`), `api\test_text_kurz_auswerten.py` (`FT_SUFFIX`); Bilder und Bögen in
 `api\test_output\text_kurz\` (`bogen_gold.png`, `bogen_varianten.png`: Gold | 256 | 128 | echt | Nullen).
 
+### 4.10 Schichtfusion: Rest-Profil und QK-Norm + RoPE als ein Kernel (05.12.2026)
+
+Plan Ansatz 7. **Rest-Profil** je DiT-Durchlauf (`api\test_rest_profil.py`, Synchronisation um jeden gemessenen
+Aufruf, exklusive Zeiten, ohne LoRA, 512 Text-Token; Auszug):
+
+| | 1024 hd | 1024 speed | 1024 superspeed | 2048 speed | 2048 superspeed |
+|---|---|---|---|---|---|
+| Durchlauf (ohne Messhaken) | 2573 ms | 1483 ms | 1394 ms | 10284 ms | 8817 ms |
+| GEMM (rocBLAS) | 1877 | 715 | 715 | 2579 | 2579 |
+| Attention (Flash) | 494 | 494 | 407 | 6694 | 5234 |
+| **QK-Norm** (RMSNorm fp32) | 97 | 95 | 95 | 313 | 313 |
+| **RoPE** (fp32) | 59 | 58 | 57 | 181 | 181 |
+| int8-Dequant / -Quant | – | 57 / 22 | 57 / 22 | 179 / 63 | 178 / 62 |
+| SwiGLU / cat / Gate | 26 / 22 / 19 | 25 / 22 / 17 | 25 / 22 / 17 | 83 / 71 / 46 | 82 / 70 / 46 |
+| LayerNorm / Layout / sonst | 12 / 9 / 48 | 12 / 8 / 45 | 12 / 8 / 45 | 32 / 19 / 119 | 32 / 19 / 119 |
+
+QK-Norm und RoPE sind mit ~150 ms (1024 px) bzw. ~495 ms (2048 px) der größte Posten außerhalb von GEMM und
+Attention, rund 10 % eines superspeed-Durchlaufs bei 1024 px.
+
+**Kernel `qk_norm_rope`** (`scripts\qk_rope.py`, eingebunden in `flux2_models.py` als lokale Erweiterung, Config
+`qk_rope`, Standard an): liest q, k und v direkt aus der qkv-Ausgabe, rechnet RMSNorm (gleiche Rundungspunkte wie
+PyTorch) und RoPE (ohne FMA) und schreibt q und k dicht nach [H, L, 128]; im Doppelblock auch v, direkt an die
+Stelle im verketteten Tensor (ersetzt die drei `torch.cat`). Nur mixed (fp16); Gold (fp32) und Training rechnen wie
+bisher. Gegen PyTorch (echte Werte, `api\test_qk_rope.py`): 2,2–2,4·10⁻⁵ der fp16-Werte weichen um eine Stelle ab
+(Summe der RMS-Norm in anderer Reihenfolge), v bitgleich.
+
+| Durchlauf | hd | speed | superspeed |
+|---|---|---|---|
+| 1024 px | 2572 → 2452 ms (−4,7 %) | 1482 → 1353 ms (−8,7 %) | 1393 → 1264 ms (−9,2 %) |
+| 2048 px | 14308 → 13601 ms (−4,9 %) | 10290 → 9570 ms (−7,0 %) | 8827 → 8296 ms (−6,0 %) |
+
+Bei 2048 px spart der Kernel mehr, als QK-Norm und RoPE kosteten (bis 720 statt 495 ms): Die Flash-Kernel lesen q
+und k im dichten [H, L, D]-Layout schneller als im bisherigen token-major Layout aus `apply_rope`.
+
+**Bilder** (6 Fotomotive ohne LoRA, 1024 px, gepaart gegen dieselben Bilder ohne Kernel aus sqgross):
+
+| Stufe | Entrauschen | neu ↔ alt | Gold alt / neu (Median) | Diff Median [KI] | besser |
+|---|---|---|---|---|---|
+| hd | 104,3 → 99,2 s (−4,9 %) | 55,4 dB | 47,3 / 46,8 dB | −0,48 [−0,62; +0,42] | 2/6 |
+| quality | 77,6 → 72,4 s (−6,6 %) | 33,7 dB | 33,7 / 33,4 dB | +0,23 [−0,45; +0,36] | 4/6 |
+| speed | 59,9 → 54,4 s (−9,1 %) | 30,7 dB | 24,7 / 24,9 dB | −0,40 [−1,33; +1,39] | 1/6 |
+| superspeed | 56,2 → 51,0 s (−9,3 %) | 28,1 dB | 25,2 / 22,5 dB | −0,62 [−2,98; +0,18] | 2/6 |
+
+hd bleibt pixelnah (55 dB zum alten Bild). quality und die int8-Stufen zeigen den bekannten int8-Kippeffekt (22–39 dB
+zum alten Bild), gegen Gold neutral: Alle Intervalle schließen 0 ein; Ausreißer Ramen superspeed −4,6 dB.
+
+Quelle: `api\test_rest_profil.py`, `api\test_qk_rope.py`, `api\test_referenz.py` (`FT_SQG_MOTIVE`, `FT_AUS`),
+`api\test_hook_auswerten.py` (`FT_ORDNER=qk_rope`); Ergebnisse in `api\test_output\rest_profil\`,
+`api\test_output\qk_rope\`.
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).

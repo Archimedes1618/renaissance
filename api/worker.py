@@ -16,8 +16,10 @@ import time
 import traceback
 from collections import OrderedDict
 
-sys.path.insert(0, r"C:\flux-train\musubi-tuner\src")
-sys.path.insert(0, r"C:\flux-train\scripts")
+# musubi und scripts aus demselben Checkout wie dieser Worker (C:\flux-train bzw. ein Worktree mit eigenen Aenderungen)
+_WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_WURZEL, "musubi-tuner", "src"))
+sys.path.insert(0, os.path.join(_WURZEL, "scripts"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
@@ -28,10 +30,12 @@ from PIL import Image, PngImagePlugin
 from safetensors.torch import load_file
 
 from musubi_tuner.flux_2 import flux2_utils
+from musubi_tuner.flux_2 import flux2_models
 import vae_schnell  # VAE: fp16-Decoder, Shift-Faltung, Attention in Bloecken (Modus je Auftrag)
 import flash_gfx906  # Turbo-Schalter je Auftrag (flash_gfx906.TURBO)
 import w8a8  # Turbo "voll": Linear-Schichten in int8 (w8a8.AKTIV)
 import lora_formate
+import qk_rope  # QK-Norm + RoPE als ein Kernel (Plan Ansatz 7)
 
 
 def log(*a):
@@ -74,6 +78,17 @@ TEXT_KURZ = int(os.environ.get("FT_TEXT_KURZ") or 0)  # 0 = aus, 1 = nur echte T
 # Gegenprobe (nur Messung, spart keine Zeit): 512 Positionen behalten, die Pad-Zustaende aber auf 0 setzen
 # (Auftrag "text_null" bzw. FT_TEXT_NULL=1). Zeigt, ob die Pad-Token mit ihrem Inhalt wirken oder nur als Plaetze.
 TEXT_NULL = os.environ.get("FT_TEXT_NULL") == "1"
+
+
+# QK-Norm + RoPE (+ q/k/v-Verkettung im Doppelblock) als ein Kernel (05.12.2026, Plan Ansatz 7, scripts\qk_rope.py):
+# ersetzt ~15 PyTorch-Kernel je Block mit fp32-Zwischentensoren. Gleiche Rundungspunkte wie PyTorch, nur die Summe
+# fuer die RMS-Norm in anderer Reihenfolge. Nur mixed (fp16-qkv); Gold/fp32 und Training rechnen wie bisher.
+# Config "qk_rope" (fehlt = an), FT_QK_ROPE=0 schaltet fuer Tests ab.
+def qk_rope_setzen(an):
+    flux2_models.FT_QK_ROPE = qk_rope.anwenden if an else None
+
+
+qk_rope_setzen(os.environ.get("FT_QK_ROPE", "1") == "1")
 
 
 def text_maske(embedder, prompt, mindest=1):
@@ -345,6 +360,9 @@ def main():
     if LORA_HOOK not in ("merge", "neu", "alt"):
         raise SystemExit(f"Config lora_hook: unbekannter Wert {LORA_HOOK!r} (merge, neu oder alt)")
     log(f"LoRA-Rechnung: {LORA_HOOK}")
+    if not cfg.get("qk_rope", True):
+        qk_rope_setzen(False)
+    log(f"QK-Norm + RoPE: {'ein Kernel' if flux2_models.FT_QK_ROPE else 'PyTorch'}")
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)

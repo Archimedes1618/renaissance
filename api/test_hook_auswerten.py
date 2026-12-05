@@ -14,7 +14,7 @@ API = os.path.dirname(os.path.abspath(__file__))
 ORDNER = os.environ.get("FT_ORDNER", "hook_neu")  # z. B. hook_merge
 NEU = os.path.join(API, "test_output", ORDNER, "sqreihe")
 ALT = r"C:\flux-train\api\test_output\referenz\sqreihe"
-NAMEN = {"hd": "hd", "v7_w8a8": "speed", "v7_voll": "superspeed"}
+NAMEN = {"hd": "hd", "quality": "quality", "v7_w8a8": "speed", "v7_voll": "superspeed"}
 
 
 def rgb(p):

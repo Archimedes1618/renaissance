@@ -26,6 +26,22 @@ def _ft_gp(gate, out):
         return gate.float() * out.float()
     return gate * out
 
+
+# Lokale Erweiterung (C:\flux-train, 05.12.2026, docs\plan_flux2_optimierung.md Ansatz 7): QK-Norm + RoPE (+ q/k/v-
+# Verkettung im Doppelblock) als ein Kernel. FT_QK_ROPE wird vom API-Worker gesetzt (scripts\qk_rope.anwenden);
+# None = PyTorch-Weg wie bisher. Greift nur ohne Gradienten, mit fp16-qkv (Autocast) und Batch 1, sonst PyTorch-Weg.
+FT_QK_ROPE = None
+
+
+def _ft_qkr(qkv: Tensor, *pes: Tensor) -> bool:
+    return (FT_QK_ROPE is not None and not torch.is_grad_enabled() and qkv.dtype == torch.float16
+            and qkv.shape[0] == 1 and qkv.stride(-1) == 1 and all(p.dtype == torch.float32 for p in pes))
+
+
+def _ft_attention_fertig(q: Tensor, k: Tensor, v: Tensor, attn_params) -> Tensor:
+    """attention() ohne RoPE: q, k schon normiert und gedreht, alle [B, H, L, D]."""
+    return unified_attention([q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)], attn_params=attn_params)
+
 # import logging
 # logger = logging.getLogger(__name__)
 # logging.basicConfig(level=logging.INFO)
@@ -755,14 +771,24 @@ class SingleStreamBlock(nn.Module):
 
         qkv, mlp = torch.split(self.linear1(x_mod), [3 * self.hidden_size, self.mlp_hidden_dim * self.mlp_mult_factor], dim=-1)
 
-        q, k, v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
-        del qkv
-        q, k = self.norm(q, k, v)
+        if _ft_qkr(qkv, pe):  # lokale Erweiterung: QK-Norm + RoPE in einem Kernel, v bleibt eine Sicht auf qkv
+            H, L = self.num_heads, qkv.shape[1]
+            q = torch.empty(1, H, L, self.hidden_size // H, device=qkv.device, dtype=torch.float16)
+            k = torch.empty_like(q)
+            FT_QK_ROPE(qkv[0], H, self.norm, pe[0, 0], q[0], k[0])
+            v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=H)[2]
+            del qkv
+            attn = _ft_attention_fertig(q, k, v, attn_params)
+            del q, k, v, pe
+        else:
+            q, k, v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+            del qkv
+            q, k = self.norm(q, k, v)
 
-        qkv_list = [q, k, v]
-        del q, k, v
-        attn = attention(qkv_list, pe, attn_params)
-        del qkv_list, pe
+            qkv_list = [q, k, v]
+            del q, k, v
+            attn = attention(qkv_list, pe, attn_params)
+            del qkv_list, pe
 
         # compute activation in mlp stream, cat again and run second linear layer
         output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
@@ -843,9 +869,6 @@ class DoubleStreamBlock(nn.Module):
 
         img_qkv = self.img_attn.qkv(img_modulated)
         del img_modulated
-        img_q, img_k, img_v = rearrange(img_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
-        del img_qkv
-        img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
 
         # prepare txt for attention
         txt_modulated = self.txt_norm1(txt)
@@ -853,24 +876,40 @@ class DoubleStreamBlock(nn.Module):
         del txt_mod1_scale, txt_mod1_shift
         txt_qkv = self.txt_attn.qkv(txt_modulated)
         del txt_modulated
-        txt_q, txt_k, txt_v = rearrange(txt_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
-        del txt_qkv
-        txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
 
-        txt_len = txt_q.shape[2]
-        q = torch.cat((txt_q, img_q), dim=2)
-        del txt_q, img_q
-        k = torch.cat((txt_k, img_k), dim=2)
-        del txt_k, img_k
-        v = torch.cat((txt_v, img_v), dim=2)
-        del txt_v, img_v
+        if _ft_qkr(img_qkv, pe, pe_ctx) and _ft_qkr(txt_qkv):
+            # lokale Erweiterung: QK-Norm + RoPE je Strom in einem Kernel, direkt an die Stelle im verketteten q/k/v
+            H, txt_len = self.num_heads, txt_qkv.shape[1]
+            q = torch.empty(1, H, txt_len + img_qkv.shape[1], self.hidden_size // H, device=img_qkv.device,
+                            dtype=torch.float16)
+            k, v = torch.empty_like(q), torch.empty_like(q)
+            FT_QK_ROPE(txt_qkv[0], H, self.txt_attn.norm, pe_ctx[0, 0], q[0], k[0], v[0], 0)
+            FT_QK_ROPE(img_qkv[0], H, self.img_attn.norm, pe[0, 0], q[0], k[0], v[0], txt_len)
+            del img_qkv, txt_qkv, pe_ctx, pe
+            attn = _ft_attention_fertig(q, k, v, attn_params)
+            del q, k, v
+        else:
+            img_q, img_k, img_v = rearrange(img_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+            del img_qkv
+            img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+            txt_q, txt_k, txt_v = rearrange(txt_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+            del txt_qkv
+            txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
 
-        pe = torch.cat((pe_ctx, pe), dim=2)
-        del pe_ctx
-        qkv_list = [q, k, v]
-        del q, k, v
-        attn = attention(qkv_list, pe, attn_params)
-        del qkv_list, pe
+            txt_len = txt_q.shape[2]
+            q = torch.cat((txt_q, img_q), dim=2)
+            del txt_q, img_q
+            k = torch.cat((txt_k, img_k), dim=2)
+            del txt_k, img_k
+            v = torch.cat((txt_v, img_v), dim=2)
+            del txt_v, img_v
+
+            pe = torch.cat((pe_ctx, pe), dim=2)
+            del pe_ctx
+            qkv_list = [q, k, v]
+            del q, k, v
+            attn = attention(qkv_list, pe, attn_params)
+            del qkv_list, pe
         txt_attn, img_attn = attn[:, :txt_len], attn[:, txt_len:]
         del attn
 

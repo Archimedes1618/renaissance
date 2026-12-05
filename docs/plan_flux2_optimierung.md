@@ -35,6 +35,11 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   jede Stufe trifft ihr gekürztes Gold so gut wie heute ihr 512-Gold. Nutzen nur als bewusst anderes Bild.
   **Als Option eingebaut** (Archi, 05.12.2026): `"text_kurz": 256 | 128` je Auftrag, Standard aus, in
   `api/README.md` unter „Performance-Stellschrauben“.
+- *Ansatz 7, erster Kernel* (05.12.2026): Rest-Profil gemessen (`api/test_rest_profil.py`): QK-Norm + RoPE ~150 ms
+  je Durchlauf bei 1024 px, größter Posten außerhalb GEMM/Attention; danach int8-Dequant 57 ms, SwiGLU + cat 47 ms,
+  Gate 17 ms, Quant 22 ms. Kernel `qk_norm_rope` (QK-Norm + RoPE + q/k/v-Verkettung, Config `qk_rope`, Standard an):
+  Bild 1024 px hd −4,9 %, quality −6,6 %, speed −9,1 %, superspeed −9,3 %; 2048 px −5 bis −7 % je Durchlauf. hd
+  pixelnah, gegen Gold neutral (MESSWERTE 4.10). Offen: Dequant + Gate + Residual, SwiGLU + cat + Quant.
   Damit fällt auch 8a (Text-Kürzung im Training). Details MESSWERTE 4.9.
 
 ---
