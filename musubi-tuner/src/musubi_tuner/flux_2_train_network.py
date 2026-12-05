@@ -250,6 +250,21 @@ class Flux2NetworkTrainer(NetworkTrainer):
         )
         return model
 
+    def on_transformer_loaded(self, args, accelerator, transformer):
+        super().on_transformer_loaded(args, accelerator, transformer)
+        # Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 11): int8-Basis im Training (FT_TRAIN_W8A8 =
+        # "vor" | "voll", scripts\w8a8_training.py). Vor network.apply_to, damit die LoRA das neue forward uebernimmt.
+        modus = os.environ.get("FT_TRAIN_W8A8")
+        if modus:
+            import sys
+
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))))), "scripts"))
+            import w8a8_training
+
+            n = w8a8_training.einbauen(transformer, modus)
+            logger.info(f"int8-Basis im Training ({modus}): {n} Block-Linears, Gewichte fp16")
+
     def compile_transformer(self, args, transformer):
         transformer: flux2_models.Flux2 = transformer
         return model_utils.compile_transformer(

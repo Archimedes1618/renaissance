@@ -89,7 +89,12 @@ C:\flux-train\scripts\gen_timed.ps1 -Prompt "..." [-Size 1024] [-Steps 20] [-Dty
   = aus bei hoechstens 512 px, Batch 1 und mixed/bf16, sonst an. Ohne Checkpointing
   gemessen 05.12.2026 (mixed, 30 Schritte) **2,32 statt 3,38 s/Schritt**, VRAM-Spitze 27,9 statt 16,3 GB,
   LoRA bitgleich. Bei 1024 px reicht der Speicher dafuer nicht (MESSWERTE 8). `-OutputDir` setzt den Ausgabeordner;
-  musubi kommt aus dem Checkout, in dem das Skript liegt.
+  musubi kommt aus dem Checkout, in dem das Skript liegt. `-Seed` (Standard 42), `-Karte 0|1`.
+- int8-Basis (seit 05.12.2026, nur `-Dtype mixed`, Standard aus): `-W8A8 vor` rechnet die eingefrorenen
+  Block-Linears vorwaerts in int8 (`scripts\w8a8_training.py`), `-W8A8 voll` auch den Eingangsgradienten.
+  Gemessen (30 Schritte): 512 px 1,80 bzw. 1,60 statt 2,32 s/Schritt, 1024 px 9,96 bzw. 9,16 statt 12,2 s/Schritt,
+  weniger VRAM. Loss-Verlauf gleich, die gelernte LoRA weicht etwas mehr ab als bei einer harmlosen
+  Rechenabweichung; Bildqualitaet nach einem laengeren Lauf noch offen (MESSWERTE 8).
 
 ## Phase B: natives PyTorch (Alternative, `venv-rocm`)
 

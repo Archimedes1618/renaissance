@@ -776,3 +776,29 @@ Zeit je Schritt aus den Log-Zeitstempeln von Schritt 5 bis 30; VRAM-Spitze = ded
 
 Quelle: `api\test_output\training_8b\lauf.ps1`, `api\test_training_8b_auswerten.py`; Ergebnis in
 `api\test_output\training_8b\ergebnis.txt`.
+
+### Training mit int8-Basis (05.12.2026, Plan Ansatz 11)
+
+`train_pipeline_test.ps1 -W8A8 vor|voll` (`scripts\w8a8_training.py`): Die eingefrorenen Block-Linears rechnen
+vorwärts W8A8 (wie die Stufe speed); `vor` = Eingangsgradient dY·W in fp16, `voll` = auch er in int8 (dY je Token,
+W^T je Eingangskanal, zweiter int8-Satz). LoRA unverändert. Die Block-Gewichte liegen dabei in fp16 (unter Autocast
+ohnehin so gerechnet). Gleiche Einstellungen wie oben (Checkpointing `auto`: 512 px aus, 1024 px an), je 1 Lauf.
+Einzelschicht (3072 → 9216, 1536 Token): Ausgabe und Eingangsgradient je ~1 % rel. Abweichung.
+
+| Fall | 512 px je Schritt | VRAM | 1024 px je Schritt | VRAM | Loss Ende 512 / 1024 |
+|---|---|---|---|---|---|
+| ohne int8 | 2,32 s | 27,9 GB | 12,20 s | ~18,7 GB | 0,625 / 0,546 |
+| `vor` | 1,80 s (−22 %) | 17,9 GB | 9,96 s (−18 %) | ~15,4 GB¹ | 0,627 / 0,546 |
+| `voll` | 1,60 s (−31 %) | 21,3 GB | 9,16 s (−25 %) | 18,8 GB | 0,627 / 0,546 |
+
+¹ 1024 px ohne int8 und `vor` liefen zum Teil parallel zu Läufen auf Karte 1; der Mitschnitt griff dann den
+falschen Prozess (Werte vor der Überschneidung).
+
+Loss-Verlauf Schritt für Schritt bis auf ±0,002 gleich. Gelernte Änderung ΔW = up·down (alle Module) zur LoRA ohne
+int8: `vor` 0,57 / 0,56, `voll` 0,59 / 0,57 rel. Abstand (512 / 1024 px). Zur Einordnung (512 px): ohne
+Flash-Attention (harmlose Rechenabweichung) 0,44, anderer Seed 1,39 (≈ √2, unabhängig). In 30 Schritten mit AdamW
+wirkt jede Rechenabweichung stark auf ΔW (Adam normiert die Schritte); int8 liegt etwas über dem Rauschboden, weit
+unter einem anderen Training. Ob die LoRA in Bildern gleich gut wird, zeigt erst ein längerer Lauf (Freigabe offen).
+
+Quelle: `scripts\w8a8_training.py` (Selbsttest), `api\test_output\training_11\lauf.ps1`, `lauf_eichung.ps1`,
+`api\test_training_8b_auswerten.py` (`FT_ORDNER=training_11`); Ergebnis in `api\test_output\training_11\auswertung_log.txt`.

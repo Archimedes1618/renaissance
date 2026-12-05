@@ -8,7 +8,8 @@ import os
 import re
 from datetime import datetime
 
-AUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_output", "training_8b")
+AUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_output",
+                   os.environ.get("FT_ORDNER", "training_8b"))  # auch training_11 (Plan Ansatz 11)
 SCHRITT = re.compile(r"^(\d\d:\d\d:\d\d) steps:.*?\| *(\d+)/30 \[[^,]*, *([\d.]+)s/it, avr_loss=([\d.]+)")
 
 
@@ -33,12 +34,24 @@ def auswerten(fall):
 
 
 def lora_vergleich(a, b):
+    """Abstand der gelernten Aenderung dW = up @ down (ohne alpha/rank, bei gleicher Konfiguration gleich) ueber alle
+    Module: ||dW_a - dW_b|| / ||dW_b||, dazu ||dW_a||, ||dW_b||. (Die Gewichte selbst taugen nicht: lora_down ist
+    zufaellig initialisiert und aendert sich in 30 Schritten kaum, lora_up startet bei 0.)"""
     import torch
     from safetensors.torch import load_file
     x, y = load_file(a), load_file(b)
-    num = sum(((x[k].float() - y[k].float()) ** 2).sum().item() for k in x)
-    den = sum((x[k].float() ** 2).sum().item() for k in x)
-    return (num / den) ** 0.5, den ** 0.5, sum((y[k].float() ** 2).sum().item() for k in y) ** 0.5
+    num = na = nb = 0.0
+    for k in x:
+        if not k.endswith("lora_up.weight"):
+            continue
+        d = k.replace("lora_up", "lora_down")
+        with torch.no_grad():
+            wa = x[k].float() @ x[d].float()
+            wb = y[k].float() @ y[d].float()
+        num += ((wa - wb) ** 2).sum().item()
+        na += (wa ** 2).sum().item()
+        nb += (wb ** 2).sum().item()
+    return (num / nb) ** 0.5, na ** 0.5, nb ** 0.5
 
 
 def main():
@@ -60,13 +73,13 @@ def main():
     if mit and ohne:
         a, b = sum(mit) / len(mit), sum(ohne) / len(ohne)
         zeilen.append(f"\nMittel: mit Checkpointing {a:.2f} s, ohne {b:.2f} s je Schritt ({(b - a) / a:+.1%})")
-    loras = {os.path.basename(p)[5:-12]: p for p in glob.glob(os.path.join(AUS, "lora", "gc8b_*.safetensors"))
+    loras = {os.path.basename(p)[:-12].split("_", 1)[1]: p for p in glob.glob(os.path.join(AUS, "lora", "*.safetensors"))
              if "-step" not in p}
     namen = sorted(loras)
     for i, a in enumerate(namen):
         for b in namen[i + 1:]:
             rel, na, nb = lora_vergleich(loras[a], loras[b])
-            zeilen.append(f"LoRA {a} <-> {b}: rel. Abstand {rel:.2e} (Norm {na:.3f} / {nb:.3f})")
+            zeilen.append(f"LoRA-Aenderung {a} <-> {b}: rel. Abstand {rel:.2e} (Norm dW {na:.4f} / {nb:.4f})")
     text = "\n".join(zeilen)
     print(text)
     with open(os.path.join(AUS, "ergebnis.txt"), "w", encoding="utf-8") as f:
