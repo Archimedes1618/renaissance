@@ -103,6 +103,16 @@ def gate_res_setzen(an):
 gate_res_setzen(os.environ.get("FT_GATE_RES", "1") == "1")
 
 
+# SwiGLU + Verkettung + int8-Quantisierung vor linear2 bzw. mlp[2] in einem Kernel (05.12.2026, Plan Ansatz 7,
+# scripts\gate_res.anwenden_swiglu), danach wie gate_res. Braucht gate_res. Config "swiglu" (fehlt = an),
+# FT_SWIGLU=0 schaltet fuer Tests ab.
+def swiglu_setzen(an):
+    flux2_models.FT_SWIGLU_RES = gate_res.anwenden_swiglu if an else None
+
+
+swiglu_setzen(os.environ.get("FT_SWIGLU", "1") == "1")
+
+
 def text_maske(embedder, prompt, mindest=1):
     """Bool-Maske [512] der echten Token, genau wie Qwen3Embedder.forward tokenisiert (Chat-Vorlage, Padding).
     mindest > 1: zusaetzlich die ersten mindest Positionen (Padding rechts: Pad-Token direkt hinter dem Text)."""
@@ -378,6 +388,9 @@ def main():
     if not cfg.get("gate_res", True):
         gate_res_setzen(False)
     log(f"Dequant + Gate + Residual: {'ein Kernel' if flux2_models.FT_GATE_RES else 'PyTorch'}")
+    if not cfg.get("swiglu", True):
+        swiglu_setzen(False)
+    log(f"SwiGLU + Quant: {'ein Kernel' if flux2_models.FT_SWIGLU_RES and flux2_models.FT_GATE_RES else 'PyTorch'}")
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)

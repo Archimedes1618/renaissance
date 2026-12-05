@@ -53,6 +53,23 @@ def _ft_gate_res(x: Tensor, gate: Tensor, linear: nn.Module, eingang: Tensor) ->
     return x + _ft_gp(gate, linear(eingang))
 
 
+# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 7): wie _ft_gate_res, Eingang aber
+# [attn | silu(mlp[..., :F]) * mlp[..., F:]] (attn None im Doppelblock-MLP). FT_SWIGLU_RES vom API-Worker gesetzt
+# (scripts\gate_res.anwenden_swiglu: SwiGLU, Verkettung und int8-Quantisierung in einem Kernel); None = PyTorch-Weg.
+FT_SWIGLU_RES = None
+
+
+def _ft_swiglu_res(x: Tensor, gate: Tensor, linear: nn.Module, act: nn.Module, attn, mlp: Tensor) -> Tensor:
+    if (FT_SWIGLU_RES is not None and FT_GATE_RES is not None and type(act) is SiLUActivation and _FT_RESIDUAL_FP32
+            and not torch.is_grad_enabled() and torch.is_autocast_enabled() and x.dtype == torch.float32
+            and x.is_contiguous() and x.shape[0] == 1):
+        r = FT_SWIGLU_RES(x, gate, linear, attn, mlp)
+        if r is not None:
+            return r
+    eingang = act(mlp) if attn is None else torch.cat((attn, act(mlp)), 2)
+    return _ft_gate_res(x, gate, linear, eingang)
+
+
 def _ft_attention_fertig(q: Tensor, k: Tensor, v: Tensor, attn_params) -> Tensor:
     """attention() ohne RoPE: q, k schon normiert und gedreht, alle [B, H, L, D]."""
     return unified_attention([q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)], attn_params=attn_params)
@@ -806,7 +823,7 @@ class SingleStreamBlock(nn.Module):
             del qkv_list, pe
 
         # compute activation in mlp stream, cat again and run second linear layer
-        return _ft_gate_res(x, mod_gate, self.linear2, torch.cat((attn, self.mlp_act(mlp)), 2))
+        return _ft_swiglu_res(x, mod_gate, self.linear2, self.mlp_act, attn, mlp)
 
     def forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, Tensor], attn_params: AttentionParams) -> Tensor:
         if self.training and self.gradient_checkpointing:
@@ -930,15 +947,15 @@ class DoubleStreamBlock(nn.Module):
         # calculate the img blocks
         img = _ft_gate_res(img, img_mod1_gate, self.img_attn.proj, img_attn)
         del img_mod1_gate, img_attn
-        img_h = self.img_mlp[1](self.img_mlp[0]((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift))
-        img = _ft_gate_res(img, img_mod2_gate, self.img_mlp[2], img_h)
+        img_h = self.img_mlp[0]((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift)
+        img = _ft_swiglu_res(img, img_mod2_gate, self.img_mlp[2], self.img_mlp[1], None, img_h)
         del img_mod2_gate, img_mod2_scale, img_mod2_shift, img_h
 
         # calculate the txt blocks
         txt = _ft_gate_res(txt, txt_mod1_gate, self.txt_attn.proj, txt_attn)
         del txt_mod1_gate, txt_attn
-        txt_h = self.txt_mlp[1](self.txt_mlp[0]((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift))
-        txt = _ft_gate_res(txt, txt_mod2_gate, self.txt_mlp[2], txt_h)
+        txt_h = self.txt_mlp[0]((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift)
+        txt = _ft_swiglu_res(txt, txt_mod2_gate, self.txt_mlp[2], self.txt_mlp[1], None, txt_h)
         del txt_h
         del txt_mod2_gate, txt_mod2_scale, txt_mod2_shift
         return img, txt

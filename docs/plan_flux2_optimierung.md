@@ -43,6 +43,9 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
 - *Ansatz 7, zweiter Kernel*: Dequant + Gate + Residual (Config `gate_res`, Standard an), bitgleich, aber nur ~−1 %
   (1024 px) bzw. ~−0,5 % (2048 px): der Dequant bleibt, das Profil überzeichnete die kleinen Kernel. Übrige
   Kandidaten (SwiGLU + cat + Quant, LayerNorm + Modulation) nach derselben Rechnung je ~1 %.
+- *Ansatz 7, dritter Kernel*: SwiGLU + cat + int8-Quant (Config `swiglu`, Standard an), bitgleich, −2,5 % speed/
+  superspeed, −0,6 % hd (1024 px). **Ansatz 7 zusammen:** Durchlauf 1024 px hd −5,5 %, speed −11,6 %, superspeed
+  −12,5 %; 2048 px −5,7 / −8,8 / −8,0 %. Offen nur noch LayerNorm + Modulation (~1 %).
   Damit fällt auch 8a (Text-Kürzung im Training). Details MESSWERTE 4.9.
 
 ---

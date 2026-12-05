@@ -639,7 +639,22 @@ Ergebnis von rocBLAS), gespart werden nur das fp16-Zwischenergebnis und die drei
 Wert); das Profil mit Synchronisation je Aufruf überzeichnet kleine Kernel. Für die übrigen Kandidaten (SwiGLU + cat +
 Quant, LayerNorm + Modulation) ist nach derselben Rechnung je ~1 % zu erwarten.
 
-Quelle: `api\test_rest_profil.py`, `api\test_gate_res.py`, `api\test_qk_rope.py`, `api\test_referenz.py` (`FT_SQG_MOTIVE`, `FT_AUS`),
+**Kernel `swiglu_quant` / `swiglu_cat`** (`scripts\gate_res.py` `anwenden_swiglu`, Config `swiglu`, Standard an,
+braucht `gate_res`): SwiGLU (silu in fp32 → fp16, Produkt → fp16 wie PyTorch), Verkettung mit der Attention-Ausgabe
+(Einzelblock) und int8-Quantisierung je Zeile in einem Kernel; die Zeile (bis 12288 Werte) bleibt dafür im Register.
+Danach GEMM und `dequant_gate_res`. hd: ein Kernel schreibt den verketteten fp16-Eingang. DiT-Ausgabe **bitgleich**:
+
+| Durchlauf | hd | speed | superspeed |
+|---|---|---|---|
+| 1024 px | −12 bis −19 ms (−0,5 bis −0,8 %) | −32 ms (−2,4 %) | −31 ms (−2,5 %) |
+| 2048 px | −43 bis −86 ms (−0,3 bis −0,6 %) | −112 bis −123 ms (−1,2 bis −1,3 %) | −119 bis −126 ms (−1,4 bis −1,5 %) |
+
+**Ansatz 7 zusammen** (alle drei Kernel, Durchlauf ohne LoRA, gegen den Stand vor 4.10): 1024 px hd 2572 → ~2430 ms
+(−5,5 %), speed 1482 → ~1310 ms (−11,6 %), superspeed 1393 → ~1220 ms (−12,5 %); 2048 px hd 14308 → ~13500 ms
+(−5,7 %), speed 10290 → ~9380 ms (−8,8 %), superspeed 8827 → ~8120 ms (−8,0 %). Bildwirkung nur durch `qk_rope`
+(siehe oben); `gate_res` und `swiglu` sind bitgleich.
+
+Quelle: `api\test_rest_profil.py`, `api\test_gate_res.py` (`FT_SCHALTER=gate_res|swiglu`), `api\test_qk_rope.py`, `api\test_referenz.py` (`FT_SQG_MOTIVE`, `FT_AUS`),
 `api\test_hook_auswerten.py` (`FT_ORDNER=qk_rope`); Ergebnisse in `api\test_output\rest_profil\`,
 `api\test_output\qk_rope\`.
 

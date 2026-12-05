@@ -171,10 +171,16 @@ def gemm_int8(x2d, w8):
     """(y32 [N, out] int32 = (int8 x2d) @ w8^T, Skalen sx [N]) - Quantisierung und GEMM ohne Rueckskalierung
     (fuer fusionierte Epiloge, scripts\\gate_res.py)."""
     _init()
-    n, k = x2d.shape
-    out = w8.shape[0]
     x8, sx = quant_akt(x2d)
-    y32 = torch.empty(n, out, device=x2d.device, dtype=torch.int32)
+    return gemm_i8(x8, w8), sx
+
+
+def gemm_i8(x8, w8):
+    """y32 [N, out] int32 = x8 [N, K] int8 @ w8^T (rocBLAS, gepacktes int8x4)."""
+    _init()
+    n, k = x8.shape
+    out = w8.shape[0]
+    y32 = torch.empty(n, out, device=x8.device, dtype=torch.int32)
     rb, h = _k["rb"], _k["handle"]
     assert rb.rocblas_set_stream(h, vp(torch.cuda.current_stream().cuda_stream)) == 0
     eins, null = ctypes.c_int32(1), ctypes.c_int32(0)
@@ -183,7 +189,16 @@ def gemm_int8(x2d, w8):
                             vp(y32.data_ptr()), I32, out, I32, 0, 0, PACK_INT8X4)
     if st != 0:
         raise RuntimeError(f"rocblas_gemm_ex Status {st}")
-    return y32, sx
+    return y32
+
+
+def int8_gewichte(modul, k):
+    """(w8, sw), wenn die Schicht jetzt in int8 rechnen wuerde, ohne SmoothQuant-Satz und ohne Bias; sonst None."""
+    if not (AKTIV and hasattr(modul, "_w8") and modul.bias is None and not torch.is_grad_enabled()
+            and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.float16
+            and k % 4 == 0 and modul.out_features % 4 == 0 and not (GLATT and hasattr(modul, "_w8s"))):
+        return None
+    return modul._w8, modul._sw
 
 
 def int8_eingang(modul, x):

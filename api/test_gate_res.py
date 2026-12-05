@@ -23,6 +23,8 @@ from musubi_tuner.flux_2 import flux2_utils  # noqa: E402
 from test_lora_kosten import HAUPT_API, eingaben, durchlauf, stufe_setzen  # noqa: E402
 
 AUS = os.path.join(API, "test_output", "gate_res")
+# FT_SCHALTER: welcher Kernel verglichen wird ("gate_res" oder "swiglu"; bei "swiglu" ist gate_res in beiden Faellen an)
+SCHALTER = os.environ.get("FT_SCHALTER", "gate_res")
 STUFEN = ["hd", "speed", "superspeed"]
 ZEILEN = []
 
@@ -59,7 +61,11 @@ def main():
     modell.to(device).eval().requires_grad_(False)
     w8a8.einbauen(modell, danach_fp16=True)
     worker.qk_rope_setzen(True)
-    aus(f"Gate-Res-Pruefung {time.strftime('%Y-%m-%d %H:%M')}: {torch.cuda.get_device_name(device)}, PCI-Bus {bus}, "
+    setzen = worker.swiglu_setzen if SCHALTER == "swiglu" else worker.gate_res_setzen
+    worker.gate_res_setzen(True)
+    if SCHALTER != "swiglu":
+        worker.swiglu_setzen(False)
+    aus(f"Kernel-Pruefung {SCHALTER} {time.strftime('%Y-%m-%d %H:%M')}: {torch.cuda.get_device_name(device)}, PCI-Bus {bus}, "
         f"Groessen {groessen}, flux2_models aus {fm.__file__}")
     os.makedirs(AUS, exist_ok=True)
     for groesse in groessen:
@@ -69,9 +75,9 @@ def main():
                 stufe_setzen(stufe)
                 r = {}
                 for an in ((False, True) if runde == 0 else (True, False)):
-                    worker.gate_res_setzen(an)
+                    setzen(an)
                     r[an] = zeit(modell, e, 3 if groesse >= 2048 else 6)
-                worker.gate_res_setzen(True)
+                setzen(True)
                 (t_aus, y_aus), (t_an, y_an) = r[False], r[True]
                 d = y_an - y_aus
                 aus(f"{groesse} px {stufe:10s} R{runde}: PyTorch {t_aus * 1000:7.1f} ms, Kernel {t_an * 1000:7.1f} ms "
@@ -80,7 +86,7 @@ def main():
                     f"{(d.norm() / y_aus.norm()).item():.2e}, max {d.abs().max().item():.2e}")
         del e
         torch.cuda.empty_cache()
-    with open(os.path.join(AUS, f"ergebnis_{'_'.join(map(str, groessen))}.txt"), "a", encoding="utf-8") as f:
+    with open(os.path.join(AUS, f"ergebnis_{SCHALTER}_{'_'.join(map(str, groessen))}.txt"), "a", encoding="utf-8") as f:
         f.write("\n".join(ZEILEN) + "\n")
     print("fertig", flush=True)
 
