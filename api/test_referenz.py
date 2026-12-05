@@ -58,7 +58,9 @@ import vae_schnell  # noqa: E402
 import w8a8  # noqa: E402
 from musubi_tuner.flux_2 import flux2_utils  # noqa: E402
 
-AUS = os.path.join(API, "test_output", "referenz")
+# config.json/state.json liegen nur im Hauptordner (Worktree-Lauf: dort nur lesen)
+CONF = API if os.path.exists(os.path.join(API, "config.json")) else r"C:\flux-train\api"
+AUS = os.environ.get("FT_AUS") or os.path.join(API, "test_output", "referenz")  # FT_AUS: anderer Zielordner
 OUTPUTS = os.path.join(API, "outputs")
 STUFEN = OrderedDict([  # Name -> (flash, turbo, vae); gold rechnet ohne Autocast in fp32
     ("gold", ("v6", None, "fp32")),
@@ -150,7 +152,7 @@ def lora_aufloesen(lid):
     if lid.endswith(".safetensors"):  # Datei direkt (musubi-Format, wie damals mit --lora_weight)
         return [{"id": os.path.basename(lid), "weight": 1.0, "path": lid, "format": "?",
                  "sig": f"{lid}:{os.path.getmtime(lid)}"}]
-    with open(os.path.join(API, "state.json"), encoding="utf-8") as f:
+    with open(os.path.join(CONF, "state.json"), encoding="utf-8") as f:
         aufgaben = json.load(f)["tasks"].values()
     for t in aufgaben:
         for l in t.get("lora_resolved") or []:
@@ -200,17 +202,21 @@ def auftraege():
             groessen = [int(x) for x in os.environ.get("FT_GROESSEN", "1024,1280,1536,1664,2048").split(",") if x.strip()]
             teil = os.environ.get("FT_TEIL", "0/1")
             k_teil, n_teil = (int(x) for x in teil.split("/"))
+            # Auswahl (05.12.2026, Hook-Vergleich): FT_SQG_SEEDS (Seeds je Groesse), FT_SQG_STUFEN, FT_SQG_ART
+            n_seeds = int(os.environ["FT_SQG_SEEDS"]) if os.environ.get("FT_SQG_SEEDS") else None
+            sqg_stufen = [s.strip() for s in os.environ.get("FT_SQG_STUFEN", ",".join(SQG_STUFEN)).split(",") if s.strip()]
+            nur_art = os.environ.get("FT_SQG_ART")
             for g in groessen:
-                for k in range(SQG_SEEDS.get(g, 1)):
+                for k in range(n_seeds or SQG_SEEDS.get(g, 1)):
                     for i, (motiv, (art, text, seed)) in enumerate(SQ_MOTIVE.items()):
-                        if i % n_teil != k_teil:
+                        if i % n_teil != k_teil or (nur_art and art != nur_art):
                             continue
                         s = seed + 1000 * k
                         p = {"prompt": VORLAGE.format(text) if art == "sheet" else text, "negative_prompt": "",
                              "seed": s, "width": g, "height": g, "steps": 20, "guidance": 5.0 if art == "sheet" else 4.0,
                              "lora": ENDSTAND if art == "sheet" else ""}
                         name = f"sq_{motiv}_{g}" if k == 0 else f"sq_{motiv}_s{s}_{g}"
-                        liste += [("sqreihe", name, st, p) for st in (["gold"] if GOLD else SQG_STUFEN)]
+                        liste += [("sqreihe", name, st, p) for st in (["gold"] if GOLD else sqg_stufen)]
         elif satz == "sqreihe":
             for g in SQ_GROESSEN:
                 for motiv, (art, text, seed) in list(SQ_MOTIVE.items())[:12]:
@@ -260,7 +266,7 @@ def main():
     liste = auftraege()
     praez = "fp32" if GOLD else "mixed"
     print(f"{len(liste)} Auftraege ({praez}), Attention {'fp32 in Bloecken' if GOLD else 'Flash je Stufe'}", flush=True)
-    with open(os.path.join(API, "config.json"), encoding="utf-8-sig") as f:
+    with open(os.path.join(CONF, "config.json"), encoding="utf-8-sig") as f:
         m = json.load(f)["model"]
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -281,7 +287,7 @@ def main():
         # (Stand bis 04.12.2026, Satz nur bei Bedarf: worker.erzeuge legt ihn an bzw. gibt ihn frei)
         if os.environ.get("FT_SMOOTHQUANT") == "1":
             worker.SMOOTHQUANT_PFAD = os.path.join(API, worker.SMOOTHQUANT_STANDARD)
-    schalter = worker.LoraSchalter(modell, torch.float32 if GOLD else torch.float16, device, 2)
+    schalter = worker.LoraSchalter(modell, torch.float32 if GOLD else torch.float16, device, 2, m["dit"])
     cache = OrderedDict()
 
     def kodiere(prompt):

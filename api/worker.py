@@ -57,6 +57,12 @@ SMOOTHQUANT_PFAD = None  # gesetzt von lade_dit, wenn die Kalibrierdatei da ist 
 # groesser als 1600x1600 px (gemessen v7 voll: Decode-Spitze 1664 px 25,3 GB; 2048 px hochgerechnet ~28 GB, mit
 # Satz ~31,5 GB > ~30 GB Grenze). Neu anlegen kostet ~1 s, bei solchen Bildern (>= 300 s) vernachlaessigbar.
 GLATT_FREI_AB_PIXEL = 1600 * 1600
+# LoRA-Hook (05.12.2026, docs\plan_flux2_optimierung.md Ansatz 1): "neu" = Skala in B eingerechnet, A-Matrizen eines
+# Moduls (z. B. die qkv-Drittel) gestapelt, ein GEMM fuer x·A^T, dann addmm_ direkt in die Ausgabe bzw. ihr
+# Spalten-Teilstueck (kein Zwischentensor, keine torch.cat-Kopien). "alt" = Rechnung bis 04.12.2026.
+# "merge" (Ansatz 4): W + Summe s*w*B*A in fp32 aus den Originalgewichten der DiT-Datei, daraus fp16-Gewichte und
+# int8-Satz neu; kein Hook. Zuruecksetzen laedt die Originale wieder aus der Datei (bitgleich zum Laden).
+LORA_HOOK = os.environ.get("FT_LORA_HOOK", "neu")
 
 
 def smoothquant_bereitstellen(modell, noetig):
@@ -118,15 +124,19 @@ class Abbruch(Exception):
 
 
 class LoraSchalter:
-    """Rechnet aktive LoRAs per Forward-Hook auf die Ausgaben der nn.Linear-Module."""
+    """Rechnet aktive LoRAs per Forward-Hook auf die Ausgaben der nn.Linear-Module (oder mergt sie, LORA_HOOK)."""
 
-    def __init__(self, modell, dtype, device, cache_groesse):
+    def __init__(self, modell, dtype, device, cache_groesse, dit_pfad=None):
         self.dtype, self.device, self.cache_groesse = dtype, device, cache_groesse
+        self.modell, self.dit_pfad = modell, dit_pfad
+        self.gemergt = set()  # Module, deren Gewichte gerade eine LoRA enthalten
         self.module = {n: m for n, m in modell.named_modules() if isinstance(m, torch.nn.Linear)}
         self.formen = {n: (m.out_features, m.in_features) for n, m in self.module.items()}
         self.aktiv = {}
         self.aktiv_sig = ()
-        self.cache = OrderedDict()  # sig -> {modul: [(A, B, skala, bereich)]}
+        self.aktiv_form = LORA_HOOK
+        # sig -> (Hook-Form, Daten): "alt" {modul: [(A, B, skala, bereich)]}, "neu" {modul: (A_alle, teile)}
+        self.cache = OrderedDict()
         for n, m in self.module.items():
             m.register_forward_hook(self._hook(n))
 
@@ -136,33 +146,106 @@ class LoraSchalter:
             if not liste:
                 return None
             x = inp[0]
-            for A, B, skala, bereich in liste:
-                d = F.linear(F.linear(x, A), B)
-                if skala != 1.0:
-                    d = d * skala
-                if bereich is None:
-                    out = out + d
-                else:
-                    out = torch.cat((out[..., : bereich[0]], out[..., bereich[0]: bereich[1]] + d, out[..., bereich[1]:]), -1)
+            if self.aktiv_form == "alt":
+                for A, B, skala, bereich in liste:
+                    d = F.linear(F.linear(x, A), B)
+                    if skala != 1.0:
+                        d = d * skala
+                    if bereich is None:
+                        out = out + d
+                    else:
+                        out = torch.cat((out[..., : bereich[0]], out[..., bereich[0]: bereich[1]] + d,
+                                         out[..., bereich[1]:]), -1)
+                return out
+            # neu: out += (x·A^T)·(s·B)^T in place, je Ausgabebereich ein GEMM mit beta = 1
+            if not out.is_contiguous():
+                out = out.contiguous()
+            o2d = out.view(-1, out.shape[-1])
+            x2d = x.reshape(-1, x.shape[-1])
+            for (A_alle, teile), gewicht in liste:
+                xa = F.linear(x2d, A_alle)
+                if xa.dtype != o2d.dtype:
+                    xa = xa.to(o2d.dtype)
+                for bereich, r0, r1, Bt in teile:
+                    ziel = o2d if bereich is None else o2d[:, bereich[0]: bereich[1]]
+                    ziel.addmm_(xa[:, r0:r1], Bt if Bt.dtype == o2d.dtype else Bt.to(o2d.dtype), alpha=gewicht)
             return out
 
         return hook
 
+    def _plan(self, zuord):
+        """{modul: [(A, B, skala, bereich)]} -> {modul: (A_alle [R, in], [(bereich, r0, r1, (skala·B)^T [r, aus])])}.
+        Eintraege mit gleichem Ausgabebereich teilen sich ein GEMM (B nebeneinander, A untereinander)."""
+        plan = {}
+        for ziel, liste in zuord.items():
+            gruppen = OrderedDict()
+            for A, B, s, b in liste:
+                gruppen.setdefault(b, []).append((A, B, s))
+            As, teile, r = [], [], 0
+            for b, eintraege in gruppen.items():
+                r0 = r
+                Bs = []
+                for A, B, s in eintraege:
+                    As.append(A.to(self.device, self.dtype))
+                    Bs.append((B.to(self.device, torch.float32) * s).to(self.dtype))
+                    r += A.shape[0]
+                teile.append((b, r0, r, torch.cat(Bs, dim=1).t().contiguous()))
+            plan[ziel] = (torch.cat(As, dim=0).contiguous(), teile)
+        return plan
+
+    def _gewichte_setzen(self, deltas):
+        """Merge: fuer alle Module in deltas und alle bisher gemergten die Originale aus der DiT-Datei laden
+        (bf16 -> fp32 wie beim Laden), deltas [(A, B, faktor, bereich)] in fp32 addieren, dann fp16-Gewicht und
+        int8-Satz neu (w8a8.quant_gewicht aus fp32, wie w8a8.einbauen). Ohne deltas: bitgleich zum Ladezustand."""
+        from safetensors import safe_open
+
+        if not self.dit_pfad:
+            raise RuntimeError("LoRA-Merge braucht den Pfad der DiT-Datei (LoraSchalter dit_pfad)")
+        namen = sorted(set(self.gemergt) | set(deltas))
+        if not namen:
+            return
+        t0 = time.time()
+        with torch.no_grad(), safe_open(self.dit_pfad, framework="pt", device="cpu") as f:
+            for name in namen:
+                m = self.module[name]
+                w32 = f.get_tensor(name + ".weight").to(self.device, torch.float32)
+                for A, B, faktor, bereich in deltas.get(name, []):
+                    d = (B.to(torch.float32) @ A.to(torch.float32)) * faktor
+                    if bereich is None:
+                        w32 += d
+                    else:
+                        w32[bereich[0]: bereich[1]] += d
+                    del d
+                if getattr(m, "_w8_eingebaut", False) and hasattr(m, "_w8"):
+                    m._w8, m._sw = w8a8.quant_gewicht(w32)
+                m.weight.data.copy_(w32.to(m.weight.dtype))
+                del w32
+        if w8a8.GLATT_SCHICHTEN:  # SmoothQuant-Satz stammt aus den alten Gewichten: freigeben, bei Bedarf neu
+            w8a8.glaetten_frei(self.modell)
+        self.gemergt = {n for n in deltas if deltas[n]}
+        torch.cuda.empty_cache()
+        log(f"LoRA-Gewichte gesetzt: {len(self.gemergt)} Module gemergt, {len(namen)} neu ({time.time() - t0:.1f} s)")
+
     def _lade(self, eintrag):
         sig = eintrag["sig"]
-        if sig in self.cache:
+        form = "alt" if LORA_HOOK in ("alt", "merge") else LORA_HOOK  # merge braucht die Rohform (A, B, s, bereich)
+        if sig in self.cache and self.cache[sig][0] == form:
             self.cache.move_to_end(sig)
-            return self.cache[sig]
+            return self.cache[sig][1]
         t0 = time.time()
         sd = load_file(eintrag["path"])
         alpha = lora_formate.standard_alpha(eintrag["path"]) if lora_formate.erkenne_format(sd.keys()) == "peft" else None
         zuord = lora_formate.zuordnen(sd, self.formen, alpha)
-        gpu = {
-            ziel: [(A.to(self.device, self.dtype), B.to(self.device, self.dtype), s, b) for A, B, s, b in liste]
-            for ziel, liste in zuord.items()
-        }
+        if form == "alt":
+            gpu = {
+                ziel: [(A.to(self.device, self.dtype), B.to(self.device, self.dtype), s, b) for A, B, s, b in liste]
+                for ziel, liste in zuord.items()
+            }
+        else:
+            gpu = self._plan(zuord)
         del sd, zuord
-        self.cache[sig] = gpu
+        self.cache.pop(sig, None)
+        self.cache[sig] = (form, gpu)
         while len(self.cache) > self.cache_groesse:
             alt, _ = self.cache.popitem(last=False)
             log("LoRA aus dem Cache entfernt:", alt)
@@ -171,13 +254,27 @@ class LoraSchalter:
 
     def setze(self, loras):
         sig = tuple((l["sig"], float(l["weight"])) for l in loras)
-        if sig == self.aktiv_sig:
+        if sig == self.aktiv_sig and self.aktiv_form == LORA_HOOK:
             return
         aktiv = {}
+        if LORA_HOOK == "merge":
+            deltas = {}
+            for l in loras:
+                for ziel, daten in self._lade(l).items():
+                    deltas.setdefault(ziel, []).extend((A, B, s * float(l["weight"]), b) for A, B, s, b in daten)
+            self._gewichte_setzen(deltas)
+            self.aktiv, self.aktiv_sig, self.aktiv_form = {}, sig, LORA_HOOK
+            return
+        if self.gemergt:  # vorher gemergt: Originalgewichte zurueck
+            self._gewichte_setzen({})
         for l in loras:
-            for ziel, liste in self._lade(l).items():
-                aktiv.setdefault(ziel, []).extend((A, B, s * float(l["weight"]), b) for A, B, s, b in liste)
-        self.aktiv, self.aktiv_sig = aktiv, sig
+            w = float(l["weight"])
+            for ziel, daten in self._lade(l).items():
+                if LORA_HOOK == "alt":
+                    aktiv.setdefault(ziel, []).extend((A, B, s * w, b) for A, B, s, b in daten)
+                else:  # Gewicht als alpha des addmm_ (Skala steckt schon in B)
+                    aktiv.setdefault(ziel, []).append((daten, w))
+        self.aktiv, self.aktiv_sig, self.aktiv_form = aktiv, sig, LORA_HOOK
 
     def cache_sigs(self):
         return list(self.cache.keys())
@@ -269,7 +366,8 @@ def main():
                         log(f"SmoothQuant-Kalibrierung fehlt ({kal}) - speed/superspeed rechnen ohne Glaettung")
             else:
                 log(f"Linear-Gewichte fp16: {w8a8.gewichte_fp16(modell_v)} Schichten (W8A8 abgeschaltet)")
-        return modell_v, info_v, LoraSchalter(modell_v, lora_dtype, device, int(cfg.get("lora_cache_per_worker", 2)))
+        return modell_v, info_v, LoraSchalter(modell_v, lora_dtype, device, int(cfg.get("lora_cache_per_worker", 2)),
+                                              dit_pfade[version])
 
     dit_version = m["model_version"]
     modell, info, schalter = lade_dit(dit_version)
