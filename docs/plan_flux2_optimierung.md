@@ -33,6 +33,8 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   Positionen bleiben die Bilder sauber, sind aber andere Bilder (13–22 dB), bei −10 bzw. −13 % Entrauschzeit (fp32).
   Stufen mit 256/128 (Fischer, Ramen): Entrauschen −6 bis −8 % bzw. ~−10 % in allen Stufen inkl. quality;
   jede Stufe trifft ihr gekürztes Gold so gut wie heute ihr 512-Gold. Nutzen nur als bewusst anderes Bild.
+  **Als Option eingebaut** (Archi, 05.12.2026): `"text_kurz": 256 | 128` je Auftrag, Standard aus, in
+  `api/README.md` unter „Performance-Stellschrauben“.
   Damit fällt auch 8a (Text-Kürzung im Training). Details MESSWERTE 4.9.
 
 ---

@@ -67,7 +67,9 @@ LORA_HOOK = os.environ.get("FT_LORA_HOOK", "merge")  # Standard seit 05.12.2026 
 # und rechnet alle 512 Positionen mit. True = nur die echten Token (Attention-Maske des Tokenizers) an den DiT geben,
 # mit ihren Original-Positionen (l-Koordinate in ctx_ids), damit RoPE gleich bleibt. Zahl N > 1 = die ersten
 # max(echte, N) Positionen behalten (ein Teil der Pad-Token bleibt; Padding rechts, also exakt dieselben Zustaende).
-# Je Auftrag "text_kurz", Vorgabe aus Config "text_kurz" bzw. FT_TEXT_KURZ. Standard aus.
+# Je Auftrag "text_kurz" (Server: Request-Parameter bzw. defaults.text_kurz, erlaubt 256/128; Performance-Stellschraube,
+# MESSWERTE.md 4.9). FT_TEXT_KURZ nur fuer Tests (dort auch 1 = nur echte Token, entstellt die Bilder). Standard aus.
+# Bewusst keine Worker-Config: der Wert muss im Auftrag stehen, sonst passt der Cache-Schluessel des Servers nicht.
 TEXT_KURZ = int(os.environ.get("FT_TEXT_KURZ") or 0)  # 0 = aus, 1 = nur echte Token, N = mindestens N Positionen
 # Gegenprobe (nur Messung, spart keine Zeit): 512 Positionen behalten, die Pad-Zustaende aber auf 0 setzen
 # (Auftrag "text_null" bzw. FT_TEXT_NULL=1). Zeigt, ob die Pad-Token mit ihrem Inhalt wirken oder nur als Plaetze.
@@ -337,15 +339,12 @@ def main():
     srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
     praezision = cfg.get("precision", "mixed")
     m = cfg["model"]
-    global QUALITY_FP16_ANTEIL, LORA_HOOK, TEXT_KURZ
+    global QUALITY_FP16_ANTEIL, LORA_HOOK
     QUALITY_FP16_ANTEIL = float(cfg.get("quality_fp16_share", QUALITY_FP16_ANTEIL))
     LORA_HOOK = cfg.get("lora_hook", LORA_HOOK)
     if LORA_HOOK not in ("merge", "neu", "alt"):
         raise SystemExit(f"Config lora_hook: unbekannter Wert {LORA_HOOK!r} (merge, neu oder alt)")
     log(f"LoRA-Rechnung: {LORA_HOOK}")
-    TEXT_KURZ = int(cfg.get("text_kurz", TEXT_KURZ) or 0)
-    if TEXT_KURZ:
-        log(f"Text gekuerzt: {'nur echte Token' if TEXT_KURZ == 1 else f'mindestens {TEXT_KURZ} Positionen'} an den DiT")
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)

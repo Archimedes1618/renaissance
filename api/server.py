@@ -98,6 +98,7 @@ os.makedirs(REF_DIR, exist_ok=True)
 ID_MUSTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,150}$")
 VAE_MODI = ("fp16", "fp32", "alt")  # wie api\vae_schnell.py MODI (der Server laedt kein torch)
 FLASH_MODI = ("v6", "v7")  # Attention-Kernel je Aufruf (scripts\flash_gfx906.py waehle)
+TEXT_KURZ_MODI = (256, 128)  # Text-Positionen je Aufruf ("text_kurz"), 0 = aus (512); api\worker.py text_maske
 TURBO_STUFEN = ("hd", "quality", "speed", "superspeed")  # wie api\worker.py STUFEN, nach Qualitaet geordnet
 TURBO_STUFEN_ALIAS = {"hd": "hd", "quality": "quality", "qualitaet": "quality", "qualität": "quality",
                       "speed": "speed", "superspeed": "superspeed", "super": "superspeed"}
@@ -342,6 +343,21 @@ def baue_tasks(body, job_id):
     vae = str(d.get("vae", "fp16") if vae is None else vae).strip().lower()
     if vae not in VAE_MODI:
         raise HTTPException(400, f"vae: einer von {', '.join(VAE_MODI)}")
+    # Text kuerzen (seit 05.12.2026, Performance-Stellschraube, MESSWERTE.md 4.9): der DiT sieht statt 512 Text-Positionen
+    # nur die ersten 256 bzw. 128 (echte Token + ein Teil des Paddings). Entrauschen ~-6 bis -8 % (256) bzw. ~-10 % (128)
+    # in allen Stufen; das Bild wird ein anderes (wie ein anderer Seed, 13-22 dB zu heute), bleibt aber sauber.
+    # Standard aus (defaults.text_kurz, ab Werk 0); steht nur bei 128/256 in params (Schluessel bleibt sonst gleich).
+    text_kurz = body.get("text_kurz")
+    text_kurz = d.get("text_kurz", 0) if text_kurz is None else text_kurz
+    if text_kurz in (None, False, "", 0, 512) or str(text_kurz).strip().lower() in ("0", "512", "aus", "off", "false"):
+        text_kurz = 0
+    else:
+        try:
+            text_kurz = int(text_kurz)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "text_kurz: 0 (aus), 256 oder 128") from None
+        if text_kurz not in TEXT_KURZ_MODI:
+            raise HTTPException(400, "text_kurz: 0 (aus), 256 oder 128")
     # Attention-Kernel (seit 01.12.2026, scripts\flash_gfx906.py): "v7" ist ~1,25x schneller (Turbo-Kernel ~1,3x),
     # das Entrauschen 4-14 % kuerzer; Bilder gleiche Komposition, Details weichen ab. Standard: flash_avanti128 ("v6").
     # DiT je Aufruf (seit 01.12.2026): "klein-base-4b" (Standard) oder "klein-4b" (distilled, ohne CFG, schneller;
@@ -389,6 +405,8 @@ def baue_tasks(body, job_id):
         }
         if turbo:
             params["turbo"] = turbo  # True (Q·K int8), "w8a8" (Linear int8), "voll" (beides) oder eine Stufe
+        if text_kurz:
+            params["text_kurz"] = text_kurz  # 256 oder 128 Text-Positionen statt 512
         schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
                        "precision": CFG["precision"], "model": CFG["model"]["dit"]}
         key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
@@ -833,6 +851,9 @@ async def status():
         "flash_modes": list(FLASH_MODI),  # optional je Aufruf: "flash": "v7" (schneller) | "v6"
         "default_flash": str(CFG.get("flash_avanti128", "v6")),
         "vae_modes": list(VAE_MODI),  # optional je Aufruf: "vae": "fp16" (Standard) | "fp32" | "alt"
+        # optional je Aufruf: "text_kurz": 256 | 128 (Performance-Stellschraube, anderes Bild; MESSWERTE.md 4.9)
+        "text_kurz_modes": [0, *TEXT_KURZ_MODI],
+        "default_text_kurz": int(CFG["defaults"].get("text_kurz", 0) or 0),
         "default_vae": CFG["defaults"].get("vae", "fp16"),
         "default_steps": CFG["defaults"]["steps"],
         "default_guidance": CFG["defaults"]["guidance"],

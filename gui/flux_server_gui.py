@@ -1117,6 +1117,11 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.test_flash.addItem("v6 (bisheriger Kernel, für Vergleichsreihen)", "v6")
         self.test_flash.addItem("v7: schnellere Attention (~4–14 % kürzer, Details weichen ab)", "v7")
         f.addRow("Attention", self.test_flash)
+        self.test_text = QtWidgets.QComboBox()  # text_kurz (05.12.2026, MESSWERTE.md 4.9)
+        self.test_text.addItem("512 Positionen (Standard)", None)
+        self.test_text.addItem("256: ~7 % schneller, anderes Bild (wie anderer Seed)", 256)
+        self.test_text.addItem("128: ~10 % schneller, deutlicher anderes Bild", 128)
+        f.addRow("Text", self.test_text)
         self.test_modell = QtWidgets.QComboBox()
         self.test_modell.addItem("Base (Standard, mit CFG)", None)
         self.test_modell.addItem("Distilled klein-4B (ohne CFG, üblich 4–8 Schritte; Wechsel lädt ~30–60 s)", "klein-4b")
@@ -1167,6 +1172,8 @@ class Hauptfenster(QtWidgets.QMainWindow):
             body["turbo"] = self.test_turbo.currentData()
         if self.test_flash.currentData() is not None:
             body["flash"] = self.test_flash.currentData()
+        if self.test_text.currentData() is not None:
+            body["text_kurz"] = self.test_text.currentData()
         if self.test_modell.currentData() is not None:
             body["model"] = self.test_modell.currentData()
         if self.test_lora.currentIndex() > 0:

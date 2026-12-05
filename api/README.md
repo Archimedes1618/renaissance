@@ -58,6 +58,7 @@ C:\flux-train\api\start_api.ps1
 | `smoothquant` | SmoothQuant für speed/superspeed (fehlt/`false` = aus, Standard seit 05.12.2026, MESSWERTE.md 4.7); `true` = `kalibrierung\smoothquant_v4ext2.pt` oder ein Pfad zur Kalibrierdatei (relativ zu `api\`); der Satz mit 3,4 GB entsteht dann nur bei Bedarf |
 | `lora_hook` | Rechenweg der LoRAs (MESSWERTE.md 4.8): `"merge"` (fehlt = Standard seit 05.12.2026) LoRA in die Gewichte gemergt (fp16 und int8 neu aus W + ΔW, ~3 s je LoRA-Wechsel, danach ohne Zusatzkosten: 1024 px −6 % hd, −12 % speed/superspeed); `"neu"` Forward-Hook mit `addmm_` direkt in die Ausgabe; `"alt"` Hook bis 04.12.2026 |
 | `quality_fp16_share` | Anteil der fp16-Schritte bei `"turbo": "quality"` (fehlt = 0,4) |
+| `defaults.text_kurz` | Standard für den Auftragsparameter `text_kurz` (fehlt = 0 = aus; erlaubt 256 oder 128, siehe unten) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
 Nach Änderungen den Server neu starten.
@@ -176,6 +177,24 @@ Body von `generate`:
   Das Referenzbild wird bei `alt` mit der PyTorch-Faltung kodiert, sonst mit der Shift-Faltung (Latent ~1e-4
   anders); nach der bf16-Rundung entrauscht das Modell dann leicht anders (~40 dB, Bildinhalt gleich).
 
+- `text_kurz` (optional, seit 05.12.2026, Standard aus `defaults.text_kurz`, ab Werk `0` = aus): Performance-
+  Stellschraube. Der Qwen3-Encoder paddet den Prompt auf 512 Token, und der DiT rechnet alle 512 Positionen in jedem
+  Block mit. `256` bzw. `128` gibt nur die ersten 256 bzw. 128 Positionen weiter: die echten Token (Lauf-Sheet-Prompt
+  82, Foto-Prompt ~30, leerer Negativ-Prompt 12) und dahinter einen Teil des Paddings, mit unveränderten Positionen
+  (RoPE). Gilt für Prompt und Negativ-Prompt.
+
+  | `text_kurz` | Entrauschen 1024 px (hd / quality / speed / superspeed) | Bild |
+  |---|---|---|
+  | `0` (512) | 104 / 78 / 60 / 56 s | heute |
+  | `256` | −6 / −7 / −8 / −7 % | sauber, aber ein anderes Bild (14–22 dB zu heute, z. B. anderes Licht oder anderer Hintergrund) |
+  | `128` | −10 / −10 / −11 / −10 % | sauber, deutlicher anders (13–17 dB, z. B. andere Beläge) |
+
+  Die Abweichung ist ein Modelleffekt, kein Rechenfehler: Jede Stufe trifft ihr gekürztes Gold so gut wie heute ihr
+  512-Gold. Wer Bilder mit gleichem Seed wiedererkennen oder nachrechnen will, lässt `text_kurz` aus. Nur die echten
+  Token (ohne Padding) oder Nullen statt der Pad-Zustände entstellen die Bilder (verzerrte Fotos, fehlende Merkmale)
+  und sind deshalb nicht wählbar (MESSWERTE.md 4.9). Steht im Cache-Schlüssel, in den Metadaten (`text_kurz`,
+  `timings.text_token`) und in `status.text_kurz_modes`.
+
 - **Reproduzierbarkeit (seit 01.12.2026):** rocBLAS darf standardmäßig GEMM-Kernel mit atomarer Teilsummen-Addition
   wählen. Für die Shift-Faltung (kleines K, sehr großes N) tat es das: Kodieren und Dekodieren schwankten von Lauf
   zu Lauf um ~2e-6, beim Aktions-Sheet mit Referenzbild wurden daraus ~40 dB Unterschied zwischen zwei identischen
@@ -266,6 +285,23 @@ Invoke-RestMethod http://127.0.0.1:8888/api/inference/images/status -Headers $h
 ```
 
 Python (Testclient): `python C:\flux-train\api\test_api.py status|lauf|gleich|aktion [http://host:8888]`
+
+## Performance-Stellschrauben (Überblick, Stand 05.12.2026)
+
+Was je Auftrag oder in der Config Zeit spart und was es am Bild ändert. Zeiten: Entrauschen, Lauf-Sheet 1024 px,
+20 Schritte; „anderes Bild“ heißt gleiche Bildidee und Qualität, aber andere Details wie bei einem anderen Seed.
+
+| Stellschraube | Wo | Gewinn | Bild |
+|---|---|---|---|
+| `turbo` = `"quality"` / `"speed"` / `"superspeed"` | Auftrag | hd 112 s → 85 / 68 / 65 s | 29–32 bzw. 23–25 dB zu Gold, meist dasselbe Bild |
+| `flash` = `"v7"` | Auftrag (Turbo-Stufen: Standard) | −4 bis −14 % | gleiche Komposition, Details können kippen |
+| `lora_hook` = `"merge"` | Config (Standard) | LoRA kostet nichts mehr: −6 % hd, −12 % speed/superspeed | hd gleich; int8 ab 1280 px −0,5 dB zu Gold |
+| `text_kurz` = `256` / `128` | Auftrag oder `defaults.text_kurz` | −6 bis −8 % bzw. ~−10 % in allen Stufen | **anderes Bild** (14–22 bzw. 13–17 dB zu heute), sauber |
+| `vae` = `"fp16"` | Auftrag (Standard) | Decode 2,4× schneller, 2048 px ohne Kacheln | 72–75 dB zu fp32 |
+| `model` = `"klein-4b"` | Auftrag | ein Durchlauf je Schritt, 4–8 Schritte statt 20 | anderes Modell (distilled) |
+
+Die Stellschrauben lassen sich kombinieren; `text_kurz` wirkt zusätzlich zu jeder Turbo-Stufe (gemessen mit allen
+vier Stufen, MESSWERTE.md 4.9).
 
 ## Messwerte (MI50, mixed, Flash-Attention, 20 Schritte, Guidance 5)
 

@@ -569,7 +569,9 @@ Frühlingszwiebeln, blassere Brühe).
 Ergebnis: Die Pad-Zustände des Encoders wirken im DiT mit ihrem Inhalt (Nullen statt Pads sind so schlecht wie
 Weglassen), vermutlich als Register bzw. Attention-Senke. Mit ≥ 128 Positionen bleibt die Bildqualität, das Bild
 ändert sich aber wie bei einem anderen Seed (13–22 dB). Für reproduzierbare Bilder gegenüber heute taugt das nicht;
-die echte Länge ist unbrauchbar. Training nicht verfolgt.
+die echte Länge ist unbrauchbar. Training nicht verfolgt. **Seit 05.12.2026 als Option:** Auftragsparameter
+`"text_kurz": 256 | 128` (Standard aus, `defaults.text_kurz`), dokumentiert als Performance-Stellschraube in
+`api/README.md`; GUI Testbild → „Text“.
 
 Quelle: `api\worker.py` (`text_kurz`, `text_null`), `api\test_referenz.py` (`FT_TEXT_KURZ`, `FT_TEXT_NULL`,
 `FT_SQG_MOTIVE`, `FT_VARIANTE`), `api\test_text_kurz_auswerten.py` (`FT_SUFFIX`); Bilder und Bögen in
