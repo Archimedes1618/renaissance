@@ -270,6 +270,17 @@ def auftraege():
             p = {"prompt": VORLAGE.format(FIGUREN["zauberer"]), "negative_prompt": "", "seed": 11, "width": 2048,
                  "height": 2048, "steps": 2, "guidance": 5.0, "lora": ENDSTAND}
             liste += [("speicher", "zauberer_2048", s, p) for s in wahl]
+        elif satz == "hdneutral":
+            # 05.12.2026 (docs\zusammenfassung_presets.md): hd "bitgleich" gegen hd "neutral zu Gold" (Merge + alle
+            # Fusionskernel) und Gold. Varianten ueber FT_VARIANTE und die Schalter FT_LORA_HOOK / FT_QK_ROPE /
+            # FT_GATE_RES / FT_SWIGLU / FT_LN_MOD. LoRA: Pipeline-Test 300 Schritte ohne int8 (vgflx-Stil).
+            lora = os.path.join(API, "test_output", "training_11_300", "lora", "w8_aus_512.safetensors")
+            for motiv, prompt, seed in (("kamera", L11_PROMPTS["kamera"], 1234),
+                                        ("fischer", "vgflx style, portrait photo of an elderly fisherman with a "
+                                                    "weathered face, soft window light", 201)):
+                p = {"prompt": prompt, "negative_prompt": " ", "seed": seed, "width": 1024, "height": 1024,
+                     "steps": 20, "guidance": 4.0, "lora": lora}
+                liste += [(satz, f"hdn_{motiv}", s, p) for s in (["gold"] if GOLD else ["hd"])]
         elif satz == "lora11":
             # 05.12.2026, Plan Ansatz 11: Bilder mit den 30-Schritte-LoRAs des Pipeline-Tests (512 px; ohne int8, vor,
             # voll, ohne Flash, Seed 43) und ohne LoRA, gleiche Rechnung (Stufe FT_L11_STUFE, Standard hd).
