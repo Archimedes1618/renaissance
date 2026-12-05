@@ -73,6 +73,7 @@ STUFEN = OrderedDict([  # Name -> (flash, turbo, vae); gold rechnet ohne Autocas
     ("v7_voll", ("v7", "voll", "fp16")),
     # benannte Turbo-Stufen des Servers (02.12.2026); SmoothQuant-Satz wie im Server nur bei Bedarf
     ("hd", ("v7", "hd", "fp16")),
+    ("hdfast", ("v7", "hdfast", "fp16")),  # seit 05.12.2026: hd mit LoRA-Merge und allen Fusionskerneln
     ("quality", ("v7", "quality", "fp16")),
     ("speed", ("v7", "speed", "fp16")),
     ("superspeed", ("v7", "superspeed", "fp16")),
@@ -280,7 +281,8 @@ def auftraege():
                                                     "weathered face, soft window light", 201)):
                 p = {"prompt": prompt, "negative_prompt": " ", "seed": seed, "width": 1024, "height": 1024,
                      "steps": 20, "guidance": 4.0, "lora": lora}
-                liste += [(satz, f"hdn_{motiv}", s, p) for s in (["gold"] if GOLD else ["hd"])]
+                hdn_stufen = [x.strip() for x in os.environ.get("FT_HDN_STUFEN", "hd").split(",") if x.strip()]
+                liste += [(satz, f"hdn_{motiv}", s, p) for s in (["gold"] if GOLD else hdn_stufen)]
         elif satz == "lora11":
             # 05.12.2026, Plan Ansatz 11: Bilder mit den 30-Schritte-LoRAs des Pipeline-Tests (512 px; ohne int8, vor,
             # voll, ohne Flash, Seed 43) und ohne LoRA, gleiche Rechnung (Stufe FT_L11_STUFE, Standard hd).

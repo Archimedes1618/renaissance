@@ -45,8 +45,9 @@ def log(*a):
 
 
 # Turbo-Stufen (02.12.2026, Messung MESSWERTE.md 4.5: 1024 px, 20 Schritte, Lauf-Sheets, Abstand zu Gold):
-#   hd          keine Quantisierung (mit v7: ~112 s Entrauschen, 36-42 dB)
-#   quality     erste 40 % der Schritte ohne int8, danach W8A8 (~85 s, ~30 dB)
+#   hd          keine Quantisierung (mit v7: ~112 s Entrauschen, 36-42 dB); bitgleich zum main-Branch (STUFEN_EXAKT)
+#   hdfast      wie hd, mit LoRA-Merge und allen Fusionskerneln (~10 % schneller, gleich nah an Gold; 05.12.2026)
+#   quality    erste 40 % der Schritte ohne int8, danach W8A8 (~85 s, ~30 dB)
 #   speed       W8A8 (~68 s, ~25 dB)
 #   superspeed  W8A8 + int8-Q·K^T (~65 s, ~25 dB)
 # SmoothQuant ist seit 05.12.2026 standardmaessig aus (MESSWERTE.md 4.7: 20 Motive, 180 Faelle, Gewinn im Median
@@ -54,8 +55,13 @@ def log(*a):
 # true (Standarddatei) oder ein Pfad schaltet die Glaettung fuer speed/superspeed wieder ein.
 # Die alten Werte true / "w8a8" / "voll" bleiben unveraendert (ohne Glaettung). Den Attention-Kernel (v7 fuer die
 # Stufen) setzt der Server; v6 bleibt je Auftrag waehlbar.
-STUFEN = {"hd": (None, False, 0.0), "quality": ("w8a8", False, None), "speed": ("w8a8", True, 0.0),
-          "superspeed": ("voll", True, 0.0)}
+STUFEN = {"hd": (None, False, 0.0), "hdfast": (None, False, 0.0), "quality": ("w8a8", False, None),
+          "speed": ("w8a8", True, 0.0), "superspeed": ("voll", True, 0.0)}
+# Seit 05.12.2026 (docs\zusammenfassung_presets.md): "hd" rechnet bitgleich zum main-Branch - LoRA per Hook "alt",
+# ohne die nicht bitgleichen Fusionskernel qk_rope und ln_mod (gate_res/swiglu sind bitgleich und bleiben).
+# "hdfast" = hd mit LoRA-Merge und allen Fusionskerneln: ~10 % schneller, gegen Gold gleich nah (MESSWERTE 4.10,
+# 4.8, docs\zusammenfassung_presets.md), aber nicht bitgleich. Die uebrigen Stufen wie die Config (lora_hook usw.).
+STUFEN_EXAKT = {"hd"}
 QUALITY_FP16_ANTEIL = 0.4  # gemessen: 8 von 20 Schritten; Config "quality_fp16_share"
 SMOOTHQUANT_STANDARD = r"kalibrierung\smoothquant_v4ext2.pt"  # relativ zu api\; Config "smoothquant" (Standard aus)
 SMOOTHQUANT_PFAD = None  # gesetzt von lade_dit, wenn die Kalibrierdatei da ist (Satz wird bei Bedarf angelegt)
@@ -94,7 +100,8 @@ def qk_rope_setzen(an):
     flux2_models.FT_QK_ROPE = qk_rope.anwenden if an else None
 
 
-qk_rope_setzen(os.environ.get("FT_QK_ROPE", "1") == "1")
+QK_ROPE_AN = os.environ.get("FT_QK_ROPE", "1") == "1"  # Config-Stand; je Auftrag aus fuer STUFEN_EXAKT
+qk_rope_setzen(QK_ROPE_AN)
 
 
 # x + gate * linear(eingang) als ein Kernel (05.12.2026, Plan Ansatz 7, scripts\gate_res.py): int8-Dequant bzw.
@@ -125,7 +132,8 @@ def ln_mod_setzen(an):
     flux2_models.FT_LN_MOD = ln_mod.anwenden if an else None
 
 
-ln_mod_setzen(os.environ.get("FT_LN_MOD", "1") == "1")
+LN_MOD_AN = os.environ.get("FT_LN_MOD", "1") == "1"  # Config-Stand; je Auftrag aus fuer STUFEN_EXAKT
+ln_mod_setzen(LN_MOD_AN)
 
 
 def text_maske(embedder, prompt, mindest=1):
@@ -312,9 +320,9 @@ class LoraSchalter:
         torch.cuda.empty_cache()
         log(f"LoRA-Gewichte gesetzt: {len(self.gemergt)} Module gemergt, {len(namen)} neu ({time.time() - t0:.1f} s)")
 
-    def _lade(self, eintrag):
+    def _lade(self, eintrag, hook):
         sig = eintrag["sig"]
-        form = "alt" if LORA_HOOK in ("alt", "merge") else LORA_HOOK  # merge braucht die Rohform (A, B, s, bereich)
+        form = "alt" if hook in ("alt", "merge") else hook  # merge braucht die Rohform (A, B, s, bereich)
         if sig in self.cache and self.cache[sig][0] == form:
             self.cache.move_to_end(sig)
             return self.cache[sig][1]
@@ -338,36 +346,39 @@ class LoraSchalter:
         log(f"LoRA geladen: {eintrag['id']} ({len(gpu)} Module, {time.time() - t0:.1f} s)")
         return gpu
 
-    def setze(self, loras):
+    def setze(self, loras, hook=None):
+        """hook: "merge" | "neu" | "alt" fuer diesen Auftrag (Standard LORA_HOOK aus der Config; Stufe hd: "alt").
+        Wechsel zwischen merge und Hook laedt die Originalgewichte neu (~3 s)."""
+        hook = hook or LORA_HOOK
         sig = tuple((l["sig"], float(l["weight"])) for l in loras)
-        if sig == self.aktiv_sig and self.aktiv_form == LORA_HOOK:
+        if sig == self.aktiv_sig and self.aktiv_form == hook:
             return
         aktiv = {}
-        if LORA_HOOK == "merge":
+        if hook == "merge":
             deltas = {}
             for l in loras:
-                for ziel, daten in self._lade(l).items():
+                for ziel, daten in self._lade(l, hook).items():
                     deltas.setdefault(ziel, []).extend((A, B, s * float(l["weight"]), b) for A, B, s, b in daten)
             self._gewichte_setzen(deltas)
-            self.aktiv, self.aktiv_sig, self.aktiv_form = {}, sig, LORA_HOOK
+            self.aktiv, self.aktiv_sig, self.aktiv_form = {}, sig, hook
             return
         if self.gemergt:  # vorher gemergt: Originalgewichte zurueck
             self._gewichte_setzen({})
         for l in loras:
             w = float(l["weight"])
-            for ziel, daten in self._lade(l).items():
-                if LORA_HOOK == "alt":
+            for ziel, daten in self._lade(l, hook).items():
+                if hook == "alt":
                     aktiv.setdefault(ziel, []).extend((A, B, s * w, b) for A, B, s, b in daten)
                 else:  # Gewicht als alpha des addmm_ (Skala steckt schon in B)
                     aktiv.setdefault(ziel, []).append((daten, w))
-        self.aktiv, self.aktiv_sig, self.aktiv_form = aktiv, sig, LORA_HOOK
+        self.aktiv, self.aktiv_sig, self.aktiv_form = aktiv, sig, hook
 
     def cache_sigs(self):
         return list(self.cache.keys())
 
     def gemergte_sigs(self):
         """Merge-Betrieb: LoRA-Signaturen, die gerade in den Gewichten stecken (fuer die Auftragswahl); sonst None."""
-        if LORA_HOOK != "merge" or self.aktiv_sig is None:
+        if self.aktiv_form != "merge" or self.aktiv_sig is None:
             return None
         return [s for s, _ in self.aktiv_sig]
 
@@ -391,13 +402,14 @@ def main():
     srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
     praezision = cfg.get("precision", "mixed")
     m = cfg["model"]
-    global QUALITY_FP16_ANTEIL, LORA_HOOK
+    global QUALITY_FP16_ANTEIL, LORA_HOOK, QK_ROPE_AN, LN_MOD_AN
     QUALITY_FP16_ANTEIL = float(cfg.get("quality_fp16_share", QUALITY_FP16_ANTEIL))
     LORA_HOOK = cfg.get("lora_hook", LORA_HOOK)
     if LORA_HOOK not in ("merge", "neu", "alt"):
         raise SystemExit(f"Config lora_hook: unbekannter Wert {LORA_HOOK!r} (merge, neu oder alt)")
-    log(f"LoRA-Rechnung: {LORA_HOOK}")
+    log(f"LoRA-Rechnung: {LORA_HOOK} (Stufe hd: alt, ohne qk_rope/ln_mod - bitgleich zum main-Branch)")
     if not cfg.get("qk_rope", True):
+        QK_ROPE_AN = False
         qk_rope_setzen(False)
     log(f"QK-Norm + RoPE: {'ein Kernel' if flux2_models.FT_QK_ROPE else 'PyTorch'}")
     if not cfg.get("gate_res", True):
@@ -406,6 +418,7 @@ def main():
     if not cfg.get("swiglu", True):
         swiglu_setzen(False)
     if not cfg.get("ln_mod", True):
+        LN_MOD_AN = False
         ln_mod_setzen(False)
     log(f"LayerNorm + Modulation + Quant: {'ein Kernel' if flux2_models.FT_LN_MOD else 'PyTorch'}")
     log(f"SwiGLU + Quant: {'ein Kernel' if flux2_models.FT_SWIGLU_RES and flux2_models.FT_GATE_RES else 'PyTorch'}")
@@ -678,7 +691,12 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     # Attention-Kernel je Auftrag (seit 01.12.2026): "v7" (1,25x, Turbo-Kernel 1,3x; Bilder weichen im Detail ab)
     # oder der Standard aus der Config (flash_avanti128, ab Werk "v6"). Beide bleiben uebersetzt, Wechsel ~ms.
     flash_gfx906.waehle(t.get("flash") or os.environ.get("FT_FLASH_AVANTI128", "alt"))
-    schalter.setze(t["loras"])
+    # Stufe hd (STUFEN_EXAKT): bitgleich zum main-Branch - LoRA-Hook "alt", qk_rope und ln_mod aus
+    exakt = t.get("turbo") in STUFEN_EXAKT
+    qk_rope_setzen(QK_ROPE_AN and not exakt)
+    ln_mod_setzen(LN_MOD_AN and not exakt)
+    schalter.setze(t["loras"], "alt" if exakt else LORA_HOOK)
+    zeiten["lora_hook"] = schalter.aktiv_form if t["loras"] else None
     zeiten["lora_s"] = round(time.time() - t_start, 2)
 
     t0 = time.time()

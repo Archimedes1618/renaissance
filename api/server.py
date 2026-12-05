@@ -100,8 +100,9 @@ VAE_MODI = ("fp16", "fp32", "alt")  # wie api\vae_schnell.py MODI (der Server la
 FLASH_MODI = ("v6", "v7")  # Attention-Kernel je Aufruf (scripts\flash_gfx906.py waehle)
 TEXT_KURZ_MODI = (256, 128)  # Text-Positionen je Aufruf ("text_kurz"), 0 = aus (512); api\worker.py text_maske
 REF_CACHE_MODI = (2, 4)  # Referenz-Token nur jeden N-ten Schritt voll rechnen ("ref_cache"), 0 = aus; api\worker.py
-TURBO_STUFEN = ("hd", "quality", "speed", "superspeed")  # wie api\worker.py STUFEN, nach Qualitaet geordnet
-TURBO_STUFEN_ALIAS = {"hd": "hd", "quality": "quality", "qualitaet": "quality", "qualität": "quality",
+TURBO_STUFEN = ("hd", "hdfast", "quality", "speed", "superspeed")  # wie api\worker.py STUFEN, nach Qualitaet geordnet
+TURBO_STUFEN_ALIAS = {"hd": "hd", "hdfast": "hdfast", "hdneutral": "hdfast", "hd+": "hdfast", "hdplus": "hdfast",
+                      "quality": "quality", "qualitaet": "quality", "qualität": "quality",
                       "speed": "speed", "superspeed": "superspeed", "super": "superspeed"}
 # DiT-Varianten: Version -> Datei (Standard aus model.dit, Alternativen aus model.alternativen, nur vorhandene Dateien)
 REPO_FUER = {"klein-base-4b": "black-forest-labs/FLUX.2-klein-base-4B", "klein-4b": "black-forest-labs/FLUX.2-klein-4B"}
@@ -322,7 +323,8 @@ def baue_tasks(body, job_id):
     turbo = body.get("turbo")
     turbo = d.get("turbo", False) if turbo is None else turbo
     # Benannte Turbo-Stufen (seit 02.12.2026, api\worker.py STUFEN), nach Qualitaet geordnet: "hd" (ohne
-    # Quantisierung), "quality" (erste 40 % der Schritte fp16, dann W8A8), "speed" (W8A8), "superspeed"
+    # Quantisierung, bitgleich zum main-Branch), "hdfast" (seit 05.12.2026: wie hd mit LoRA-Merge und allen
+    # Fusionskerneln, ~10 % schneller, gleich nah an Gold, nicht bitgleich), "quality" (erste 40 % der Schritte fp16, dann W8A8), "speed" (W8A8), "superspeed"
     # (W8A8 + int8-Q·K^T); SmoothQuant seit 05.12.2026 nur mit Config "smoothquant". Ohne ausdrueckliches "flash" rechnen sie mit v7 (Config "turbo_stage_flash").
     stufe = turbo.strip().lower() if isinstance(turbo, str) else None
     name = None
@@ -383,7 +385,7 @@ def baue_tasks(body, job_id):
     modell = MODELL_ALIAS.get(modell.lower(), modell)
     if modell not in MODELLE:
         raise HTTPException(400, f"model: einer von {', '.join(MODELLE)}")
-    if turbo in TURBO_STUFEN and not (CFG["precision"] == "mixed" and CFG.get("w8a8", True)) and turbo != "hd":
+    if turbo in TURBO_STUFEN and not (CFG["precision"] == "mixed" and CFG.get("w8a8", True)) and turbo not in ("hd", "hdfast"):
         raise HTTPException(400, f"turbo {turbo!r} braucht precision \"mixed\" mit W8A8")
     flash = body.get("flash")
     if flash is None:
@@ -855,10 +857,11 @@ async def status():
         "supports_img2img": False,
         "supports_turbo": True,  # optional je Aufruf: "turbo": true (int8-Q·K^T), "w8a8" (Linear int8), "voll" (beides)
         "turbo_modes": ([True, "w8a8", "voll", *TURBO_STUFEN] if CFG["precision"] == "mixed" and CFG.get("w8a8", True)
-                        else [True, "hd"]),
+                        else [True, "hd", "hdfast"]),
         # benannte Stufen (02.12.2026), beste Qualitaet zuerst; Zeiten MESSWERTE.md 4.4/4.5 (1024 px, 20 Schritte),
         # Abstand zu Gold seit 05.12.2026 Median ueber 20 Motive (4.7); speed/superspeed ohne SmoothQuant
         "turbo_stages": [{"turbo": "hd", "label": "Turbo HD", "denoise_s_1024_20": 112, "db_to_gold": "41-45"},
+                         {"turbo": "hdfast", "label": "Turbo HD fast", "denoise_s_1024_20": 100, "db_to_gold": "41-45"},
                          {"turbo": "quality", "label": "Turbo Quality", "denoise_s_1024_20": 85, "db_to_gold": "29-32"},
                          {"turbo": "speed", "label": "Turbo Speed", "denoise_s_1024_20": 68, "db_to_gold": "23-25"},
                          {"turbo": "superspeed", "label": "Turbo Superspeed", "denoise_s_1024_20": 65,

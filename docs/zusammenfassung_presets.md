@@ -63,8 +63,11 @@ Anmerkungen:
   `api\test_output\hd_neutral\`): hd bitgleich ist **pixelgleich** zu `main` und gleich schnell (109,9 / 109,4 s statt
   109,6 / 109,4 s). hd neutral (Merge + alle vier Kernel) 99,3 / 98,3 s = **−9 bis −10 %** (mit der Rank-128-LoRA aus
   MESSWERTE 4.8 wären es ~−12 %, die LoRA kostet dort mehr). Abstand zu Gold: Kamera 35,2 → 35,6 dB, Fischer
-  30,7 → 30,5 dB; neutral ↔ bitgleich 36–37 dB. Im Bild gleich nah an Gold wie hd bitgleich. Kandidat für eine
-  Stufe zwischen hd und quality.
+  30,7 → 30,5 dB; neutral ↔ bitgleich 36–37 dB. Im Bild gleich nah an Gold wie hd bitgleich.
+- **Umgesetzt (Archi, 05.12.2026):** Stufe `"hd"` rechnet jetzt bitgleich zu `main` (LoRA-Hook „alt“, ohne
+  `qk_rope`/`ln_mod`), neue Stufe **`"hdfast"`** (auch `"hd_neutral"`, `"hd+"`) = hd mit LoRA-Merge und allen vier
+  Kerneln. Kontrolle über `worker.erzeuge`: beide Stufen pixelgleich zu den Varianten oben, Zeiten 109,6 / 98,8 s
+  (Kamera) und 109,4 / 98,2 s (Fischer); Wechsel hd ↔ hdfast mit derselben LoRA ~4 s, hd danach weiter bitgleich.
 - **quality** mit Merge statt Hook neu wäre ~6 s schneller (~72 s, 19,3 TF; Aktions-Sheet 157 s gemessen, 19,6 TF);
   Merge ist in quality aber nicht gegen Gold gemessen und kostet in den int8-Stufen ab 1280 px −0,5 dB. Deshalb hier
   Hook neu (kostet je Durchlauf ~150 ms bei 1024 px, beim Aktions-Sheet etwa doppelt so viel).

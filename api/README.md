@@ -232,10 +232,16 @@ Body von `generate`:
 
   | Stufe | Rechenweg | Entrauschen | zu Gold |
   |---|---|---|---|
-  | `"hd"` | v7, keine Quantisierung | ~112 s | 41–45 dB |
+  | `"hd"` | v7, keine Quantisierung; **bitgleich zum main-Branch** (LoRA-Hook „alt“, ohne `qk_rope`/`ln_mod`) | ~112 s | 41–45 dB |
+  | `"hdfast"` | wie hd, aber LoRA-Merge und alle Fusionskernel (seit 05.12.2026; auch `"hd_neutral"`, `"hd+"`) | ~100 s (−9 bis −10 %, mit Rank-128-LoRA ~−12 %) | wie hd (gemessen +0,4 / −0,2 dB), nicht bitgleich |
   | `"quality"` | erste 40 % der Schritte fp16, dann W8A8 | ~85 s | 29–32 dB |
   | `"speed"` | W8A8 | ~68 s | 23–25 dB |
   | `"superspeed"` | W8A8 + int8-Q·Kᵀ | ~65 s | 23–25 dB |
+
+  `hd` und `hdfast` unterscheiden sich nur im Rechenweg: `hd` hält sich bitgleich an den alten Weg, `hdfast` nutzt
+  alles, was gegen Gold neutral ist (docs/zusammenfassung_presets.md). Ein Wechsel zwischen beiden mit derselben LoRA
+  kostet ~3 s (Merge bzw. Originalgewichte laden). Config `lora_hook`, `qk_rope` und `ln_mod` gelten für alle Stufen
+  außer `hd`.
 
   Ohne ausdrückliches `flash` rechnen die Stufen mit v7 (Config `turbo_stage_flash`); `"flash": "v6"` geht weiter
   und kombiniert jede Stufe mit dem bisherigen Kernel. **SmoothQuant ist seit 05.12.2026 standardmäßig aus:** In der
@@ -265,8 +271,8 @@ Body von `generate`:
   ~18 TFLOPS fp16; ZLUDA selbst lehnt int8 ab). Testbild Aktions-Sheet: Entrauschen 237,7 → 173,7 s (−27 %), mit
   dem Q·K-Turbo zusammen 160,1 s (−33 %); PSNR ~25 dB gegen normal (gleiche Komposition, Details anders).
   Metadaten `flash_kernel: v6+turbo-int8qk+w8a8`. W8A8 nur bei `precision` `"mixed"`; abschaltbar mit
-  `"w8a8": false`. `status.turbo_modes` nennt die verfügbaren Stufen (`[true, "w8a8", "voll", "hd", "quality", "speed",
-  "superspeed"]`), `status.turbo_stages` die benannten mit Anzeigenamen und Messwerten.
+  `"w8a8": false`. `status.turbo_modes` nennt die verfügbaren Stufen (`[true, "w8a8", "voll", "hd", "hdfast", "quality",
+  "speed", "superspeed"]`), `status.turbo_stages` die benannten mit Anzeigenamen und Messwerten.
 - **Linear-Gewichte fp16** (seit 29.11.2026, immer bei `"mixed"`): Die Gewichte der Doppel-/Einzelblöcke liegen
   in fp16 statt fp32. autocast wandelt sie dort ohnehin bei jedem Aufruf nach fp16, die Bilder sind pixelgleich
   (geprüft mit `api\test_w8a8.py`). Spart ~7,7 GB je Karte; zusammen mit den int8-Gewichten (~3,9 GB) bleibt mehr
@@ -317,17 +323,19 @@ Was je Auftrag oder in der Config Zeit spart und was es am Bild ändert. Zeiten:
 |---|---|---|---|
 | `turbo` = `"quality"` / `"speed"` / `"superspeed"` | Auftrag | hd 112 s → 85 / 68 / 65 s | 29–32 bzw. 23–25 dB zu Gold, meist dasselbe Bild |
 | `flash` = `"v7"` | Auftrag (Turbo-Stufen: Standard) | −4 bis −14 % | gleiche Komposition, Details können kippen |
-| `lora_hook` = `"merge"` | Config (Standard) | LoRA kostet nichts mehr: −6 % hd, −12 % speed/superspeed | hd gleich; int8 ab 1280 px −0,5 dB zu Gold |
-| `qk_rope` (QK-Norm + RoPE in einem Kernel) | Config (Standard) | −5 % hd, −7 % quality, −9 % speed/superspeed (1024 px); 2048 px −5 bis −7 % | **nicht bitgleich** (wie `ln_mod`): hd pixelnah, int8 gegen Gold neutral; zurückdrehbar mit `"qk_rope": false` |
+| `lora_hook` = `"merge"` | Config (Standard; nicht in Stufe `hd`) | LoRA kostet nichts mehr: −6 % hdfast, −12 % speed/superspeed | hdfast gleich nah an Gold; int8 ab 1280 px −0,5 dB zu Gold |
+| `qk_rope` (QK-Norm + RoPE in einem Kernel) | Config (Standard; nicht in Stufe `hd`) | −5 % hd, −7 % quality, −9 % speed/superspeed (1024 px); 2048 px −5 bis −7 % | **nicht bitgleich** (wie `ln_mod`): hd pixelnah, int8 gegen Gold neutral; zurückdrehbar mit `"qk_rope": false` |
 | `gate_res` (Dequant + Gate + Residual in einem Kernel) | Config (Standard) | ~−1 % (1024 px), ~−0,5 % (2048 px) | bitgleich |
 | `swiglu` (SwiGLU + cat + int8-Quant in einem Kernel) | Config (Standard) | ~−2,5 % speed/superspeed, ~−0,6 % hd (1024 px) | bitgleich |
-| `ln_mod` (LayerNorm + Modulation + Quant in einem Kernel) | Config (Standard) | ~−2 % speed/superspeed, ~−1 % hd (1024 px); 2048 px ~−1 % | **nicht bitgleich** (wie `qk_rope`): hd pixelnah, gegen Gold neutral bzw. hd ~−1 dB; zurückdrehbar mit `"ln_mod": false` |
+| `ln_mod` (LayerNorm + Modulation + Quant in einem Kernel) | Config (Standard; nicht in Stufe `hd`) | ~−2 % speed/superspeed, ~−1 % hd (1024 px); 2048 px ~−1 % | **nicht bitgleich** (wie `qk_rope`): hd pixelnah, gegen Gold neutral bzw. hd ~−1 dB; zurückdrehbar mit `"ln_mod": false` |
 | `text_kurz` = `256` / `128` | Auftrag oder `defaults.text_kurz` | −6 bis −8 % bzw. ~−10 % in allen Stufen | **anderes Bild** (14–22 bzw. 13–17 dB zu heute), sauber |
 | `ref_cache` = `2` / `4` (nur mit Referenzbild) | Auftrag oder `defaults.ref_cache` | Aktions-Sheet −20 bis −23 % bzw. −31 bis −35 % in allen Stufen | **nicht pixelgleich**, kaum sichtbar: Figur in int8 −1 bzw. −3 bis −4 dB zu Gold, hd fällt auf int8-Niveau; Hintergrund etwas heller |
 | `vae` = `"fp16"` | Auftrag (Standard) | Decode 2,4× schneller, 2048 px ohne Kacheln | 72–75 dB zu fp32 |
 | `model` = `"klein-4b"` | Auftrag | ein Durchlauf je Schritt, 4–8 Schritte statt 20 | anderes Modell (distilled) |
 
-Für maximale Nähe zu früheren Bildern bzw. zum PyTorch-Weg lassen sich die beiden nicht bitgleichen Fusionskernel
+Die Stufe `hd` rechnet seit 05.12.2026 automatisch bitgleich zum main-Branch (Hook „alt“, ohne `qk_rope`/`ln_mod`);
+`hdfast` ist dieselbe Stufe mit allen Stellschrauben, die gegen Gold neutral sind. Für maximale Nähe zu früheren
+Bildern bzw. zum PyTorch-Weg auch in den übrigen Stufen lassen sich die beiden nicht bitgleichen Fusionskernel
 abschalten (`"qk_rope": false`, `"ln_mod": false`); `gate_res` und `swiglu` ändern kein Bit.
 
 Die Stellschrauben lassen sich kombinieren; `text_kurz` wirkt zusätzlich zu jeder Turbo-Stufe (gemessen mit allen

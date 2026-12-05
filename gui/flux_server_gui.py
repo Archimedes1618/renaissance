@@ -1103,7 +1103,9 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.test_turbo = QtWidgets.QComboBox()
         self.test_turbo.addItem("Aus (Standard, für Vergleichsreihen)", None)
         # benannte Stufen (02.12.2026), nach Qualität geordnet; Zeiten 1024 px, 20 Schritte (MESSWERTE.md 4.5)
-        self.test_turbo.addItem("Turbo HD: v7 ohne Quantisierung (~112 s, am nächsten an Gold)", "hd")
+        self.test_turbo.addItem("Turbo HD: v7 ohne Quantisierung (~112 s, am nächsten an Gold, bitgleich zu main)", "hd")
+        self.test_turbo.addItem("Turbo HD fast: wie HD mit LoRA-Merge + Fusionskerneln (~100 s, gleich nah an Gold)",
+                                "hdfast")
         self.test_turbo.addItem("Turbo Quality: 40 % der Schritte fp16, dann W8A8 (~85 s)", "quality")
         self.test_turbo.addItem("Turbo Speed: W8A8 (~68 s)", "speed")
         self.test_turbo.addItem("Turbo Superspeed: W8A8 + int8-Q·Kᵀ (~65 s)", "superspeed")
