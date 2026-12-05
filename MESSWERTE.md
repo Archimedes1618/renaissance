@@ -525,7 +525,7 @@ Ergebnis:
   (Verhältnis merge/Hook 0,999–1,002). Die Gewichtsquantisierung erklärt die −0,5 dB also nicht. Unterschied bleibt:
   Im Hook läuft der LoRA-Anteil mit fp16-Aktivierungen, im merge mit den int8-Aktivierungen der Grundschicht; dazu
   ändert sich das Rundungsmuster des ganzen Gewichts (anderes „Rausch-Los“ in jeder Schicht).
-- Mögliche Mischform, nicht umgesetzt: merge nur für hd, int8-Stufen mit Hook neu (kostet dort wieder ~+10 % bei 1024,
+- Mischform verworfen (Archi, 05.12.2026), merge bleibt für alle Stufen: merge nur für hd, int8-Stufen mit Hook neu (kostet dort wieder ~+10 % bei 1024,
   ~+4 % bei 2048 px).
 
 Quelle: `api\test_lora_kosten.py` (`FT_HOOKS`, `FT_GROESSEN`), `api\test_referenz.py` (Satz `sqgross` mit

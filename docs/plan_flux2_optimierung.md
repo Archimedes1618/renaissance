@@ -27,7 +27,7 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   2048 px −20 s (−5 %). Qualität: hd neutral; int8 bei 1024 px über 50 Fälle neutral, bei 1280–2048 px (80 Fälle)
   −0,5 dB gegen Gold [−0,93; −0,04], also klein, aber belegt; Ursache nicht die Gewichtsquantisierung (MESSWERTE 4.8).
   **`"merge"` ist seit 05.12.2026 Standard in diesem Branch** (Archi). Die Server-Auftragswahl bevorzugt im
-  Merge-Betrieb Aufträge mit genau den gemergten LoRAs. Möglich: Mischform merge für hd, Hook neu für int8.
+  Merge-Betrieb Aufträge mit genau den gemergten LoRAs. Mischform (merge für hd, Hook neu für int8) verworfen: merge bleibt für alle Stufen (Archi, 05.12.2026).
 
 ---
 
