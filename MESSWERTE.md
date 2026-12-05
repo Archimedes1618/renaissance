@@ -477,6 +477,12 @@ Werte aus Abschnitt 7):
 | 1664 | hd | 342,3 s | – | 330,8 s (−3,4 %) |
 | 1664 | speed | 230,5 s | – | 217,1 s (−5,8 %) |
 | 1664 | superspeed | 204,3 s | – | 191,0 s (−6,5 %) |
+| 1280 | speed | 113,7 s | – | 103,4 s (−9,0 %) |
+| 1280 | superspeed | 104,5 s | – | 94,4 s (−9,7 %) |
+| 1536 | speed | 183,9 s | – | 171,3 s (−6,9 %) |
+| 1536 | superspeed | 164,9 s | – | 152,2 s (−7,7 %) |
+| 2048 | speed | 430,5 s | – | 407,9 s (−5,2 %) |
+| 2048 | superspeed | 370,0 s | – | 349,8 s (−5,4 %) |
 
 **Abstand zu Gold** (Rauschabstand voll, gepaart gegen die sqgross-Bilder mit altem Hook, Diff = neu − alt;
 KI = 95-%-Bootstrap-Intervall des Medians):
@@ -489,6 +495,13 @@ KI = 95-%-Bootstrap-Intervall des Medians):
 | 1664 | hd | 10 | – | −0,21 [−2,01; +1,88] | 5/10 |
 | 1664 | speed | 10 | +0,07 dB | −0,33 [−1,43; +0,87] | 3/10 |
 | 1664 | superspeed | 10 | +0,11 dB | −0,92 [−1,29; +0,07] | 3/10 |
+| 1280 | speed | 10 | – | −0,61 [−2,50; +1,15] | 4/10 |
+| 1280 | superspeed | 10 | – | −2,04 [−3,38; +1,71] | 3/10 |
+| 1536 | speed | 10 | – | −0,28 [−2,17; +1,72] | 4/10 |
+| 1536 | superspeed | 10 | – | −0,30 [−1,30; +0,39] | 3/10 |
+| 2048 | speed | 10 | – | +0,19 [−1,14; +0,69] | 6/10 |
+| 2048 | superspeed | 10 | – | −0,70 [−2,24; +1,02] | 3/10 |
+| **1280–2048** | **int8 gepoolt** | **80** | – | **−0,48 [−0,93; −0,04]** (KI über 10 Motive) | **29/80** |
 
 Gepaart merge gegen Hook neu bei 1664 px (gleiche 10 Fälle): speed −0,45 dB [−2,01; +0,83] (5/10 besser), superspeed
 −0,36 dB [−1,34; +0,36] (3/10 besser).
@@ -500,8 +513,20 @@ Ergebnis:
 - **merge** nimmt die LoRA-Kosten ganz weg. hd ist neutral. Bei int8 (Neuquantisierung von W + ΔW) ist 1024 px über
   50 Fälle neutral (beide Intervalle schließen 0 ein, etwa halb besser/halb schlechter). Bei 1664 px liegt merge bei
   10 Fällen um −0,4 dB unter Hook neu (Hook neu selbst +0,1 dB zu alt), die Intervalle schließen 0 ein; im Bild wie
-  ein leicht anderer Seed, Raster und Stil bleiben (`bogen_1664.png`). Eine leichte Tendenz bei großen Formaten in
-  int8 ist also möglich, aber nicht belegt; sie ist klein gegen den Abstand der int8-Stufen zu Gold (23–25 dB).
+  ein leicht anderer Seed, Raster und Stil bleiben (`bogen_1664.png`).
+- **Nachmessung große Formate** (05.12.2026, 1280/1536/2048 px, je 10 Sheets in speed und superspeed, zusammen mit
+  1664 px 80 Fälle): merge liegt in int8 im Median **−0,5 dB** unter dem alten Hook, Mittel −0,54 dB, 29/80 besser.
+  Das Intervall schließt 0 knapp aus, auch beim Bootstrap über die 10 Motive (je Motiv 8 Fälle, Motivmittel von
+  −1,3 bis +0,8 dB). Grob (64×64) Mittel −0,8 dB. Bei 1024 px (100 Fälle) Median −0,02, Mittel −0,37 [−0,78; +0,04].
+  Hook neu war als Gegenprobe bei 1024 und 1664 px neutral (je 20 Fälle). Der Effekt ist also klein, aber real; er
+  bleibt klein gegen den Abstand der int8-Stufen zu Gold (21–25 dB).
+- **Ursache offen:** CPU-Prüfung (`quant_gewicht` auf W und W + ΔW, alle 50 Module): ΔW ist 1,5–6,5 % von W, hebt die
+  Skala je Ausgangskanal bei 2–20 % der Kanäle um höchstens 20 %, der gesamte int8-Gewichtsfehler bleibt aber gleich
+  (Verhältnis merge/Hook 0,999–1,002). Die Gewichtsquantisierung erklärt die −0,5 dB also nicht. Unterschied bleibt:
+  Im Hook läuft der LoRA-Anteil mit fp16-Aktivierungen, im merge mit den int8-Aktivierungen der Grundschicht; dazu
+  ändert sich das Rundungsmuster des ganzen Gewichts (anderes „Rausch-Los“ in jeder Schicht).
+- Mögliche Mischform, nicht umgesetzt: merge nur für hd, int8-Stufen mit Hook neu (kostet dort wieder ~+10 % bei 1024,
+  ~+4 % bei 2048 px).
 
 Quelle: `api\test_lora_kosten.py` (`FT_HOOKS`, `FT_GROESSEN`), `api\test_referenz.py` (Satz `sqgross` mit
 `FT_SQG_SEEDS`/`FT_SQG_STUFEN`/`FT_SQG_ART`, `FT_AUS`, `FT_LORA_HOOK`), `api\test_hook_auswerten.py`

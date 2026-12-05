@@ -24,9 +24,10 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   je Bild bei 1024 px (−1,3 % hd, −2,5 bis −2,8 % speed/superspeed), 2048 px ~5 s. Gegen Gold neutral.
 - *Ansatz 4 umgesetzt* (`lora_hook` `"merge"`, fp16 und int8 neu aus W + ΔW in fp32, Zurücksetzen bitgleich, Wechsel
   ~3 s): LoRA-Kosten ~0. Bild 1024 px: hd −6,4 %, speed −11,4 %, superspeed −11,8 %; 1664 px −3,4 / −5,8 / −6,5 %;
-  2048 px −20 s. Qualität: hd neutral; int8 bei 1024 px über 50 Fälle neutral, bei 1664 px (10 Fälle) Tendenz −0,4 dB
-  gegen Hook neu, nicht signifikant. **Offen: Entscheidung, ob `"merge"` Standard wird.** Die Server-Auftragswahl
-  bevorzugt im Merge-Betrieb Aufträge mit genau den gemergten LoRAs.
+  2048 px −20 s (−5 %). Qualität: hd neutral; int8 bei 1024 px über 50 Fälle neutral, bei 1280–2048 px (80 Fälle)
+  −0,5 dB gegen Gold [−0,93; −0,04], also klein, aber belegt; Ursache nicht die Gewichtsquantisierung (MESSWERTE 4.8).
+  **`"merge"` ist seit 05.12.2026 Standard in diesem Branch** (Archi). Die Server-Auftragswahl bevorzugt im
+  Merge-Betrieb Aufträge mit genau den gemergten LoRAs. Möglich: Mischform merge für hd, Hook neu für int8.
 
 ---
 
