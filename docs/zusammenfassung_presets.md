@@ -4,6 +4,10 @@ Stand 06.12.2026 (Presets aktualisiert nach den hd/hdfast-Messungen), Branch `cl
 und 8) und `docs/plan_flux2_optimierung.md`. Dieses Dokument bündelt die Maßnahmen nur gedanklich zu Presets; die
 einzelnen Stellschrauben (Config, Auftragsparameter, Skriptschalter) bleiben, wie sie sind.
 
+![Übersicht Branch performance gegenüber main](results/uebersicht_performance.png)
+
+Grafik: `api\uebersicht_performance.py` (alle Werte direkt gemessen, Quellen wie unten).
+
 ## Begriffe
 
 - **Gold** = alles fp32 (DiT, LoRA, Attention, VAE). **dB** = Rauschabstand (PSNR) zu Gold, ganzes Bild; „grob“ = auf
