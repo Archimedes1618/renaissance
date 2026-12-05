@@ -549,10 +549,27 @@ Vergleich gegen das Gold mit 512 Token.
 | echte Länge | 82 bzw. 29 / 12 | 171–182 s (−9 bis −15 %) | 10 Motive: Median 13,2 dB (9,3–15,0), grob 15,4 dB | **entstellt**: Fotos verschwommen/verzerrt (Fischer, Tokio, Berge), Sheets blasser Hintergrund, Merkmale fehlen (Roboter ohne grüne Augen) |
 | Nullen auf 512 | 512 / 512 | 201 s | Fischer 9,9, Ramen 16,3 dB | **entstellt** wie echte Länge |
 
+**Stufen mit 256 / 128 Positionen** (Fischer und Ramen, 1024 px, LoRA merge, je Stufe gegen ihr eigenes Gold mit
+gleicher Kürzung bzw. 512 gegen Gold 512; Zeiten gegen die 512-Bilder derselben Motive aus sqgross, Fotos ohne LoRA):
+
+| Stufe | Entrauschen 512 | 256 | 128 | zum eigenen Gold: 512 / 256 / 128 (Median) |
+|---|---|---|---|---|
+| hd | 104,3 s | 98,4 s (−5,7 %) | 93,9 s (−10,0 %) | 48,7 / 48,4 / 47,2 dB |
+| quality | 77,6 s | 72,4 s (−6,7 %) | 69,8 s (−10,1 %) | 36,8 / 37,0 / 35,7 dB |
+| speed (`v7_w8a8`) | 59,9 s | 54,9 s (−8,4 %) | 53,4 s (−10,9 %) | 27,8 / 31,3 / 29,8 dB |
+| superspeed (`v7_voll`) | 56,2 s | 52,1 s (−7,4 %) | 50,8 s (−9,6 %) | 27,4 / 30,4 / 29,2 dB |
+
+Die Stufen treffen ihr gekürztes Gold so gut wie heute ihr 512-Gold (int8 sogar 2–3,5 dB näher, bei 2 Motiven nur
+ein Hinweis). Die Quantisierung verträgt die Kürzung also; der Abstand zum heutigen Bild (256: 14–22 dB, 128:
+13–17 dB) ist allein der Modelleffekt und in allen Stufen gleich. Im Bild (`bogen_stufen_fischer.png`,
+`bogen_stufen_ramen.png`; Zeilen 512 / 256 / 128, Spalten Gold, hd, quality, speed, superspeed): 256 sauber, Ramen
+fast wie 512, Fischer anderes Licht und anderer Hintergrund; 128 sauber, aber deutlicher anders (Ramen ohne die
+Frühlingszwiebeln, blassere Brühe).
+
 Ergebnis: Die Pad-Zustände des Encoders wirken im DiT mit ihrem Inhalt (Nullen statt Pads sind so schlecht wie
 Weglassen), vermutlich als Register bzw. Attention-Senke. Mit ≥ 128 Positionen bleibt die Bildqualität, das Bild
 ändert sich aber wie bei einem anderen Seed (13–22 dB). Für reproduzierbare Bilder gegenüber heute taugt das nicht;
-die echte Länge ist unbrauchbar. Gemessen nur Gold; Stufen und Training nicht weiter verfolgt.
+die echte Länge ist unbrauchbar. Training nicht verfolgt.
 
 Quelle: `api\worker.py` (`text_kurz`, `text_null`), `api\test_referenz.py` (`FT_TEXT_KURZ`, `FT_TEXT_NULL`,
 `FT_SQG_MOTIVE`, `FT_VARIANTE`), `api\test_text_kurz_auswerten.py` (`FT_SUFFIX`); Bilder und Bögen in

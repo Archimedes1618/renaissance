@@ -91,6 +91,14 @@ def main():
                       f"{len(diff)}; grob Diff {statistics.median(dgrob):+5.2f} [{kg[0]:+.2f}; {kg[1]:+.2f}]; kurz<->voll "
                       f"{statistics.median(w['kurz_voll'] for w in liste):5.1f} dB"
                       + (f"; zu gold_kurz {statistics.median(gk):5.1f} dB" if gk else ""))
+        # Quantisierungsabstand je Stufe zum eigenen Gold: (Stufe N <-> Gold N) - (Stufe 512 <-> Gold 512), gepaart
+        eigen = [w["goldkurz"] - w["gold_voll"] for w in liste if "goldkurz" in w]
+        if eigen:
+            ke = ki(eigen)
+            zeilen.append(f"  {'':10s} zum eigenen Gold: {SUFFIX} {statistics.median(gk):5.1f} dB gegen 512 "
+                          f"{statistics.median(w['gold_voll'] for w in liste if 'goldkurz' in w):5.1f} dB, Diff Median "
+                          f"{statistics.median(eigen):+5.2f} [{ke[0]:+.2f}; {ke[1]:+.2f}], besser "
+                          f"{sum(d > 0 for d in eigen)}/{len(eigen)}")
     text = "\n".join(zeilen)
     print(text)
     endung = (f"_{SUFFIX}" if SUFFIX != "kurz" else "") + (f"_{groesse}" if groesse else "")
