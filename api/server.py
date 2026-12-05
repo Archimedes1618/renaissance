@@ -99,6 +99,7 @@ ID_MUSTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,150}$")
 VAE_MODI = ("fp16", "fp32", "alt")  # wie api\vae_schnell.py MODI (der Server laedt kein torch)
 FLASH_MODI = ("v6", "v7")  # Attention-Kernel je Aufruf (scripts\flash_gfx906.py waehle)
 TEXT_KURZ_MODI = (256, 128)  # Text-Positionen je Aufruf ("text_kurz"), 0 = aus (512); api\worker.py text_maske
+REF_CACHE_MODI = (2, 4)  # Referenz-Token nur jeden N-ten Schritt voll rechnen ("ref_cache"), 0 = aus; api\worker.py
 TURBO_STUFEN = ("hd", "quality", "speed", "superspeed")  # wie api\worker.py STUFEN, nach Qualitaet geordnet
 TURBO_STUFEN_ALIAS = {"hd": "hd", "quality": "quality", "qualitaet": "quality", "qualität": "quality",
                       "speed": "speed", "superspeed": "superspeed", "super": "superspeed"}
@@ -358,6 +359,21 @@ def baue_tasks(body, job_id):
             raise HTTPException(400, "text_kurz: 0 (aus), 256 oder 128") from None
         if text_kurz not in TEXT_KURZ_MODI:
             raise HTTPException(400, "text_kurz: 0 (aus), 256 oder 128")
+    # Referenz-K/V-Cache (seit 05.12.2026, Performance-Stellschraube, MESSWERTE.md 4.11): mit Referenzbild rechnet der
+    # DiT die Referenz-Token nur jeden 2. bzw. 4. Schritt voll, dazwischen nur deren K/V aus dem letzten vollen Schritt.
+    # Aktions-Sheet 1024 px: Entrauschen ~-20 % (2) bzw. ~-32 % (4); die Figur bleibt kaum unterscheidbar, der
+    # Hintergrund verschiebt sich leicht in der Farbe. Ohne Referenzbild wirkungslos. Standard aus (defaults.ref_cache).
+    ref_cache = body.get("ref_cache")
+    ref_cache = d.get("ref_cache", 0) if ref_cache is None else ref_cache
+    if ref_cache in (None, False, "", 0, 1) or str(ref_cache).strip().lower() in ("0", "1", "aus", "off", "false"):
+        ref_cache = 0
+    else:
+        try:
+            ref_cache = int(ref_cache)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "ref_cache: 0 (aus), 2 oder 4") from None
+        if ref_cache not in REF_CACHE_MODI:
+            raise HTTPException(400, "ref_cache: 0 (aus), 2 oder 4")
     # Attention-Kernel (seit 01.12.2026, scripts\flash_gfx906.py): "v7" ist ~1,25x schneller (Turbo-Kernel ~1,3x),
     # das Entrauschen 4-14 % kuerzer; Bilder gleiche Komposition, Details weichen ab. Standard: flash_avanti128 ("v6").
     # DiT je Aufruf (seit 01.12.2026): "klein-base-4b" (Standard) oder "klein-4b" (distilled, ohne CFG, schneller;
@@ -407,6 +423,8 @@ def baue_tasks(body, job_id):
             params["turbo"] = turbo  # True (Q·K int8), "w8a8" (Linear int8), "voll" (beides) oder eine Stufe
         if text_kurz:
             params["text_kurz"] = text_kurz  # 256 oder 128 Text-Positionen statt 512
+        if ref_cache and refs:
+            params["ref_cache"] = ref_cache  # Referenz-Token jeden 2./4. Schritt voll (nur mit Referenzbild)
         schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
                        "precision": CFG["precision"], "model": CFG["model"]["dit"]}
         key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
@@ -854,6 +872,9 @@ async def status():
         # optional je Aufruf: "text_kurz": 256 | 128 (Performance-Stellschraube, anderes Bild; MESSWERTE.md 4.9)
         "text_kurz_modes": [0, *TEXT_KURZ_MODI],
         "default_text_kurz": int(CFG["defaults"].get("text_kurz", 0) or 0),
+        # optional je Aufruf: "ref_cache": 2 | 4 (nur mit Referenzbild; Performance-Stellschraube; MESSWERTE.md 4.11)
+        "ref_cache_modes": [0, *REF_CACHE_MODI],
+        "default_ref_cache": int(CFG["defaults"].get("ref_cache", 0) or 0),
         "default_vae": CFG["defaults"].get("vae", "fp16"),
         "default_steps": CFG["defaults"]["steps"],
         "default_guidance": CFG["defaults"]["guidance"],

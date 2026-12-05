@@ -50,6 +50,13 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   (wie `qk_rope`), −2 % speed/superspeed, −1 % hd. **Alle vier zusammen**, Bild 1024 px: hd −5,5 %, quality −7,8 %,
   speed −10,6 %, superspeed −10,8 %; gegen Gold in quality und int8 neutral, hd ~−1 dB (bei 47 dB, unsichtbar).
   Für Nähe zu früheren Bildern: `qk_rope` und `ln_mod` abschaltbar, `gate_res`/`swiglu` sind bitgleich.
+- *Ansatz 9* (05.12.2026, Referenz-K/V-Cache, `flux2_models.FtRefCache`): Durchlauf aus dem Cache −40 % (hd) bzw.
+  −46 % (int8). Bilder (4 Aktions-Sheets gegen Gold, Figur getrennt vom Hintergrund gemessen): N=20 (nur Schritt 0)
+  zerstört die Figur; N=2 −20 bis −23 % Entrauschen, int8-Stufen auf der Figur −0,7 bis −1,4 dB, hd −11 dB (dann
+  etwa quality-Niveau); N=4 −31 bis −35 %, −3 bis −4 dB (hd −15). Nicht pixelgleich, nach Archis Sicht kaum
+  wahrnehmbar. **Als Option eingebaut** (Archi, 05.12.2026): `"ref_cache": 2 | 4` je Auftrag (nur mit
+  Referenzbild), Standard aus, GUI „Referenz-Cache“, in `api/README.md` unter „Performance-Stellschrauben“.
+  Details MESSWERTE 4.11.
 - *Trainingspunkt 8b* (05.12.2026, 512 px mixed, 30 Schritte, je zweimal): ohne Gradient Checkpointing
   **2,32 statt 3,38 s/Schritt (−31 %)**, VRAM-Spitze 27,9 statt 16,3 GB (von 32 GB). Loss-Verlauf und gelernte LoRA
   **bitgleich** (Checkpointing rechnet nur neu, ändert nichts). **Seit 05.12.2026 Standard** (Archi): `train_pipeline_test.ps1

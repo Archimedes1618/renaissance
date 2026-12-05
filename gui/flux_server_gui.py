@@ -1122,6 +1122,11 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.test_text.addItem("256: ~7 % schneller, anderes Bild (wie anderer Seed)", 256)
         self.test_text.addItem("128: ~10 % schneller, deutlicher anderes Bild", 128)
         f.addRow("Text", self.test_text)
+        self.test_refcache = QtWidgets.QComboBox()  # ref_cache (05.12.2026, MESSWERTE.md 4.11), nur mit Referenzbild
+        self.test_refcache.addItem("Referenz jeden Schritt (Standard)", None)
+        self.test_refcache.addItem("Referenz jeden 2. Schritt: ~20 % schneller, kaum sichtbar anders", 2)
+        self.test_refcache.addItem("Referenz jeden 4. Schritt: ~32 % schneller, Hintergrund etwas heller", 4)
+        f.addRow("Referenz-Cache", self.test_refcache)
         self.test_modell = QtWidgets.QComboBox()
         self.test_modell.addItem("Base (Standard, mit CFG)", None)
         self.test_modell.addItem("Distilled klein-4B (ohne CFG, üblich 4–8 Schritte; Wechsel lädt ~30–60 s)", "klein-4b")
@@ -1174,6 +1179,8 @@ class Hauptfenster(QtWidgets.QMainWindow):
             body["flash"] = self.test_flash.currentData()
         if self.test_text.currentData() is not None:
             body["text_kurz"] = self.test_text.currentData()
+        if self.test_refcache.currentData() is not None:
+            body["ref_cache"] = self.test_refcache.currentData()
         if self.test_modell.currentData() is not None:
             body["model"] = self.test_modell.currentData()
         if self.test_lora.currentIndex() > 0:

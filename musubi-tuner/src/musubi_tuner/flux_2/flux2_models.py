@@ -90,6 +90,46 @@ def _ft_attention_fertig(q: Tensor, k: Tensor, v: Tensor, attn_params) -> Tensor
     """attention() ohne RoPE: q, k schon normiert und gedreht, alle [B, H, L, D]."""
     return unified_attention([q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)], attn_params=attn_params)
 
+
+# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 9): K/V-Cache der Referenz-Token. Die Referenz-Token
+# stehen am Ende des Bildstroms (Doppelbloecke: [txt | x | ref], Einzelbloecke ebenso). FT_REF (vom API-Worker je
+# Modellaufruf gesetzt, sonst None): modus "fuellen" = normaler Durchlauf, K/V (nach QK-Norm und RoPE) der letzten R
+# Token je Block merken; modus "nutzen" = der Aufruf bekommt x ohne Referenz-Token, jeder Block haengt die gemerkten
+# K/V an (Queries nur fuer Text und Bild). Naeherung: die Referenz-K/V haengen ueber Modulation und Attention vom
+# Schritt ab.
+class FtRefCache:
+    def __init__(self, r: int):
+        self.r = r  # Anzahl Referenz-Token
+        self.kv = {}
+        self.modus = None
+        self.slot = None
+        self.i = 0
+
+    def start(self, modus, slot):
+        self.modus, self.slot, self.i = modus, slot, 0
+
+    def ende(self):
+        self.modus = None
+
+    def kv_anhaengen(self, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
+        schl = (self.slot, self.i)
+        self.i += 1
+        if self.modus == "fuellen":
+            self.kv[schl] = (k[:, :, -self.r:].clone(), v[:, :, -self.r:].clone())
+            return k, v
+        kr, vr = self.kv[schl]
+        return torch.cat((k, kr.to(k.dtype)), 2), torch.cat((v, vr.to(v.dtype)), 2)
+
+    def bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for kv in self.kv.values() for t in kv)
+
+
+FT_REF = None
+
+
+def _ft_ref_aktiv() -> bool:
+    return FT_REF is not None and FT_REF.modus is not None and not torch.is_grad_enabled()
+
 # import logging
 # logger = logging.getLogger(__name__)
 # logging.basicConfig(level=logging.INFO)
@@ -827,6 +867,16 @@ class SingleStreamBlock(nn.Module):
             FT_QK_ROPE(qkv[0], H, self.norm, pe[0, 0], q[0], k[0])
             v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=H)[2]
             del qkv
+            if _ft_ref_aktiv():
+                k, v = FT_REF.kv_anhaengen(k, v)
+            attn = _ft_attention_fertig(q, k, v, attn_params)
+            del q, k, v, pe
+        elif _ft_ref_aktiv():  # lokale Erweiterung: Referenz-K/V-Cache (PyTorch-Weg)
+            q, k, v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+            del qkv
+            q, k = self.norm(q, k, v)
+            q, k = apply_rope(q, k, pe)
+            k, v = FT_REF.kv_anhaengen(k, v)
             attn = _ft_attention_fertig(q, k, v, attn_params)
             del q, k, v, pe
         else:
@@ -927,6 +977,23 @@ class DoubleStreamBlock(nn.Module):
             FT_QK_ROPE(txt_qkv[0], H, self.txt_attn.norm, pe_ctx[0, 0], q[0], k[0], v[0], 0)
             FT_QK_ROPE(img_qkv[0], H, self.img_attn.norm, pe[0, 0], q[0], k[0], v[0], txt_len)
             del img_qkv, txt_qkv, pe_ctx, pe
+            if _ft_ref_aktiv():
+                k, v = FT_REF.kv_anhaengen(k, v)
+            attn = _ft_attention_fertig(q, k, v, attn_params)
+            del q, k, v
+        elif _ft_ref_aktiv():  # lokale Erweiterung: Referenz-K/V-Cache (PyTorch-Weg)
+            img_q, img_k, img_v = rearrange(img_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+            del img_qkv
+            img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+            txt_q, txt_k, txt_v = rearrange(txt_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+            del txt_qkv
+            txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
+            txt_len = txt_q.shape[2]
+            q, k = apply_rope(torch.cat((txt_q, img_q), dim=2), torch.cat((txt_k, img_k), dim=2),
+                              torch.cat((pe_ctx, pe), dim=2))
+            v = torch.cat((txt_v, img_v), dim=2)
+            del txt_q, img_q, txt_k, img_k, txt_v, img_v, pe_ctx, pe
+            k, v = FT_REF.kv_anhaengen(k, v)
             attn = _ft_attention_fertig(q, k, v, attn_params)
             del q, k, v
         else:

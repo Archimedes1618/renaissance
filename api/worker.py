@@ -80,6 +80,10 @@ TEXT_KURZ = int(os.environ.get("FT_TEXT_KURZ") or 0)  # 0 = aus, 1 = nur echte T
 # Gegenprobe (nur Messung, spart keine Zeit): 512 Positionen behalten, die Pad-Zustaende aber auf 0 setzen
 # (Auftrag "text_null" bzw. FT_TEXT_NULL=1). Zeigt, ob die Pad-Token mit ihrem Inhalt wirken oder nur als Plaetze.
 TEXT_NULL = os.environ.get("FT_TEXT_NULL") == "1"
+# Referenz-K/V-Cache (05.12.2026, Plan Ansatz 9, flux2_models.FtRefCache): Referenz-Token nur alle N Schritte voll
+# rechnen (Schritt 0, N, 2N, ...), dazwischen nur deren K/V aus dem letzten vollen Schritt. Naeherung, anderes Bild.
+# Je Auftrag "ref_cache": N (0 = aus); FT_REF_CACHE nur fuer Tests. Wie text_kurz keine Worker-Config (Cache-Schluessel).
+REF_CACHE = int(os.environ.get("FT_REF_CACHE") or 0)
 
 
 # QK-Norm + RoPE (+ q/k/v-Verkettung im Doppelblock) als ein Kernel (05.12.2026, Plan Ansatz 7, scripts\qk_rope.py):
@@ -731,29 +735,50 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     # Entrauschen: identisch zu flux2_utils.denoise_cfg / denoise, mit Fortschritt und Abbruch je Schritt
     t0 = time.time()
     n = len(zeitplan) - 1
-    for i, (t_curr, t_prev) in enumerate(zip(zeitplan[:-1], zeitplan[1:])):
-        if fp16_schritte and i == fp16_schritte:
-            flash_gfx906.TURBO = basis is True or basis == "voll"
-            w8a8.AKTIV = basis in ("w8a8", "voll")
-        t_vec =torch.full((x.shape[0],), t_curr, dtype=x.dtype, device=x.device)
-        x_in, x_in_ids = x, x_ids
-        if ref_tokens is not None:
-            x_in = torch.cat((x, ref_tokens), dim=1)
-            x_in_ids = torch.cat((x_ids, ref_ids), dim=1)
-        with torch.no_grad(), flux2_utils._ft_autocast(x):
-            if info.guidance_distilled:
-                gvec = torch.full((x.shape[0],), t["guidance"], device=x.device, dtype=x.dtype)
-                pred = modell(x=x_in, x_ids=x_in_ids, timesteps=t_vec, ctx=ctx, ctx_ids=ctx_ids, guidance=gvec)
-                pred = pred[:, : x.shape[1]]
-            else:
-                p_c = modell(x=x_in, x_ids=x_in_ids, timesteps=t_vec, ctx=ctx, ctx_ids=ctx_ids, guidance=None)
-                p_u = modell(x=x_in, x_ids=x_in_ids, timesteps=t_vec, ctx=ctx_null, ctx_ids=ctx_null_ids, guidance=None)
-                p_c, p_u = p_c[:, : x.shape[1]], p_u[:, : x.shape[1]]
-                pred = p_u + t["guidance"] * (p_c - p_u)
-        x = x + (t_prev - t_curr) * pred
-        torch.cuda.synchronize(device)  # unter ZLUDA laeuft Python sonst allen Schritten voraus (Fortschritt/Abbruch)
-        fortschritt(i + 1, n, "denoise")
-    torch.cuda.synchronize(device)
+    ref_n = int(t.get("ref_cache", REF_CACHE) or 0) if ref_tokens is not None else 0
+    ref_ab = int(t.get("ref_cache_ab") or 0)  # Schritte davor immer voll (Cache erst ab diesem Schritt nutzen)
+    rc = flux2_models.FtRefCache(ref_tokens.shape[1]) if ref_n > 0 else None
+
+    def dit(x_in_, x_in_ids_, t_vec_, ctx_, ctx_ids_, g_, slot, modus):
+        if rc is not None:
+            rc.start(modus, slot)
+        try:
+            return modell(x=x_in_, x_ids=x_in_ids_, timesteps=t_vec_, ctx=ctx_, ctx_ids=ctx_ids_, guidance=g_)
+        finally:
+            if rc is not None:
+                rc.ende()
+
+    flux2_models.FT_REF = rc
+    try:
+        for i, (t_curr, t_prev) in enumerate(zip(zeitplan[:-1], zeitplan[1:])):
+            if fp16_schritte and i == fp16_schritte:
+                flash_gfx906.TURBO = basis is True or basis == "voll"
+                w8a8.AKTIV = basis in ("w8a8", "voll")
+            t_vec = torch.full((x.shape[0],), t_curr, dtype=x.dtype, device=x.device)
+            x_in, x_in_ids = x, x_ids
+            modus = None if rc is None else ("fuellen" if i < ref_ab or (i - ref_ab) % ref_n == 0 else "nutzen")
+            if ref_tokens is not None and modus != "nutzen":
+                x_in = torch.cat((x, ref_tokens), dim=1)
+                x_in_ids = torch.cat((x_ids, ref_ids), dim=1)
+            with torch.no_grad(), flux2_utils._ft_autocast(x):
+                if info.guidance_distilled:
+                    gvec = torch.full((x.shape[0],), t["guidance"], device=x.device, dtype=x.dtype)
+                    pred = dit(x_in, x_in_ids, t_vec, ctx, ctx_ids, gvec, "c", modus)
+                    pred = pred[:, : x.shape[1]]
+                else:
+                    p_c = dit(x_in, x_in_ids, t_vec, ctx, ctx_ids, None, "c", modus)
+                    p_u = dit(x_in, x_in_ids, t_vec, ctx_null, ctx_null_ids, None, "u", modus)
+                    p_c, p_u = p_c[:, : x.shape[1]], p_u[:, : x.shape[1]]
+                    pred = p_u + t["guidance"] * (p_c - p_u)
+            x = x + (t_prev - t_curr) * pred
+            torch.cuda.synchronize(device)  # unter ZLUDA laeuft Python sonst allen Schritten voraus (Fortschritt/Abbruch)
+            fortschritt(i + 1, n, "denoise")
+        torch.cuda.synchronize(device)
+    finally:
+        flux2_models.FT_REF = None
+    if rc is not None:
+        zeiten["ref_cache"] = [ref_n, ref_ab, round(rc.bytes() / 2**30, 2)]  # Intervall, ab Schritt, Cache in GiB
+        rc.kv.clear()  # vor dem VAE-Decode freigeben (~2,5 GB beim Aktions-Sheet)
     zeiten["denoise_s"] = round(time.time() - t0, 2)
 
     t0 = time.time()

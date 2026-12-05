@@ -161,6 +161,31 @@ def lora_aufloesen(lid):
     raise SystemExit(f"LoRA {lid} nicht gefunden")
 
 
+def aktion_auftraege(n=None):
+    """Aktions-Sheets (1024 px, ein Referenzbild) aus state.json: je Referenzbild der juengste fertige Auftrag mit
+    vorhandener LoRA, die n (FT_AKT_N, Standard 4) haeufigsten Referenzbilder. Liefert [(motiv, Parameter)]."""
+    n = n or int(os.environ.get("FT_AKT_N", "4"))
+    with open(os.path.join(CONF, "state.json"), encoding="utf-8") as f:
+        aufgaben = list(json.load(f)["tasks"].values())
+    je_ref = OrderedDict()
+    for t in aufgaben:
+        p = t["params"]
+        if (t.get("status") == "done" and len(t.get("ref_paths") or []) == 1 and p.get("width") == 1024
+                and p.get("height") == 1024 and all(os.path.exists(r) for r in t["ref_paths"])
+                and all(os.path.exists(l["path"]) for l in t.get("lora_resolved") or [])):
+            je_ref.setdefault(os.path.basename(t["ref_paths"][0])[:6], []).append(t)
+    wahl = sorted(je_ref.items(), key=lambda kv: -len(kv[1]))[:n]
+    aus = []
+    for ref, liste in sorted(wahl):
+        t = liste[-1]
+        p = t["params"]
+        aus.append((ref, {"prompt": p["prompt"], "negative_prompt": p.get("negative_prompt", ""), "seed": int(p["seed"]),
+                          "width": 1024, "height": 1024, "steps": int(p["steps"]), "guidance": float(p["guidance"]),
+                          "lora": "", "loras_fest": t.get("lora_resolved") or [], "ref_images": t["ref_paths"],
+                          "task_id": t["task_id"]}))
+    return aus
+
+
 def auftraege():
     """(satz, name, stufe, task-Parameter) in Rechenreihenfolge."""
     saetze = [s.strip() for s in os.environ.get("FT_SAETZE", "historie,pruef,speicher,reihe").split(",") if s.strip()]
@@ -237,6 +262,22 @@ def auftraege():
             p = {"prompt": VORLAGE.format(FIGUREN["zauberer"]), "negative_prompt": "", "seed": 11, "width": 2048,
                  "height": 2048, "steps": 2, "guidance": 5.0, "lora": ENDSTAND}
             liste += [("speicher", "zauberer_2048", s, p) for s in wahl]
+        elif satz == "aktion":
+            # 05.12.2026, Plan Ansatz 9: Aktions-Sheets mit Referenzbild aus state.json, Referenz-K/V-Cache mit den
+            # Intervallen FT_RC (Komma-Liste, 0 = aus; Gold nur ohne Cache), Stufen FT_AKT_STUFEN
+            # Eintrag "N" oder "N@S": Intervall N, Cache erst ab Schritt S (davor voll)
+            rcs = [x.strip() for x in os.environ.get("FT_RC", "0,4,20").split(",") if x.strip()]
+            nur_motive = [x.strip() for x in os.environ.get("FT_AKT_MOTIVE", "").split(",") if x.strip()]
+            akt_stufen = [s.strip() for s in os.environ.get("FT_AKT_STUFEN", ",".join(STUFEN_SERVER)).split(",") if s.strip()]
+            k_teil, n_teil = (int(x) for x in os.environ.get("FT_TEIL", "0/1").split("/"))
+            for i, (motiv, p) in enumerate(aktion_auftraege()):
+                if i % n_teil != k_teil or (nur_motive and motiv not in nur_motive):
+                    continue
+                for rc in (["0"] if GOLD else rcs):
+                    n_rc, _, ab = rc.partition("@")
+                    name = f"akt_{motiv}" + (f"_rc{n_rc}" if int(n_rc) else "") + (f"_ab{ab}" if ab else "")
+                    liste += [(satz, name, s, dict(p, ref_cache=int(n_rc), ref_cache_ab=int(ab or 0)))
+                              for s in (["gold"] if GOLD else akt_stufen)]
         elif satz == "reihe":
             for g in GROESSEN:
                 for figur, text in FIGUREN.items():
@@ -315,10 +356,14 @@ def main():
             vae = "fp16"
         t = {"task_id": f"{name}_{stufe}", "prompt": p["prompt"], "negative_prompt": p["negative_prompt"],
              "seed": p["seed"], "width": p["width"], "height": p["height"], "steps": p["steps"],
-             "guidance": p["guidance"], "loras": loras[p["lora"]], "ref_images": [], "vae": vae, "flash": flash,
+             "guidance": p["guidance"], "loras": p.get("loras_fest") or loras[p["lora"]],
+             "ref_images": p.get("ref_images", []), "vae": vae, "flash": flash,
              "out_path": ziel, "meta": {"test": "referenz", "satz": satz, "stufe": stufe}}
         if turbo:
             t["turbo"] = turbo
+        if p.get("ref_cache"):
+            t["ref_cache"] = p["ref_cache"]
+            t["ref_cache_ab"] = p.get("ref_cache_ab", 0)
         gc.collect()
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()

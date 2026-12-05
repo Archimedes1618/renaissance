@@ -683,6 +683,40 @@ Quelle: `api\test_rest_profil.py`, `api\test_gate_res.py` (`FT_SCHALTER=gate_res
 `api\test_hook_auswerten.py` (`FT_ORDNER=qk_rope`); Ergebnisse in `api\test_output\rest_profil\`,
 `api\test_output\qk_rope\`.
 
+### 4.11 Referenz-K/V-Cache: Referenz-Token nur jeden N-ten Schritt (05.12.2026, Plan Ansatz 9)
+
+Aktions-Sheet 1024 px = 4096 Bild-, 4096 Referenz- und 512 Text-Token. Die Referenz-Token laufen sonst in jedem
+Schritt und beiden CFG-Durchläufen durch alle 25 Blöcke. Mit `ref_cache` N rechnet der DiT sie nur in Schritt 0, N,
+2N, … voll und merkt sich je Block K und V (nach QK-Norm und RoPE, getrennt für Prompt und Negativ-Prompt, 1,17 GiB
+je Durchlauf, zusammen 2,3 GiB); dazwischen bekommen nur Bild und Text Queries und hängen die gemerkten K/V an.
+Näherung: Die Referenz-K/V hängen über die Modulation (t) und die Attention auf das Bild vom Schritt ab.
+
+Durchlauf (`api\test_ref_cache.py`, 1024 px + Referenz): voll 4752 → aus dem Cache 2838 ms (hd, −40 %), speed
+3196 → 1721 ms (−46 %), superspeed 2863 → 1557 ms (−46 %). Der Füll-Durchlauf ist bitgleich zum normalen; bei
+gleichen K/V weicht der Cache-Durchlauf nur in der Rundung ab (hd rel. 1,4·10⁻³; int8 ~8 %, Kippeffekt).
+
+Bilder: 4 Aktions-Sheets aus `state.json` (vier Referenzfiguren, Actionsheet-LoRA, Seed 11, 20 Schritte) gegen Gold
+(fp32). Die Sheets sind zu ~90 % einfarbiger Magenta-Hintergrund, dessen Farbe der Cache leicht verschiebt (heller,
+blauer); der Rauschabstand des ganzen Bildes misst daher vor allem den Hintergrund. Getrennt gemessen: **Figur** =
+Pixel, die im Gold-Bild > 60 vom Hintergrund abweichen (+3 Pixel Rand, ~9–10 % des Bildes).
+
+| Stufe | Entrauschen ohne / N=2 / N=4 / N=20 | Figur zu Gold ohne Cache | N=2: Figur (Diff [KI]) | N=4: Figur (Diff [KI]) | N=20: Figur |
+|---|---|---|---|---|---|
+| hd | 195 / 156 (−20 %) / 136 (−31 %) / 120 s (−39 %) | 31,3 dB | 20,2 (−11,1 [−14,1; −7,3]) | 16,3 (−15,3 [−19,2; −10,5]) | 9,4 |
+| quality | 157 / 123 (−22 %) / 106 (−33 %) / 93 s (−41 %) | 20,1 dB | 18,3 (−1,4 [−2,0; −0,9]) | 15,8 (−4,2 [−4,8; −3,5]) | 9,4 |
+| speed | 131 / 101 (−23 %) / 86 (−35 %) / 74 s (−44 %) | 18,9 dB | 19,0 (+0,2 [−2,2; +0,5]) | 15,9 (−3,0 [−4,2; −2,6]) | 9,4 |
+| superspeed | 119 / 92 (−22 %) / 78 (−34 %) / 67 s (−43 %) | 18,8 dB | 18,3 (−0,7 [−1,0; −0,3]) | 16,0 (−2,9 [−3,9; −2,4]) | 9,5 |
+
+N=20 (nur Schritt 0 voll; 2 Motive) zerstört die Figur: dunkler, grünstichig, Hintergrund deutlich heller. N=2 und
+N=4 sind nicht pixelgleich, aber nach Archis Sicht kaum wahrnehmbar (gleiche Figur, Pose und Farben; einzelne Details
+wie die Stabhaltung können kippen, wie bei den int8-Stufen). hd landet mit N=2 etwa auf dem Niveau von quality ohne
+Cache, mit N=4 knapp unter superspeed. Cache erst ab Schritt 10 (ein Motiv): hd N=2 23,6 dB bei nur −10 %, also kein
+besserer Tausch als N=2 von Anfang an. **Als Option eingebaut** (`ref_cache` 2 | 4 je Auftrag, Standard aus).
+
+Quelle: `api\test_ref_cache.py` (Durchlauf), `api\test_referenz.py` (`FT_SAETZE=aktion`, `FT_RC`, `FT_AKT_MOTIVE`,
+`FT_AUS=test_output\ref_cache`), `api\test_ref_cache_auswerten.py`; Ergebnisse in `api\test_output\ref_cache\`
+(`pruefung.txt`, `ergebnis.txt`, `figuren_*.png`).
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).

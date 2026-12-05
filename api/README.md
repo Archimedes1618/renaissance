@@ -63,6 +63,7 @@ C:\flux-train\api\start_api.ps1
 | `swiglu` | SwiGLU + Verkettung + int8-Quant vor `linear2`/`mlp[2]` als ein Kernel (`scripts\gate_res.py`, fehlt/`true` = an seit 05.12.2026, braucht `gate_res`): bitgleich, ~−2,5 % speed/superspeed, ~−0,6 % hd bei 1024 px. `false` = PyTorch-Weg |
 | `ln_mod` | LayerNorm + Modulation + int8-Quant (bzw. fp16-Wandlung) vor `linear1`/`qkv`/`mlp[0]` als ein Kernel (`scripts\ln_mod.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): je Durchlauf ~−2 % speed/superspeed, ~−1 % hd bei 1024 px. **Nicht bitgleich** (wie `qk_rope`; Mittelwert/Varianz in anderer Reihenfolge als PyTorchs Welford): hd 54 dB zum alten Bild, gegen Gold in den int8-Stufen und quality neutral, hd ~−1 dB (bei 47 dB Abstand, unsichtbar). `false` = PyTorch-Weg |
 | `defaults.text_kurz` | Standard für den Auftragsparameter `text_kurz` (fehlt = 0 = aus; erlaubt 256 oder 128, siehe unten) |
+| `defaults.ref_cache` | Standard für den Auftragsparameter `ref_cache` (fehlt = 0 = aus; erlaubt 2 oder 4, siehe unten) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
 Nach Änderungen den Server neu starten.
@@ -199,6 +200,23 @@ Body von `generate`:
   und sind deshalb nicht wählbar (MESSWERTE.md 4.9). Steht im Cache-Schlüssel, in den Metadaten (`text_kurz`,
   `timings.text_token`) und in `status.text_kurz_modes`.
 
+- `ref_cache` (optional, seit 05.12.2026, Standard aus `defaults.ref_cache`, ab Werk `0` = aus; wirkt nur mit
+  Referenzbild): Performance-Stellschraube. Die Referenz-Token (bei 1024 px so viele wie das Bild selbst) laufen
+  sonst in jedem Schritt durch alle Blöcke. `2` bzw. `4` rechnet sie nur jeden 2. bzw. 4. Schritt voll; dazwischen
+  nutzt der DiT ihre K/V aus dem letzten vollen Schritt und rechnet nur Bild und Text. Braucht ~2,3 GiB mehr
+  Grafikspeicher (Aktions-Sheet 1024 px).
+
+  | `ref_cache` | Entrauschen Aktions-Sheet 1024 px (hd / quality / speed / superspeed) | Bild |
+  |---|---|---|
+  | `0` | 195 / 157 / 131 / 119 s | heute |
+  | `2` | −20 / −22 / −23 / −22 % | kaum sichtbar anders; Figur in den int8-Stufen −0,7 bis −1,4 dB zu Gold, hd ~quality-Niveau |
+  | `4` | −31 / −33 / −35 / −34 % | kaum sichtbar anders, Hintergrund etwas heller; Figur −3 bis −4 dB, hd knapp unter superspeed |
+
+  Nicht pixelgleich: Einzelne Details (z. B. die Haltung eines Stabs) können kippen wie bei den int8-Stufen, Figur,
+  Pose und Farben bleiben. Nur Schritt 0 voll (Intervall 20) zerstört die Figur und ist nicht wählbar
+  (MESSWERTE.md 4.11). Steht im Cache-Schlüssel, in den Metadaten (`ref_cache`, `timings.ref_cache` = Intervall,
+  ab Schritt, Cache-Größe in GiB) und in `status.ref_cache_modes`.
+
 - **Reproduzierbarkeit (seit 01.12.2026):** rocBLAS darf standardmäßig GEMM-Kernel mit atomarer Teilsummen-Addition
   wählen. Für die Shift-Faltung (kleines K, sehr großes N) tat es das: Kodieren und Dekodieren schwankten von Lauf
   zu Lauf um ~2e-6, beim Aktions-Sheet mit Referenzbild wurden daraus ~40 dB Unterschied zwischen zwei identischen
@@ -305,6 +323,7 @@ Was je Auftrag oder in der Config Zeit spart und was es am Bild ändert. Zeiten:
 | `swiglu` (SwiGLU + cat + int8-Quant in einem Kernel) | Config (Standard) | ~−2,5 % speed/superspeed, ~−0,6 % hd (1024 px) | bitgleich |
 | `ln_mod` (LayerNorm + Modulation + Quant in einem Kernel) | Config (Standard) | ~−2 % speed/superspeed, ~−1 % hd (1024 px); 2048 px ~−1 % | **nicht bitgleich** (wie `qk_rope`): hd pixelnah, gegen Gold neutral bzw. hd ~−1 dB; zurückdrehbar mit `"ln_mod": false` |
 | `text_kurz` = `256` / `128` | Auftrag oder `defaults.text_kurz` | −6 bis −8 % bzw. ~−10 % in allen Stufen | **anderes Bild** (14–22 bzw. 13–17 dB zu heute), sauber |
+| `ref_cache` = `2` / `4` (nur mit Referenzbild) | Auftrag oder `defaults.ref_cache` | Aktions-Sheet −20 bis −23 % bzw. −31 bis −35 % in allen Stufen | **nicht pixelgleich**, kaum sichtbar: Figur in int8 −1 bzw. −3 bis −4 dB zu Gold, hd fällt auf int8-Niveau; Hintergrund etwas heller |
 | `vae` = `"fp16"` | Auftrag (Standard) | Decode 2,4× schneller, 2048 px ohne Kacheln | 72–75 dB zu fp32 |
 | `model` = `"klein-4b"` | Auftrag | ein Durchlauf je Schritt, 4–8 Schritte statt 20 | anderes Modell (distilled) |
 
@@ -312,7 +331,7 @@ Für maximale Nähe zu früheren Bildern bzw. zum PyTorch-Weg lassen sich die be
 abschalten (`"qk_rope": false`, `"ln_mod": false`); `gate_res` und `swiglu` ändern kein Bit.
 
 Die Stellschrauben lassen sich kombinieren; `text_kurz` wirkt zusätzlich zu jeder Turbo-Stufe (gemessen mit allen
-vier Stufen, MESSWERTE.md 4.9).
+vier Stufen, MESSWERTE.md 4.9), ebenso `ref_cache` (MESSWERTE.md 4.11; zusammen mit `text_kurz` nicht gemessen).
 
 ## Messwerte (MI50, mixed, Flash-Attention, 20 Schritte, Guidance 5)
 
