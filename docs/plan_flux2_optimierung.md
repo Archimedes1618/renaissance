@@ -28,6 +28,10 @@ eingebettete Bilder. Abgeglichen mit `api\worker.py`, `api\lora_formate.py`, `sc
   −0,5 dB gegen Gold [−0,93; −0,04], also klein, aber belegt; Ursache nicht die Gewichtsquantisierung (MESSWERTE 4.8).
   **`"merge"` ist seit 05.12.2026 Standard in diesem Branch** (Archi). Die Server-Auftragswahl bevorzugt im
   Merge-Betrieb Aufträge mit genau den gemergten LoRAs. Mischform (merge für hd, Hook neu für int8) verworfen: merge bleibt für alle Stufen (Archi, 05.12.2026).
+- *Ansatz 5 gemessen* (Gold fp32, 1024 px, Schalter `text_kurz`, Standard aus): Auf die echte Länge gekürzt sind die
+  Bilder entstellt (10 Motive, Median 13 dB zu Gold, Fotos verzerrt); Pad-Zustände auf 0 ebenso. Mit 256 bzw. 128
+  Positionen bleiben die Bilder sauber, sind aber andere Bilder (13–22 dB), bei −10 bzw. −13 % Entrauschzeit (fp32).
+  Damit fällt auch 8a (Text-Kürzung im Training). Details MESSWERTE 4.9.
 
 ---
 

@@ -206,10 +206,11 @@ def auftraege():
             n_seeds = int(os.environ["FT_SQG_SEEDS"]) if os.environ.get("FT_SQG_SEEDS") else None
             sqg_stufen = [s.strip() for s in os.environ.get("FT_SQG_STUFEN", ",".join(SQG_STUFEN)).split(",") if s.strip()]
             nur_art = os.environ.get("FT_SQG_ART")
+            nur_motive = [x.strip() for x in os.environ.get("FT_SQG_MOTIVE", "").split(",") if x.strip()]
             for g in groessen:
                 for k in range(n_seeds or SQG_SEEDS.get(g, 1)):
                     for i, (motiv, (art, text, seed)) in enumerate(SQ_MOTIVE.items()):
-                        if i % n_teil != k_teil or (nur_art and art != nur_art):
+                        if i % n_teil != k_teil or (nur_art and art != nur_art) or (nur_motive and motiv not in nur_motive):
                             continue
                         s = seed + 1000 * k
                         p = {"prompt": VORLAGE.format(text) if art == "sheet" else text, "negative_prompt": "",
@@ -343,8 +344,7 @@ def main():
         torch.cuda.synchronize(device)
         z = erg["meta"]["timings"]
         s_img = (p["width"] // 16) * (p["height"] // 16)
-        s_txt = kodiere(p["prompt"]).shape[1]
-        s_neg = kodiere(p["negative_prompt"]).shape[1]
+        s_txt, s_neg = z.get("text_token") or (kodiere(p["prompt"]).shape[1], kodiere(p["negative_prompt"]).shape[1])
         fl = p["steps"] * (flops_je_durchlauf(params, s_img, s_txt, n_bloecke, hidden)
                            + flops_je_durchlauf(params, s_img, s_neg, n_bloecke, hidden))
         gb = 2**30

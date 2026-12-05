@@ -63,6 +63,34 @@ GLATT_FREI_AB_PIXEL = 1600 * 1600
 # "merge" (Ansatz 4): W + Summe s*w*B*A in fp32 aus den Originalgewichten der DiT-Datei, daraus fp16-Gewichte und
 # int8-Satz neu; kein Hook. Zuruecksetzen laedt die Originale wieder aus der Datei (bitgleich zum Laden).
 LORA_HOOK = os.environ.get("FT_LORA_HOOK", "merge")  # Standard seit 05.12.2026 (MESSWERTE.md 4.8)
+# Text kuerzen (05.12.2026, Plan Ansatz 5, Versuch): Der Qwen3-Encoder paddet auf 512 Token, der DiT bekommt keine Maske
+# und rechnet alle 512 Positionen mit. True = nur die echten Token (Attention-Maske des Tokenizers) an den DiT geben,
+# mit ihren Original-Positionen (l-Koordinate in ctx_ids), damit RoPE gleich bleibt. Zahl N > 1 = die ersten
+# max(echte, N) Positionen behalten (ein Teil der Pad-Token bleibt; Padding rechts, also exakt dieselben Zustaende).
+# Je Auftrag "text_kurz", Vorgabe aus Config "text_kurz" bzw. FT_TEXT_KURZ. Standard aus.
+TEXT_KURZ = int(os.environ.get("FT_TEXT_KURZ") or 0)  # 0 = aus, 1 = nur echte Token, N = mindestens N Positionen
+# Gegenprobe (nur Messung, spart keine Zeit): 512 Positionen behalten, die Pad-Zustaende aber auf 0 setzen
+# (Auftrag "text_null" bzw. FT_TEXT_NULL=1). Zeigt, ob die Pad-Token mit ihrem Inhalt wirken oder nur als Plaetze.
+TEXT_NULL = os.environ.get("FT_TEXT_NULL") == "1"
+
+
+def text_maske(embedder, prompt, mindest=1):
+    """Bool-Maske [512] der echten Token, genau wie Qwen3Embedder.forward tokenisiert (Chat-Vorlage, Padding).
+    mindest > 1: zusaetzlich die ersten mindest Positionen (Padding rechts: Pad-Token direkt hinter dem Text)."""
+    tok = embedder.tokenizer
+    text = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
+                                   enable_thinking=False)
+    enc = tok(text, return_tensors="pt", padding="max_length", truncation=True, max_length=embedder.max_length)
+    m = enc["attention_mask"][0].bool()
+    if mindest > 1:
+        m[:mindest] = True
+    return m
+
+
+def text_kuerzen(ctx, ctx_ids, maske):
+    """ctx [1, 512, D], ctx_ids [1, 512, 4] -> nur die Positionen der Maske (Reihenfolge und l-Koordinate bleiben)."""
+    idx = maske.nonzero().flatten().to(ctx.device)
+    return ctx.index_select(1, idx), ctx_ids.index_select(1, idx)
 
 
 def smoothquant_bereitstellen(modell, noetig):
@@ -309,12 +337,15 @@ def main():
     srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
     praezision = cfg.get("precision", "mixed")
     m = cfg["model"]
-    global QUALITY_FP16_ANTEIL, LORA_HOOK
+    global QUALITY_FP16_ANTEIL, LORA_HOOK, TEXT_KURZ
     QUALITY_FP16_ANTEIL = float(cfg.get("quality_fp16_share", QUALITY_FP16_ANTEIL))
     LORA_HOOK = cfg.get("lora_hook", LORA_HOOK)
     if LORA_HOOK not in ("merge", "neu", "alt"):
         raise SystemExit(f"Config lora_hook: unbekannter Wert {LORA_HOOK!r} (merge, neu oder alt)")
     log(f"LoRA-Rechnung: {LORA_HOOK}")
+    TEXT_KURZ = int(cfg.get("text_kurz", TEXT_KURZ) or 0)
+    if TEXT_KURZ:
+        log(f"Text gekuerzt: {'nur echte Token' if TEXT_KURZ == 1 else f'mindestens {TEXT_KURZ} Positionen'} an den DiT")
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -619,6 +650,19 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     ctx, ctx_ids = flux2_utils.prc_txt(ctx_vec.to(device, dtype=torch.float32))
     if neg_vec is not None:
         ctx_null, ctx_null_ids = flux2_utils.prc_txt(neg_vec.to(device, dtype=torch.float32))
+    kurz = int(t.get("text_kurz", TEXT_KURZ) or 0)
+    if kurz and hasattr(getattr(kodiere, "text_embedder", None), "tokenizer"):
+        ctx, ctx_ids = text_kuerzen(ctx, ctx_ids, text_maske(kodiere.text_embedder, t["prompt"], kurz))
+        if neg_vec is not None:
+            ctx_null, ctx_null_ids = text_kuerzen(ctx_null, ctx_null_ids,
+                                                  text_maske(kodiere.text_embedder, negativ_prompt(t), kurz))
+        zeiten["text_token"] = [ctx.shape[1]] + ([ctx_null.shape[1]] if neg_vec is not None else [])
+    elif t.get("text_null", TEXT_NULL) and hasattr(getattr(kodiere, "text_embedder", None), "tokenizer"):
+        ctx = ctx.clone()
+        ctx[:, ~text_maske(kodiere.text_embedder, t["prompt"]).to(device)] = 0
+        if neg_vec is not None:
+            ctx_null = ctx_null.clone()
+            ctx_null[:, ~text_maske(kodiere.text_embedder, negativ_prompt(t)).to(device)] = 0
     g = torch.Generator(device="cpu")
     g.manual_seed(int(t["seed"]))
     rauschen = torch.randn(1, 128, h // 16, w // 16, dtype=torch.float32, generator=g, device="cpu").to(device)

@@ -533,6 +533,31 @@ Quelle: `api\test_lora_kosten.py` (`FT_HOOKS`, `FT_GROESSEN`), `api\test_referen
 (`FT_ORDNER`, `FT_GROESSE`); Ergebnisse in `api\test_output\lora_kosten\` (`grund_*`, `hook_*`, `merge_*`) und
 `api\test_output\hook_neu\` bzw. `hook_merge\` (`ergebnis_<größe>.txt`, `bogen_1024.png`, `bogen_1664.png`).
 
+### 4.9 Text kürzen: 512 Token → echte Länge (05.12.2026, Gold fp32, 1024 px)
+
+Plan Ansatz 5. Der Qwen3-Encoder paddet rechts auf 512 Token, der DiT bekommt keine Maske. Schalter im Worker
+(`text_kurz`, Config oder Auftrag; Standard aus): 1 = nur echte Token, N = die ersten max(echte, N) Positionen; dazu
+die Gegenprobe `text_null` (512 Plätze, Pad-Zustände = 0). Positionen (l-Koordinate, RoPE) bleiben unverändert.
+Echte Länge mit Chat-Vorlage: Lauf-Sheet 82 Token, Foto ~29, leerer Negativ-Prompt 12. Gold wie in 4.7 (fp32, Hook alt),
+Vergleich gegen das Gold mit 512 Token.
+
+| Variante | Token (cond/uncond) | Entrauschen Gold fp32 | Abstand zu Gold 512 (voll / grob) | Bild |
+|---|---|---|---|---|
+| 512 (heute) | 512 / 512 | 200 s | – | – |
+| 256 | 256 / 256 | 181 s (−10 %) | Fischer 14,5 / 14,9 dB, Ramen 22,5 / 23,7 dB | sauber, anderes Detail bzw. Ausschnitt |
+| 128 | 128 / 128 | 174 s (−13 %) | Fischer 13,1 / 13,6, Ramen 16,2 / 16,6 dB | sauber, anderes Bild wie ein anderer Seed |
+| echte Länge | 82 bzw. 29 / 12 | 171–182 s (−9 bis −15 %) | 10 Motive: Median 13,2 dB (9,3–15,0), grob 15,4 dB | **entstellt**: Fotos verschwommen/verzerrt (Fischer, Tokio, Berge), Sheets blasser Hintergrund, Merkmale fehlen (Roboter ohne grüne Augen) |
+| Nullen auf 512 | 512 / 512 | 201 s | Fischer 9,9, Ramen 16,3 dB | **entstellt** wie echte Länge |
+
+Ergebnis: Die Pad-Zustände des Encoders wirken im DiT mit ihrem Inhalt (Nullen statt Pads sind so schlecht wie
+Weglassen), vermutlich als Register bzw. Attention-Senke. Mit ≥ 128 Positionen bleibt die Bildqualität, das Bild
+ändert sich aber wie bei einem anderen Seed (13–22 dB). Für reproduzierbare Bilder gegenüber heute taugt das nicht;
+die echte Länge ist unbrauchbar. Gemessen nur Gold; Stufen und Training nicht weiter verfolgt.
+
+Quelle: `api\worker.py` (`text_kurz`, `text_null`), `api\test_referenz.py` (`FT_TEXT_KURZ`, `FT_TEXT_NULL`,
+`FT_SQG_MOTIVE`, `FT_VARIANTE`), `api\test_text_kurz_auswerten.py` (`FT_SUFFIX`); Bilder und Bögen in
+`api\test_output\text_kurz\` (`bogen_gold.png`, `bogen_varianten.png`: Gold | 256 | 128 | echt | Nullen).
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).
