@@ -8,6 +8,22 @@ einzelnen Stellschrauben (Config, Auftragsparameter, Skriptschalter) bleiben, wi
 
 Grafik: `api\uebersicht_performance.py` (alle Werte direkt gemessen, Quellen wie unten).
 
+![Gesamtgewinn gegenüber dem Ausgangsstand 24.11.2026](results/uebersicht_gesamt.png)
+
+Gesamtgewinn gegenüber dem Ausgangsstand 24.11.2026 (Flash „alt“, mixed, VAE alt, LoRA-Hook, ohne Turbo und Kernel),
+gemessen am 06.12.2026 mit gleichen Eingaben (Zauberer-Lauf-Sheet, v4ext2-LoRA Rank 128, Seed 11, 20 Schritte, eine
+Karte; `api\uebersicht_gesamt.py`, Satz `gesamt` in `test_referenz.py`). Der Ausgangsstand ist neu gerechnet bei
+1024 px pixelgleich zur Referenzreihe vom 02.12.
+
+| Stufe | 1024 px | 1536 px | 2048 px | TFLOPS 1024 / 1536 / 2048 |
+|---|---|---|---|---|
+| Stand 24.11. | 128,2 s | 355,9 s | 813,5 s | 10,9 / 10,0 / 9,4 |
+| hd | 112,4 s (1,1×) | 284,3 s (1,3×) | 587,4 s (1,4×) | 12,4 / 12,5 / 13,0 |
+| hdfast | 98,9 s (1,3×) | 257,3 s (1,4×) | 537,8 s (1,5×) | 14,1 / 13,8 / 14,2 |
+| quality | 71,8 s (1,8×) | 196,7 s (1,8×) | 440,5 s (1,8×) | 19,4 / 18,1 / 17,4 |
+| speed | 53,7 s (2,4×) | 156,3 s (2,3×) | 375,3 s (2,2×) | 25,9 / 22,7 / 20,4 |
+| superspeed | 50,1 s (2,6×) | 139,7 s (2,5×) | 325,9 s (2,5×) | 27,8 / 25,4 / 23,5 |
+
 ## Begriffe
 
 - **Gold** = alles fp32 (DiT, LoRA, Attention, VAE). **dB** = Rauschabstand (PSNR) zu Gold, ganzes Bild; „grob“ = auf

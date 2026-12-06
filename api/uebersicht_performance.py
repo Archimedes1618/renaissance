@@ -32,6 +32,17 @@ def zahl(w, fmt):
     return fmt.format(w).replace(".", ",")
 
 
+def strich_linie(z, a, b, farbe, an=7, aus=5):
+    """gestrichelte Linie von a nach b (2 px)"""
+    lang = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+    t = 0.0
+    while lang and t < lang:
+        t1 = min(t + an, lang)
+        z.line([(a[0] + (b[0] - a[0]) * t / lang, a[1] + (b[1] - a[1]) * t / lang),
+                (a[0] + (b[0] - a[0]) * t1 / lang, a[1] + (b[1] - a[1]) * t1 / lang)], fill=farbe, width=2)
+        t += an + aus
+
+
 def umbrechen(z, text, breite):
     zeilen, zeile = [], ""
     for wort in text.split():

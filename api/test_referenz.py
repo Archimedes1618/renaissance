@@ -271,6 +271,17 @@ def auftraege():
             p = {"prompt": VORLAGE.format(FIGUREN["zauberer"]), "negative_prompt": "", "seed": 11, "width": 2048,
                  "height": 2048, "steps": 2, "guidance": 5.0, "lora": ENDSTAND}
             liste += [("speicher", "zauberer_2048", s, p) for s in wahl]
+        elif satz == "gesamt":
+            # 06.12.2026 (docs\results\uebersicht_gesamt.png): Zauberer-Lauf-Sheet (v4ext2-Endstand, Seed 11) ueber
+            # FT_GROESSEN (Standard 512,1024,1536,2048) in den Stufen FT_GES_STUFEN, gegen den Stand 24.11. ("alt";
+            # fuer den damaligen Weg mit FT_LORA_HOOK=alt und FT_QK_ROPE/FT_GATE_RES/FT_SWIGLU/FT_LN_MOD=0 rechnen)
+            groessen = [int(x) for x in os.environ.get("FT_GROESSEN", "512,1024,1536,2048").split(",") if x.strip()]
+            ges = [x.strip() for x in os.environ.get("FT_GES_STUFEN", "hd,hdfast,quality,speed,superspeed").split(",")
+                   if x.strip()]
+            for g in groessen:
+                p = {"prompt": VORLAGE.format(FIGUREN["zauberer"]), "negative_prompt": "", "seed": 11, "width": g,
+                     "height": g, "steps": 20, "guidance": 5.0, "lora": ENDSTAND}
+                liste += [(satz, f"ges_zauberer_{g}", s, p) for s in ges]
         elif satz == "hdneutral":
             # 05.12.2026 (docs\zusammenfassung_presets.md): hd "bitgleich" gegen hd "neutral zu Gold" (Merge + alle
             # Fusionskernel) und Gold. Varianten ueber FT_VARIANTE und die Schalter FT_LORA_HOOK / FT_QK_ROPE /
