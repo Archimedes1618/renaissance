@@ -1,0 +1,15 @@
+mi50-vllm-Vorabtest, Radeon Instinct MI60 [ZLUDA], torch 2.7.1+cu118, HIP_VISIBLE_DEVICES=1, 2026-12-06 03:23
+
+=== Chunk-Prefill: 4096 Queries gegen Sk Keys, nicht kausal, TP2 (12 q-/2 kv-Koepfe, D 256) ===
+     Sk | La Ruota ms    TF
+   6144 |       39.35   7.9
+  25600 |      163.63   7.9
+  51200 |      327.21   7.9
+ 105472 |      673.85   7.9
+
+=== Chunk-Prefill: 4096 Queries gegen Sk Keys, nicht kausal, TP4 (6 q-/1 kv-Koepfe, D 256) ===
+     Sk | La Ruota ms    TF
+   6144 |       21.17   7.3
+  25600 |       87.93   7.3
+  51200 |      175.80   7.3
+ 105472 |      361.97   7.3

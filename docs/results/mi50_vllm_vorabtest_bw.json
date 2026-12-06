@@ -1,0 +1,11 @@
+{
+ "gemm": [],
+ "qkrope": [],
+ "flash": [],
+ "info": {
+  "geraet": "Radeon Instinct MI60 [ZLUDA]",
+  "torch": "2.7.1+cu118",
+  "zeit": "2026-12-06 03:20",
+  "kopie_gbs": 820.8250804349768
+ }
+}

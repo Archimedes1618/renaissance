@@ -1,0 +1,2 @@
+mi50-vllm-Vorabtest, Radeon Instinct MI60 [ZLUDA], torch 2.7.1+cu118, HIP_VISIBLE_DEVICES=1, 2026-12-06 03:20
+Kopierbandbreite (512 MiB lesen + schreiben): 821 GB/s
