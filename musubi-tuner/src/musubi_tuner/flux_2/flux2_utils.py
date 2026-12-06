@@ -832,5 +832,7 @@ def load_text_embedder(
 
     if not is_8b and os.environ.get("FT_QWEN3_TOKENIZER"):
         tokenizer_id = os.environ["FT_QWEN3_TOKENIZER"]
+    if is_8b and os.environ.get("FT_QWEN3_8B_TOKENIZER"):  # klein 9B: lokaler Qwen3-8B-Tokenizer (06.12.2026)
+        tokenizer_id = os.environ["FT_QWEN3_8B_TOKENIZER"]
     tokenizer, qwen3 = load_qwen3(ckpt_path, dtype, device, disable_mmap, state_dict, is_8b=is_8b, tokenizer_id=tokenizer_id)
     return Qwen3Embedder(tokenizer, qwen3)
