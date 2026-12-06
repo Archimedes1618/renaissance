@@ -5,9 +5,10 @@ Kernel aus dem Branch `performance` (rocBLAS-W8A8, fusioniertes QK-Norm+RoPE, Fl
 vLLM-Fork [bradgharrison/mi50-vllm](https://github.com/bradgharrison/mi50-vllm) mit Qwen3.8-27B W8A8 GS128
 schneller machen können.
 
-**Wichtig:** Brads eigene Kernel (dot4-GEMV/GEMM, FA-Backend nach llama.cpp-gfx906) wurden hier **nicht** gemessen.
-Alle Gewinne unten sind Obergrenzen bzw. Szenarien, abgeleitet aus seinen veröffentlichten Gesamtwerten. Sie taugen
-**nicht** als Beleg gegenüber Brad.
+**Wichtig:** Abschnitte 1–5 sind ohne Brads Kernel entstanden. Ihre Gewinne sind Obergrenzen bzw. Szenarien aus
+seinen veröffentlichten Gesamtwerten und taugen **nicht** als Beleg gegenüber Brad. Nachträglich wurde sein
+dot4-GEMM per hipRTC portiert und auf derselben Karte gemessen (Abschnitt 6). Sein FA-Backend und sein GEMV sind
+weiterhin nicht gemessen.
 
 ## 1. Modell und Fork (gelesen, nichts ausgeführt)
 
@@ -150,3 +151,63 @@ liegt.** Die Spannweite ist groß, weil seine GEMM-Rate die entscheidende Unbeka
   Modell (Ausgangsstand TP2, dann mit unserem GEMM). Andernfalls aufhören.
 - Alternative ohne Linux, nur nach Freigabe: seinen dot4-GEMM-Quelltext (HIP) mit unserem hipRTC 5.7 unter
   Windows übersetzen und messen. Das wäre Fremdcode, der hier ausgeführt wird; darum erst nach Rückfrage.
+  → Mit Freigabe des Nutzers durchgeführt, siehe Abschnitt 6. Die Empfehlung dort ersetzt diese hier.
+
+## 6. Nachtrag: sein dot4-GEMM portiert und gemessen (06.12.2026)
+
+Quelle: `bench/dot4_serve/dot4_serve.cu` aus mi50-vllm (main, 06.12.2026, Apache-2.0; nur diese Datei geholt und
+gelesen). Port: `scripts\dot4_brad_port.py`. Die Kernel-Rümpfe sind unverändert; nur Includes und Host-Starter sind
+ersetzt, die Templates werden über `extern "C"`-Kernel instanziiert. Vergleich: `scripts\dot4_brad_vergleich.py`
+(Start: `scripts\mi50_vllm_vorabtest.ps1 -Karte 1 -Skript dot4_brad_vergleich.py -Teile korrekt,attr,ref,formen,formen_lb`),
+Rohwerte `docs\results\dot4_brad_vergleich.txt/.json`. Eine MI60, ZLUDA, hipRTC 5.7.
+
+**Korrektheit:** Alle Kacheln weichen um rel. 2·10⁻⁴ von der fp32-Referenz ab (reine fp16-Rundung). Die
+Aktivierungs-Quantisierung stimmt bis auf ±1 Rundungsstelle mit der Formel überein.
+
+**Register:** Das Original hat kein `__launch_bounds__`. Der Compiler rechnet deshalb mit bis zu 1024 Threads je
+Block, deckelt auf **64 VGPR** und lagert aus (Scratch 16 B bei col44, 112 B bei pg44, bis 1328 B bei pg168). Mit
+`__launch_bounds__(256)` (unsere Ergänzung) sind es 82–256 VGPR. Bei col84 hebt das die Spills fast ganz auf, die
+Laufzeit ändert sich aber kaum.
+
+**Seine Referenzform** (M 2048, K 5120, N 8704, nur GEMM): pg44 **16,3 ms = 11,2 TOPS**. Sein Kommentar nennt
+21,82 ms auf MI50; der Port ist also eher schneller als sein Build und benachteiligt ihn nicht. Weitere Werte:
+- col44: 7,5 ms = 24,4 TOPS; col84 mit Launch-Bounds: 26,1 TOPS (beste seiner Varianten).
+- rocBLAS int8x4 (unser GEMM): 5,0 ms = **36,7 TOPS**.
+
+**Modellformen, voller Pfad inkl. Aktivierungs-Quantisierung, Summe aller Linear-Schichten je Token und Karte, M = 4096:**
+
+| | unser W8A8 | sein col44 | sein pg44 (GS128 exakt) |
+|---|---|---|---|
+| TP4 | **0,341 ms (35,7 TOPS)** | 0,525 ms (23,2 TOPS) | 1,115 ms (10,9 TOPS) |
+| TP2 | **0,653 ms (37,3 TOPS)** | 1,037 ms (23,5 TOPS) | 2,221 ms (11,0 TOPS) |
+| unser Vorsprung | – | **1,5×** | **3,3×** |
+
+Bei M = 256 und 1024 ist das Bild ähnlich (col44 1,3–1,5×, pg44 2,4–3,2×). Mit `__launch_bounds__(256)` wird
+col44 um 3–5 % schneller, pg44 nicht.
+
+**Hochrechnung auf seinen Prefill (TP4):** Welchen Modus sein rc2-Lauf nutzt, steht nicht fest. FORK-CHANGES nennt
+`w8a8_col` als Pfad; pg44 würde 1,12 der 1,45 ms je Token belegen und für All-Reduce, DeltaNet und Drafter nur
+0,34 ms übrig lassen, was unwahrscheinlich ist. Wahrscheinlich ist also **col44**:
+- Ersparnis **0,18 ms je Token** → **+14 % Prefill bei 6k**, **+9 % bei 105k**.
+- Falls doch pg44: +107 % (6k) / +53 % (105k).
+- Im col-Modus quantisiert auch er je Kanal neu. Die GS128-Hürde aus Abschnitt 4.1 trifft dann beide Pfade gleich.
+- Bei TP2 (deine zwei Karten) spart unser Pfad gegenüber col44 0,38 ms je Token und Karte; einen TP2-Ausgangswert
+  von ihm gibt es nicht.
+
+**Was das belegt und was nicht:**
+- Belegt (Kernel-Ebene): Auf gfx906 rechnet rocBLAS-int8 mit gepacktem int8x4 die Prefill-GEMMs dieses Modells
+  1,5× schneller als sein col44-dot4-GEMM und 3,3× schneller als pg44. Gemessen auf derselben Karte, bei gleicher
+  Aktivierungs-Quantisierung je Token und mit seinem unveränderten Kernel-Code.
+- Nicht belegt: der Gewinn im Gesamtsystem. Sein Build (ROCm 7.x) kann anders übersetzen; der Port ist eher
+  schneller als seine eigene Angabe, siehe oben. Ob rocBLAS-int8x4 in ROCm 7.14 überhaupt noch so schnell verfügbar
+  ist, ist offen (Abschnitt 4.2). Der Gewinn im Gesamtsystem bleibt eine Hochrechnung.
+
+**Neue Empfehlung:**
+- Für Brad taugt jetzt der **Kernel-Vergleich**, nicht eine neue rc2-Grafik:
+  - Tabelle oben plus `dot4_brad_port.py` und `dot4_brad_vergleich.py`.
+  - Hinweis auf die 64-VGPR-Deckelung ohne `__launch_bounds__(256)`.
+  - Die Bitte, auf seinem Stack zu prüfen, ob rocBLAS `gemm_ex` int8 (gepackt bzw. ROCm-7.14-Äquivalent) dort
+    ~36 TOPS erreicht.
+  - Das kann er in Minuten messen, ganz ohne Modell.
+- **Stufe 2 mit Modell erst, wenn das positiv ausfällt.** Erwartbar sind dann etwa +14 % Prefill bei kurzen und
+  +9 % bei langen Prompts (TP4, col-Modus). Decode bleibt unverändert.

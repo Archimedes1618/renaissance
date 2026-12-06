@@ -1,6 +1,6 @@
 # Startet scripts\mi50_vllm_vorabtest.py auf einer Karte mit derselben Umgebung wie scripts\profil_schritt.ps1
 # (ZLUDA, HIP 5.7). Die Karte muss frei sein. Weitere Argumente gehen an das Skript (Teile: bw gemm qk flash).
-param([int]$Karte = 1, [string[]]$Teile = @())
+param([int]$Karte = 1, [string[]]$Teile = @(), [string]$Skript = "mi50_vllm_vorabtest.py")
 $hip = "C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7\"
 $env:HIP_PATH = $hip; $env:HIP_PATH_57 = $hip
 $env:PATH = $hip + "bin;C:\flux-train\zluda;C:\flux-train\venv-zluda\Scripts;" + $env:PATH
@@ -9,5 +9,5 @@ $env:FT_ZLUDA = "1"; $env:ZLUDA_COMGR_LOG_LEVEL = "1"; $env:DISABLE_ADDMM_CUDA_L
 $env:PYTHONUNBUFFERED = "1"; $env:HF_HUB_OFFLINE = "1"; $env:HIP_VISIBLE_DEVICES = "$Karte"
 $env:PYTORCH_CUDA_ALLOC_CONF = "max_split_size_mb:512"
 Remove-Item Env:CUDA_VISIBLE_DEVICES -ErrorAction SilentlyContinue
-$skript = Join-Path $PSScriptRoot "mi50_vllm_vorabtest.py"
+$skript = Join-Path $PSScriptRoot $Skript
 & C:\flux-train\zluda\zluda.exe -- C:\flux-train\venv-zluda\Scripts\python.exe $skript @Teile
