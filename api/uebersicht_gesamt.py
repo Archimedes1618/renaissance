@@ -13,8 +13,11 @@ from PIL import Image, ImageDraw
 from uebersicht_performance import F, F_GROSS, F_KLEIN, F_TITEL, FLAECHE, GITTER, TINTE, TINTE2, strich_linie, zahl
 
 API = os.path.dirname(os.path.abspath(__file__))
-ZIEL = os.path.join(os.path.dirname(API), "docs", "results", "uebersicht_gesamt.png")
-GES = os.path.join(API, "test_output", "gesamt", "ergebnisse_mixed.jsonl")
+# FT_DISTILLED=1: distilled-DiT (klein-4b, 8 Schritte), Ausgangsstand aus derselben Messreihe (test_output\gesamt_distilled)
+DISTILLED = os.environ.get("FT_DISTILLED") == "1"
+ZIEL = os.path.join(os.path.dirname(API), "docs", "results",
+                    "uebersicht_gesamt_distilled.png" if DISTILLED else "uebersicht_gesamt.png")
+GES = os.path.join(API, "test_output", "gesamt_distilled" if DISTILLED else "gesamt", "ergebnisse_mixed.jsonl")
 REF = r"C:\flux-train\api\test_output\referenz\ergebnisse_mixed.jsonl"
 GROESSEN = [1024, 1536, 2048]
 # Reihenfolge = Legende; Farben der dataviz-Referenzpalette in fester Folge (validate_palette.js: alles PASS,
@@ -28,8 +31,10 @@ def laden():
     with open(GES, encoding="utf-8") as f:
         for z in f:
             z = json.loads(z)
-            if z["satz"] == "gesamt" and z["stufe"] != "alt" and z["groesse"] in GROESSEN:
+            if z["satz"] == "gesamt" and (DISTILLED or z["stufe"] != "alt") and z["groesse"] in GROESSEN:
                 werte[(z["stufe"], z["groesse"])] = (z["denoise_s"], z["flops"])
+    if DISTILLED:
+        return werte
     with open(REF, encoding="utf-8") as f:
         for z in f:
             z = json.loads(z)
@@ -95,9 +100,11 @@ def main():
     B, H = 1680, 640
     img = Image.new("RGB", (B, H), FLAECHE)
     z = ImageDraw.Draw(img)
-    z.text((24, 16), "FLUX.2-klein-base-4B auf MI50/MI60 (gfx906): Gesamtgewinn Branch „performance“ gegenüber dem "
+    modell = "FLUX.2-klein-4B (distilled)" if DISTILLED else "FLUX.2-klein-base-4B"
+    z.text((24, 16), f"{modell} auf MI50/MI60 (gfx906): Gesamtgewinn Branch „performance“ gegenüber dem "
                      "Ausgangsstand 24.11.2026", font=F_GROSS, fill=TINTE)
-    z.text((24, 48), "Zauberer-Lauf-Sheet mit LoRA (v4ext2, Rank 128), Seed 11, 20 Schritte, Guidance 5, eine Karte. "
+    lauf = ("8 Schritte, ohne CFG (ein Durchlauf je Schritt)" if DISTILLED else "20 Schritte, Guidance 5")
+    z.text((24, 48), f"Zauberer-Lauf-Sheet mit LoRA (v4ext2, Rank 128), Seed 11, {lauf}, eine Karte. "
                      "Ausgangsstand: Flash „alt“, mixed, VAE alt, LoRA-Hook, ohne Turbo und Fusionskernel.",
            font=F, fill=TINTE2)
     z.text((24, 70), "Legende rechts am Linienende; gestrichelt/hohl = Ausgangsstand. Rauschabstand je Stufe: "

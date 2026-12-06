@@ -24,6 +24,24 @@ Karte; `api\uebersicht_gesamt.py`, Satz `gesamt` in `test_referenz.py`). Der Aus
 | speed | 53,7 s (2,4×) | 156,3 s (2,3×) | 375,3 s (2,2×) | 25,9 / 22,7 / 20,4 |
 | superspeed | 50,1 s (2,6×) | 139,7 s (2,5×) | 325,9 s (2,5×) | 27,8 / 25,4 / 23,5 |
 
+![Gesamtgewinn distilled gegenüber dem Ausgangsstand 24.11.2026](results/uebersicht_gesamt_distilled.png)
+
+Dasselbe mit dem **distilled-DiT** (`klein-4b`, ohne CFG, 8 Schritte, sonst gleiche Eingaben; Ausgangsstand in derselben
+Reihe neu gerechnet; `FT_DISTILLED=1 python uebersicht_gesamt.py`, Satz `gesamt` mit `FT_DIT_VERSION=klein-4b`):
+
+| Stufe | 1024 px | 1536 px | 2048 px | TFLOPS 1024 / 1536 / 2048 |
+|---|---|---|---|---|
+| Stand 24.11. | 26,2 s | 71,4 s | 162,5 s | 10,6 / 9,9 / 9,4 |
+| hd | 23,0 s (1,1×) | 56,9 s (1,3×) | 118,0 s (1,4×) | 12,1 / 12,5 / 13,0 |
+| hdfast | 20,4 s (1,3×) | 51,5 s (1,4×) | 108,3 s (1,5×) | 13,6 / 13,8 / 14,1 |
+| quality | 14,5 s (1,8×) | 39,0 s (1,8×) | 88,0 s (1,8×) | 19,2 / 18,2 / 17,4 |
+| speed | 10,8 s (2,4×) | 31,5 s (2,3×) | 75,5 s (2,2×) | 25,8 / 22,6 / 20,3 |
+| superspeed | 10,7 s (2,4×) | 28,1 s (2,5×) | 66,1 s (2,5×) | 25,9 / 25,2 / 23,2 |
+
+Die Faktoren entsprechen denen des Basismodells (gleiche Rechnung je Durchlauf). Gegenüber dem Basismodell im
+Ausgangsstand (20 Schritte mit CFG = 40 Durchläufe statt 8) ist distilled superspeed bei 2048 px **12,3× schneller**
+(66 statt 814 s), bei 1024 px 12,0× (10,7 statt 128 s) – dann aber ein anderes Modell (distilled, eigene Bildwirkung).
+
 ## Begriffe
 
 - **Gold** = alles fp32 (DiT, LoRA, Attention, VAE). **dB** = Rauschabstand (PSNR) zu Gold, ganzes Bild; „grob“ = auf

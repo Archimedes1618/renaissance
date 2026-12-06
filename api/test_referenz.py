@@ -278,9 +278,12 @@ def auftraege():
             groessen = [int(x) for x in os.environ.get("FT_GROESSEN", "512,1024,1536,2048").split(",") if x.strip()]
             ges = [x.strip() for x in os.environ.get("FT_GES_STUFEN", "hd,hdfast,quality,speed,superspeed").split(",")
                    if x.strip()]
+            # FT_GES_SCHRITTE / FT_GES_GUIDANCE: distilled (FT_DIT_VERSION=klein-4b) ueblich 8 Schritte, Guidance wirkungslos
+            schritte = int(os.environ.get("FT_GES_SCHRITTE", "20"))
             for g in groessen:
                 p = {"prompt": VORLAGE.format(FIGUREN["zauberer"]), "negative_prompt": "", "seed": 11, "width": g,
-                     "height": g, "steps": 20, "guidance": 5.0, "lora": ENDSTAND}
+                     "height": g, "steps": schritte, "guidance": float(os.environ.get("FT_GES_GUIDANCE", "5.0")),
+                     "lora": ENDSTAND}
                 liste += [(satz, f"ges_zauberer_{g}", s, p) for s in ges]
         elif satz == "hdneutral":
             # 05.12.2026 (docs\zusammenfassung_presets.md): hd "bitgleich" gegen hd "neutral zu Gold" (Merge + alle
@@ -366,6 +369,13 @@ def main():
     print(f"{len(liste)} Auftraege ({praez}), Attention {'fp32 in Bloecken' if GOLD else 'Flash je Stufe'}", flush=True)
     with open(os.path.join(CONF, "config.json"), encoding="utf-8-sig") as f:
         m = json.load(f)["model"]
+    # FT_DIT_VERSION (06.12.2026): anderes DiT aus model.alternativen, z. B. "klein-4b" (distilled, ohne CFG)
+    if os.environ.get("FT_DIT_VERSION") and os.environ["FT_DIT_VERSION"] != m["model_version"]:
+        v = os.environ["FT_DIT_VERSION"]
+        alternativen = m.get("alternativen") or {
+            "klein-4b": r"C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\flux-2-klein-4b.safetensors"}  # Standard wie api\server.py STANDARD_CONFIG
+        m = dict(m, model_version=v, dit=alternativen[v])
+        print(f"DiT {v}: {m['dit']}", flush=True)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     gesamt = torch.cuda.get_device_properties(device).total_memory
@@ -447,7 +457,7 @@ def main():
         s_img = (p["width"] // 16) * (p["height"] // 16)
         s_txt, s_neg = z.get("text_token") or (kodiere(p["prompt"]).shape[1], kodiere(p["negative_prompt"]).shape[1])
         fl = p["steps"] * (flops_je_durchlauf(params, s_img, s_txt, n_bloecke, hidden)
-                           + flops_je_durchlauf(params, s_img, s_neg, n_bloecke, hidden))
+                           + (0 if info.guidance_distilled else flops_je_durchlauf(params, s_img, s_neg, n_bloecke, hidden)))
         gb = 2**30
         zeile = {"satz": satz, "name": name, "stufe": stufe, "groesse": p["width"], "seed": p["seed"],
                  "steps": p["steps"], "lora": p["lora"], "praezision": praez, "denoise_s": z["denoise_s"],
