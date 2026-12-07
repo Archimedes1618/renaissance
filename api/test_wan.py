@@ -41,6 +41,7 @@ import flash_gfx906  # noqa: E402
 import wan_dit as wd  # noqa: E402
 
 GOLD = not os.environ.get("FT_AUTOCAST")
+FUSION = os.environ.get("FT_WAN_FUSION", "1") == "1"  # Schichtfusionen (ausser im Ausgangsstand alt)
 DIR = os.environ.get("FT_WAN_DIR", r"D:\models\wan22-ti2v-5b")
 AUS = os.environ.get("FT_AUS") or os.path.join(API, "test_output", "wan")
 NEG = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，"
@@ -138,6 +139,7 @@ def main():
         flash, turbo, an_w8, anteil = STUFEN[stufe]
         n16 = min(n_schritte - 1, max(1, round(n_schritte * anteil))) if anteil and n_schritte > 1 else 0
         flash_gfx906.waehle(flash)
+        wd.FUSION = FUSION and stufe != "alt"  # Ausgangsstand ohne Schichtfusionen (scripts\wan_fusion.py)
         flash_gfx906.TURBO, w8a8.AKTIV, w8a8.GLATT = (False, False, False) if n16 else (turbo, an_w8, False)
         lf, lh, lw = (n_frames - 1) // 4 + 1, hoehe // 16, breite // 16
         g = torch.Generator(device="cpu").manual_seed(11)

@@ -21,7 +21,9 @@ _HIER = os.path.dirname(os.path.abspath(__file__))
 if _HIER not in sys.path:
     sys.path.insert(0, _HIER)
 import flash_gfx906  # noqa: E402
+import wan_fusion  # noqa: E402
 
+FUSION = True  # Schichtfusionen (scripts\wan_fusion.py) im mixed-Weg; FT_WAN_FUSION=0 schaltet sie dort ab
 GOLD = False  # True: Attention in fp32 (SDPA in Bloecken), fuer die Referenz ohne Autocast
 SDPA_BLOCK_BYTES = 2.5e9  # Gold und Vergleich: Score-Matrix je Query-Block
 
@@ -118,6 +120,10 @@ class Block(nn.Module):
     def forward(self, x, e0, cos, sin, ctx):
         """x [B, L, C] fp32 (Residual-Strom bleibt fp32 wie im Original), e0 [B, 6, C] fp32."""
         e = (self.modulation.float() + e0).unsqueeze(2).unbind(1)  # je [B, 1, C]
+        if FUSION and not GOLD:
+            r = wan_fusion.block(self, x, e, cos, sin, ctx)  # scripts\wan_fusion.py; None = nicht anwendbar
+            if r is not None:
+                return r
         c = x.shape[-1]
         y = self.self_attn(F.layer_norm(x, (c,), eps=self.eps) * (1 + e[1]) + e[0], cos, sin)
         x = x + y.float() * e[2]
@@ -171,7 +177,9 @@ class WanDiT(nn.Module):
             u = F.conv3d(x[None].float(), self.patch_embedding.weight.float(), self.patch_embedding.bias.float(),
                          stride=self.patch)
         f, h, w = u.shape[2:]
-        xs = u.flatten(2).transpose(1, 2)  # [1, L, C] fp32
+        # [1, L, C] fp32 dicht: ohne contiguous() bliebe der Residual-Strom durch alle Bloecke kanal-major (elementweise
+        # Ergebnisse uebernehmen die Schrittweiten des Eingangs) - gemessen +2 s je Durchlauf (07.12.2026)
+        xs = u.flatten(2).transpose(1, 2).contiguous()
         if (f, h, w) not in self._rope:
             self._rope = {(f, h, w): rope_winkel(f, h, w, self.dim // self.heads, device=x.device)}
         cos, sin = self._rope[(f, h, w)]

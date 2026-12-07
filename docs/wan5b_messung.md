@@ -13,6 +13,8 @@ Stand 07.12.2026. Erstes Videomodell auf unserem Stack, nach dem Vorabtest in `d
 |---|---|
 | `scripts\wan22\` | `t5.py`, `tokenizers.py`, `vae2_2.py` aus `Wan-Video/Wan2.2`, unverändert (Apache 2.0, `LICENSE.txt` liegt bei) |
 | `scripts\wan_dit.py` | eigener DiT (≈ 300 Zeilen) mit unseren Kernen; Lader für DiT, T5 und VAE; Zeitplan |
+| `scripts\wan_fusion.py` | Schichtfusionen für den mixed-Weg (siehe unten) |
+| `scripts\wan_fusion_profil.py` | Zeitanteile je Block, Vergleich mit/ohne Fusion, Teilschritt-Prüfung |
 | `api\test_wan.py` | Text-to-Video mit allen Stufen, Ausgabe `.npy`, `.mp4` und Bildstreifen |
 | `api\test_wan_vae.py` | VAE-Decode allein (Speicher und Zeit) |
 | `api\wan_auswerten.py` | Faktoren und PSNR gegen Gold → `docs\results\wan_gesamt.jsonl` |
@@ -45,25 +47,90 @@ Shift 5. Das ist die Wan-Vorgabe, nur mit weniger Frames. L = 7 920 Token.
 Prompt „katzen“: *Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted
 stage.* (Beispiel aus dem Wan-Repo)
 
+Stand nach Speicherlage-Fix und Fusionen (Gold auf Karte 0, die Stufen parallel auf Karte 1). Der Ausgangsstand
+„alt“ läuft ohne Fusionen.
+
 | Stufe | Entrauschen | je Durchlauf | Faktor gegen alt | TFLOPS | DiT-Spitze | PSNR zu Gold ganz / grob |
 |---|---|---|---|---|---|---|
-| Gold (fp32) | 1 592 s | 15,92 s | – | 5,9 | 24,0 GB | – |
-| Ausgangsstand (alt) | 1 019 s | 10,19 s | 1,00× | 9,2 | 15,0 GB | 31,8 / 37,0 dB |
-| hd (v7) | 855 s | 8,54 s | 1,19× | 11,0 | 15,0 GB | 33,4 / 38,2 dB |
-| quality (40 % fp16, dann W8A8) | 733 s | 7,33 s | 1,39× | 12,8 | 15,2 GB | 31,1 / 37,0 dB |
-| speed (v7 + W8A8) | 652 s | 6,52 s | 1,56× | 14,4 | 15,2 GB | 16,1 / 19,6 dB |
-| superspeed (Turbo + W8A8) | **620 s** | **6,20 s** | **1,64×** | 15,2 | 15,2 GB | 14,6 / 17,4 dB |
+| Gold (fp32) | 1 369 s | 13,69 s | – | 6,9 | 24,0 GB | – |
+| Ausgangsstand (alt) | 799 s | 7,99 s | 1,00× | 11,8 | 15,7 GB | 31,8 / 37,0 dB |
+| hd (v7) | 606 s | 6,06 s | 1,32× | 15,5 | 15,7 GB | 34,1 / 39,4 dB |
+| quality (40 % fp16, dann W8A8) | 480 s | 4,80 s | 1,66× | 19,6 | 15,8 GB | 31,7 / 37,3 dB |
+| speed (v7 + W8A8) | 396 s | 3,96 s | 2,02× | 23,7 | 15,8 GB | 16,8 / 20,5 dB |
+| superspeed (Turbo + W8A8) | **355 s** | **3,55 s** | **2,25×** | 26,5 | 15,8 GB | 16,9 / 20,0 dB |
 
 - Dazu kommen je Clip:
   - VAE-Decode 57 s,
-  - einmal je Prompt T5 47 s und das Laden des DiT 63 s.
+  - einmal je Prompt T5 47 s und das Laden des DiT ≈ 70 s.
 - Ein 1,4-s-Clip in 720p dauert damit:
-  - superspeed: etwa 13 min gesamt (10,3 min Entrauschen),
-  - Ausgangsstand: etwa 19 min.
+  - superspeed: etwa 9 min gesamt (5,9 min Entrauschen),
+  - Ausgangsstand: etwa 16 min.
 - „grob“ = PSNR auf 64×36 je Frame. Dieser Wert misst, ob Bildaufbau und Bewegung gleich bleiben.
 
 Bildstreifen (je 5 Frames, Gold / alt / quality / speed / superspeed): `docs\results\wan5b_katzen_stufen.jpg`. Clip
 superspeed: `docs\results\wan5b_katzen_superspeed.mp4`.
+
+**Erste Messung (vor Fix und Fusionen), zum Vergleich:**
+
+| | Gold | alt | hd | quality | speed | superspeed |
+|---|---|---|---|---|---|---|
+| je Durchlauf | 15,92 s | 10,19 s | 8,54 s | 7,33 s | 6,52 s | 6,20 s |
+| PSNR zu Gold | – | 31,8 dB | 33,4 dB | 31,1 dB | 16,1 dB | 14,6 dB |
+
+Rohwerte der ersten Messung: `docs\results\wan_gesamt_vor_fusion.jsonl`. Gold und alt sind nach dem Fix bitgleich
+zu vorher; der Fix ändert nur die Zeit.
+
+## Speicherlage-Fix und Fusionen
+
+**Speicherlage:**
+
+- Die erste Messung lag weit über der Hochrechnung des Vorabtests:
+  - superspeed: 6,2 s je Durchlauf statt ≈ 3,4 s,
+  - alt: 10,2 s statt ≈ 9,5 s.
+- Ein Profil (`scripts\wan_fusion_profil.py`) zeigte die Ursache: Ein Block mit dichtem Eingang brauchte 133 ms,
+  im Modell aber 204 ms.
+- Der Grund: Nach der Patch-Einbettung war der Residualstrom eine transponierte Sicht (`flatten(2).transpose(1, 2)`).
+  PyTorch übernimmt bei elementweisen Ergebnissen die Schrittweiten des Eingangs. Damit blieb der Strom durch alle
+  30 Blöcke kanal-major. Jede LayerNorm und jede Quantisierung las dadurch quer durch den Speicher.
+- Ein `.contiguous()` behebt das:
+  - superspeed: 6,17 s → 3,97 s je Durchlauf,
+  - hd: 8,48 s → 6,30 s,
+  - Gold: 15,9 s → 13,7 s.
+
+**Fusionen** (`scripts\wan_fusion.py`, nur im mixed-Weg; mit `FT_WAN_FUSION=0` abschaltbar):
+
+| Kernel | ersetzt |
+|---|---|
+| `ln_ab` | LayerNorm + `(1 + scale)` + `shift` (bzw. `norm3`-Gewichte) + int8-Quantisierung oder fp16-Wandlung |
+| `rms_rope` | QK-RMSNorm über 3072 + RoPE in fp32 → fp16, liest q/k direkt aus dem qkv-Ergebnis |
+| `res_i8` / `res_f16` | Dequant + Bias + Gate + Residual-Addition, in-place im fp32-Strom |
+| `gelu_quant` | Dequant + Bias von ffn.0, GELU(tanh), Quantisierung als Eingang von ffn.2 |
+
+Dazu kommen:
+
+- q/k/v als ein int8-GEMM (N = 9 216). Die Einzelgewichte werden Sichten auf das verkettete Gewicht, es braucht also
+  keinen zusätzlichen Speicher.
+- k/v der Cross-Attention werden einmal je Text-Tensor berechnet statt in jedem Durchlauf.
+- Die Attention nimmt q/k/v als Sichten, ohne Kopie.
+
+Wirkung am echten Modell (ein Durchlauf, ohne → mit Fusion):
+
+| alt | hd | speed | superspeed |
+|---|---|---|---|
+| 7,92 → 7,49 s | 6,32 → 6,01 s | 4,30 → 3,93 s | 3,97 → 3,51 s (1,13×) |
+
+**Prüfung:**
+
+- Die Teilschritte stimmen mit dem PyTorch-Weg überein:
+  - Die int8-Werte nach `ln_ab` sind identisch.
+  - `rms_rope` weicht um 4e-6 ab, die FFN um 2e-4.
+  - Attention mit Sichten sowie Ausgangsschicht mit Gate sind bitgleich.
+- Ein ganzer Block weicht im fp16-Weg um 4e-4 ab. Im int8-Weg sind es 5e-3, ein Viertel des W8A8-Rauschens (2e-2).
+  Ursache: Winzige Rundungsunterschiede kippen einzelne int8-Werte um eine Stufe.
+- Im Clip ist davon nichts zu sehen; der PSNR zu Gold bleibt gleich oder steigt leicht.
+
+Zusammen sind superspeed und speed jetzt **1,75×** bzw. 1,65× schneller als in der ersten Messung. Damit treffen sie
+die Hochrechnung des Vorabtests (≈ 3,4 s je Durchlauf).
 
 ## Bildqualität
 
@@ -73,53 +140,30 @@ superspeed: `docs\results\wan5b_katzen_superspeed.mp4`.
   - quality hält trotz W8A8 in 60 % der Schritte das fp16-Niveau.
 - **speed, superspeed:**
   - Gleiche Szene, gleiche Kamera, gleicher Bewegungsablauf.
-  - Aber Details weichen ab, z. B. die Hosenfarbe der linken Katze (weiß-blau statt lila) und die Aufschriften.
+  - Aber Details weichen ab, z. B. Muster und Aufschriften auf Hosen und Bannern.
   - Fehler sind keine sichtbar (kein Rauschen, keine Blöcke, kein Flackern in den Streifen).
   - Das ist ein anderer, gleichwertiger Clip, keine Näherung an Gold. Darum ist der PSNR niedrig.
   - Bei FLUX 3 lag speed bei 22–29 dB. Video reagiert auf W8A8 in den frühen Schritten empfindlicher, wohl wegen
     der 50 Schritte mit CFG 5.
 - **Empfehlung:**
-  - `quality` ist für Wan der Standard, wenn der Clip zum fp16-Ergebnis passen soll.
+  - `quality` ist für Wan der Standard, wenn der Clip zum fp16-Ergebnis passen soll; mit 4,8 s je Durchlauf ist es
+    jetzt schneller als speed in der ersten Messung.
   - `superspeed` eignet sich für Entwürfe und Seed-Suche.
-
-## Abstand zur Hochrechnung
-
-Der Vorabtest hatte nur GEMMs und Attention gezählt. Er sagte für 33 Frames voraus:
-
-- Ausgangsstand: ≈ 9,5 s je Durchlauf, gemessen 10,2 s.
-- superspeed: ≈ 3,4 s je Durchlauf, gemessen 6,2 s.
-
-Je Durchlauf bleiben damit ≈ 2,8 s, die nicht in GEMM oder Attention stecken. Vermutlich (nicht profiliert) sind
-es die Elementweise-Schritte in PyTorch:
-
-- fp32-Residual mit LayerNorm, Modulation und Gate je Block,
-- QK-RMSNorm über 3072 in fp32,
-- RoPE in fp32,
-- GELU,
-- Aktivierungs-Quantisierung.
-
-Im Ausgangsstand fallen diese Kosten kaum auf. Bei superspeed sind sie fast die Hälfte. Darum erreicht superspeed
-1,64× statt der vorhergesagten 2,6–2,8×.
-
-**Nächster Hebel:** Die Fusionen aus dem FLUX-Pfad greifen hier, wenn alle Token dieselbe Zeitstufe haben (T2V):
-
-- `ln_mod` (LayerNorm + Modulation),
-- `gate_res`,
-- eine QK-RMSNorm+RoPE-Variante von `qk_rope`.
-
-Die Hochrechnung sagt, dass sich superspeed damit Richtung 2,5× bewegt. Vorher sollte ein Profil die Aufteilung
-bestätigen.
 
 ## Hochrechnung 121 Frames (5 s Clip, L = 27 280)
 
 Nicht gemessen. Rechnung:
 
 - GEMM und Attention aus dem Vorabtest: superspeed 23,1 s je Durchlauf.
-- Dazu der gemessene Rest, linear in L hochgerechnet: ≈ 9,6 s.
-- Ergibt ≈ 33 s je Durchlauf, also ≈ 55 min für 50 Schritte mit CFG, plus ≈ 3,5 min VAE.
-- Der Speicher wird knapp:
-  - Der VAE-Cache wächst nicht mit den Frames, die Aktivierungen der DiT-Attention bleiben in Flash klein.
-  - Ein Lauf mit 121 Frames ist also möglich, aber nicht geprüft.
+- Dazu der gemessene Rest: 33 Frames ≈ 0,15 s, linear in L hochgerechnet ≈ 0,5 s.
+- Ergibt ≈ 24 s je Durchlauf, also ≈ 40 min für 50 Schritte mit CFG, plus ≈ 3,5 min VAE.
+- Bei 121 Frames entfallen rund 70 % auf die Attention; jeder Gewinn bei Flash/Turbo wirkt dort fast voll.
+- Speicher: Der VAE dekodiert kausal in Frame-Gruppen, seine Spitze wächst nicht mit der Clip-Länge. Die DiT-Aktivierungen
+  brauchen wenige GB (das größte Zwischenergebnis, ffn.0 in int32, 1,6 GB). Ein Lauf mit 121 Frames ist also möglich, aber nicht geprüft.
+- **Zwei Karten:**
+  - Bedingter und unbedingter Durchlauf (CFG) lassen sich auf die beiden Karten verteilen. Das halbiert die
+    Entrauschzeit, also ≈ 20 min für 5 s in 720p.
+  - Nicht gebaut.
 
 ## Rohwerte
 

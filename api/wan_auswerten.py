@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 API = os.path.dirname(os.path.abspath(__file__))
-D = os.path.join(API, "test_output", "wan")
+D = os.environ.get("FT_AUS") or os.path.join(API, "test_output", "wan")
 STUFEN = ["alt", "hd", "quality", "speed", "superspeed"]
 
 
