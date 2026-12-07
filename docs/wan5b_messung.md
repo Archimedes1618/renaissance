@@ -15,7 +15,8 @@ Stand 07.12.2026. Erstes Videomodell auf unserem Stack, nach dem Vorabtest in `d
 | `scripts\wan_dit.py` | eigener DiT (≈ 300 Zeilen) mit unseren Kernen; Lader für DiT, T5 und VAE; Zeitplan |
 | `scripts\wan_fusion.py` | Schichtfusionen für den mixed-Weg (siehe unten) |
 | `scripts\wan_fusion_profil.py` | Zeitanteile je Block, Vergleich mit/ohne Fusion, Teilschritt-Prüfung |
-| `api\test_wan.py` | Text-to-Video mit allen Stufen, Ausgabe `.npy`, `.mp4` und Bildstreifen |
+| `api\test_wan.py` | Text-to-Video mit allen Stufen, Ausgabe `.npy`, `.mp4` und Bildstreifen; optional CFG auf zwei Karten |
+| `scripts\wan_zwei_karten.ps1` | startet Helfer (Karte 1) und Hauptprozess (Karte 0) für CFG auf zwei Karten |
 | `api\test_wan_vae.py` | VAE-Decode allein (Speicher und Zeit) |
 | `api\wan_auswerten.py` | Faktoren und PSNR gegen Gold → `docs\results\wan_gesamt.jsonl` |
 
@@ -132,6 +133,41 @@ Wirkung am echten Modell (ein Durchlauf, ohne → mit Fusion):
 Zusammen sind superspeed und speed jetzt **1,75×** bzw. 1,65× schneller als in der ersten Messung. Damit treffen sie
 die Hochrechnung des Vorabtests (≈ 3,4 s je Durchlauf).
 
+## CFG auf zwei Karten
+
+Bei CFG 5 rechnet jeder Schritt zwei unabhängige Durchläufe: bedingt mit dem Prompt und unbedingt mit dem
+Negativ-Prompt.
+
+**Ablauf** (`scripts\wan_zwei_karten.ps1`):
+
+- Ein Helfer-Prozess auf Karte 1 lädt denselben DiT und rechnet den unbedingten Durchlauf.
+  - Sein DiT lädt, während der Hauptprozess den Text kodiert.
+- Der Hauptprozess auf Karte 0 rechnet gleichzeitig den bedingten Durchlauf.
+- Je Schritt gehen das Latent (6 MB) und das Ergebnis über eine lokale Verbindung (`127.0.0.1`, Schlüssel je Start
+  neu erzeugt).
+- Text-Encoder und VAE bleiben auf Karte 0.
+
+| Stufe | eine Karte | zwei Karten | Faktor | gegen alt auf einer Karte | Ergebnis |
+|---|---|---|---|---|---|
+| alt | 799 s | 412 s | 1,94× | 1,94× | bitgleich |
+| hd | 606 s | 327 s | 1,85× | 2,44× | bitgleich |
+| quality | 480 s | 258 s | 1,86× | 3,09× | bitgleich |
+| speed | 396 s | 213 s | 1,86× | 3,76× | bitgleich |
+| superspeed | 355 s | **180 s** | 1,97× | **4,43×** | bitgleich |
+
+- **Ergebnis:** Alle fünf Clips sind Byte für Byte gleich zum Lauf auf einer Karte. Beide Karten rechnen dieselben
+  deterministischen Kernel mit abgeschalteten rocBLAS-Atomics.
+- **Gesamtzeit:** Ein 1,4-s-Clip in 720p dauert mit superspeed auf zwei Karten etwa 6,5 min. Davon entfallen:
+  - 3 min auf das Entrauschen,
+  - 1 min auf den VAE,
+  - 1,2 min auf den Text-Encoder (langsamer als sonst, weil der Helfer gleichzeitig seinen DiT liest),
+  - 1 min auf das Laden des DiT.
+- **Hochrechnung 5 s in 720p** (121 Frames): etwa 20 min Entrauschen mit superspeed auf zwei Karten.
+- **Speicher:** Je Karte bleibt es bei 15,8 GB für den DiT. Der Helfer belegt seine Karte durchgehend, auch
+  während des VAE-Decodes auf Karte 0.
+
+Rohwerte: `docs\results\wan_zwei_karten.jsonl`.
+
 ## Bildqualität
 
 - **alt, hd, quality:**
@@ -160,10 +196,7 @@ Nicht gemessen. Rechnung:
 - Bei 121 Frames entfallen rund 70 % auf die Attention; jeder Gewinn bei Flash/Turbo wirkt dort fast voll.
 - Speicher: Der VAE dekodiert kausal in Frame-Gruppen, seine Spitze wächst nicht mit der Clip-Länge. Die DiT-Aktivierungen
   brauchen wenige GB (das größte Zwischenergebnis, ffn.0 in int32, 1,6 GB). Ein Lauf mit 121 Frames ist also möglich, aber nicht geprüft.
-- **Zwei Karten:**
-  - Bedingter und unbedingter Durchlauf (CFG) lassen sich auf die beiden Karten verteilen. Das halbiert die
-    Entrauschzeit, also ≈ 20 min für 5 s in 720p.
-  - Nicht gebaut.
+- **Zwei Karten:** Mit CFG auf zwei Karten (siehe oben) sind es ≈ 20 min für 5 s in 720p.
 
 ## Rohwerte
 
