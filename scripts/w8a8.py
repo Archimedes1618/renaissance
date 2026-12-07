@@ -290,12 +290,13 @@ def gewichte_fp16(modell):
     return n
 
 
-def einbauen(modell, vorab_quantisieren=True, danach_fp16=False):
+def einbauen(modell, vorab_quantisieren=True, danach_fp16=False, praefixe=("double_blocks.", "single_blocks.")):
     """Alle nn.Linear der Doppel- und Einzelbloecke umstellbar machen (Schicht fuer Schicht quantisieren und, mit
-    danach_fp16, gleich auf fp16 umstellen - so bleibt die Speicherspitze klein). Liefert die Anzahl der Schichten."""
+    danach_fp16, gleich auf fp16 umstellen - so bleibt die Speicherspitze klein). Liefert die Anzahl der Schichten.
+    praefixe: Modulnamen der Bloecke (FLUX 3 Klein, scripts\\flux3_klein.py: zusaetzlich die Modus-Stapel)."""
     n = 0
     for name, m in modell.named_modules():
-        if isinstance(m, torch.nn.Linear) and (name.startswith("double_blocks.") or name.startswith("single_blocks.")):
+        if isinstance(m, torch.nn.Linear) and name.startswith(tuple(praefixe)):
             if not getattr(m, "_w8_eingebaut", False):
                 m.forward = _neues_forward(m)
                 m._w8_eingebaut = True
