@@ -17,6 +17,9 @@ Umgebung:
   FT_WAN_FRAMES    Standard 33 (4k+1)          FT_WAN_GROESSE  Standard 1280x704 (B x H)
   FT_WAN_SCHRITTE  Standard 50                 FT_WAN_CFG      Standard 5.0
   FT_WAN_PROMPTS   Komma-Liste aus MOTIVE (Standard katzen)
+  FT_WAN_PORT      CFG auf zwei Karten: der unbedingte Durchlauf laeuft in einem Helfer-Prozess auf der zweiten Karte
+                   (FT_WAN_ROLLE=helfer, gleiche Umgebung, eigene HIP_VISIBLE_DEVICES), Verbindung ueber 127.0.0.1:PORT
+                   mit dem Schluessel aus FT_WAN_SCHLUESSEL. Start beider Prozesse: scripts\wan_zwei_karten.ps1
 Start (Karte frei):  scripts\profil_schritt.ps1 -Karte 1 -Praezision mixed `
       -Skript ..\.claude\worktrees\mi50-vllm-vorabtest-ea64c0\api\test_wan.py   (Gold: -Praezision fp32)
 Ergebnis: api\test_output\wan\*.mp4, *_bilder.png (5 Frames), *.npy (alle Frames uint8), ergebnisse_<praez>.jsonl"""
@@ -28,6 +31,7 @@ import time
 from contextlib import nullcontext
 
 import numpy as np
+from multiprocessing.connection import Client, Listener
 
 API = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, API)
@@ -43,6 +47,8 @@ import wan_dit as wd  # noqa: E402
 GOLD = not os.environ.get("FT_AUTOCAST")
 FUSION = os.environ.get("FT_WAN_FUSION", "1") == "1"  # Schichtfusionen (ausser im Ausgangsstand alt)
 DIR = os.environ.get("FT_WAN_DIR", r"D:\models\wan22-ti2v-5b")
+PORT = int(os.environ.get("FT_WAN_PORT") or 0)  # 0: CFG auf einer Karte
+ROLLE = os.environ.get("FT_WAN_ROLLE", "")
 AUS = os.environ.get("FT_AUS") or os.path.join(API, "test_output", "wan")
 NEG = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，"
        "残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，"
@@ -104,15 +110,9 @@ def main():
     schritte = int(os.environ.get("FT_WAN_SCHRITTE", "50"))
     cfg = float(os.environ.get("FT_WAN_CFG", "5.0"))
     motive = [x.strip() for x in os.environ.get("FT_WAN_PROMPTS", "katzen").split(",") if x.strip()]
-    device = torch.device("cuda:0")
-    torch.cuda.set_device(device)
-    gesamt = torch.cuda.get_device_properties(device).total_memory
-    torch.cuda.set_per_process_memory_fraction((gesamt - 4 * 2**30) / gesamt, device)  # Luft fuer ZLUDA/MIOpen
-    flash_gfx906.pruefe_geraet(device)
-    worker.rocblas_ohne_atomics()
-    wd.GOLD = GOLD
+    device = karte_einrichten()
     print(f"Wan 5B ({praez}): Stufen {stufen}, {breite}x{hoehe}, {frames} Frames, {schritte} Schritte, CFG {cfg}, "
-          f"Motive {motive}", flush=True)
+          f"Motive {motive}, {'zwei Karten (CFG geteilt)' if PORT and cfg != 1.0 else 'eine Karte'}", flush=True)
 
     # 1. Text (UMT5-XXL fp32, ~23 GB) kodieren und freigeben
     t0 = time.time()
@@ -127,6 +127,10 @@ def main():
           f"{neg.shape[1]}; {time.time() - t0:.1f} s), Encoder freigegeben", flush=True)
     for m, t in list(texte.items()) + [("neg", neg)]:
         assert torch.isfinite(t).all(), f"T5-Ausgabe {m} nicht endlich"
+    helfer = None
+    if PORT and cfg != 1.0:  # erst jetzt: der Helfer laedt seinen DiT, waehrend hier der Text-Encoder laeuft
+        helfer = verbinden()
+        helfer.send(("neg", neg.cpu()))
 
     # 2. DiT
     t0 = time.time()
@@ -140,6 +144,8 @@ def main():
         n16 = min(n_schritte - 1, max(1, round(n_schritte * anteil))) if anteil and n_schritte > 1 else 0
         flash_gfx906.waehle(flash)
         wd.FUSION = FUSION and stufe != "alt"  # Ausgangsstand ohne Schichtfusionen (scripts\wan_fusion.py)
+        if helfer:
+            helfer.send(("stufe", flash, wd.FUSION))
         flash_gfx906.TURBO, w8a8.AKTIV, w8a8.GLATT = (False, False, False) if n16 else (turbo, an_w8, False)
         lf, lh, lw = (n_frames - 1) // 4 + 1, hoehe // 16, breite // 16
         g = torch.Generator(device="cpu").manual_seed(11)
@@ -154,8 +160,13 @@ def main():
                 if n16 and i == n16:
                     flash_gfx906.TURBO, w8a8.AKTIV = turbo, an_w8
                 t = sig[i].item() * 1000
-                vc = modell(x, t, c_emb)
-                vu = modell(x, t, u_emb) if cfg != 1.0 else vc
+                if helfer:  # unbedingter Durchlauf gleichzeitig auf der zweiten Karte
+                    helfer.send(("schritt", x.cpu(), t, flash_gfx906.TURBO, w8a8.AKTIV))
+                    vc = modell(x, t, c_emb)
+                    vu = helfer.recv().to(device)
+                else:
+                    vc = modell(x, t, c_emb)
+                    vu = modell(x, t, u_emb) if cfg != 1.0 else vc
                 x = x + (sig[i + 1] - sig[i]).item() * (vu + cfg * (vc - vu))
                 torch.cuda.synchronize(device)
         t_entr = time.time() - t0
@@ -205,7 +216,8 @@ def main():
         durchl = schritte * (2 if cfg != 1.0 else 1)
         fl = durchl * flops(modell, L)
         zeile = {"motiv": motiv, "stufe": stufe, "frames": frames, "breite": breite, "hoehe": hoehe, "steps": schritte,
-                 "cfg": cfg, "durchlaeufe": durchl, "token": L, "praezision": praez, "denoise_s": round(t_entr, 2),
+                 "cfg": cfg, "durchlaeufe": durchl, "karten": 2 if helfer else 1,
+                 "token": L, "praezision": praez, "denoise_s": round(t_entr, 2),
                  "je_durchlauf_s": round(t_entr / durchl, 3), "latent_endlich": bool(torch.isfinite(lat).all()),
                  "spitze_dit_gb": round(torch.cuda.max_memory_allocated(device) / 2**30, 2), "flops": fl,
                  "tflops_eff": round(fl / t_entr / 1e12, 2), "pfad": ziel}
@@ -213,6 +225,9 @@ def main():
         print(f"[{n}/{len(liste)}] {motiv} {stufe}: Entrauschen {t_entr:.1f} s ({t_entr / durchl:.2f} s je Durchlauf, "
               f"L {L}), Spitze {zeile['spitze_dit_gb']:.1f} GB, {zeile['tflops_eff']:.2f} TF"
               f"{'' if zeile['latent_endlich'] else ', NaN/Inf!'}", flush=True)
+    if helfer:
+        helfer.send(("ende",))
+        helfer.close()
     # 4. DiT freigeben, dann dekodieren (der Wan-VAE braucht allein 15-19 GB: Cache je Faltung, 704x1280x512)
     del modell
     gc.collect()
@@ -232,5 +247,72 @@ def main():
     print("fertig", flush=True)
 
 
+def karte_einrichten():
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    gesamt = torch.cuda.get_device_properties(device).total_memory
+    torch.cuda.set_per_process_memory_fraction((gesamt - 4 * 2**30) / gesamt, device)  # Luft fuer ZLUDA/MIOpen
+    flash_gfx906.pruefe_geraet(device)
+    worker.rocblas_ohne_atomics()
+    wd.GOLD = GOLD
+    return device
+
+
+def _schluessel():
+    s = os.environ.get("FT_WAN_SCHLUESSEL", "")
+    if len(s) < 16:
+        raise SystemExit(r"FT_WAN_SCHLUESSEL fehlt (scripts\wan_zwei_karten.ps1 setzt ihn)")
+    return s.encode()
+
+
+def verbinden(warten_s=600):
+    """Hauptprozess: Verbindung zum Helfer (der laedt parallel seinen DiT und lauscht dann)."""
+    t0 = time.time()
+    while True:
+        try:
+            return Client(("127.0.0.1", PORT), authkey=_schluessel())
+        except (ConnectionRefusedError, OSError):
+            if time.time() - t0 > warten_s:
+                raise
+            time.sleep(2)
+
+
+def helfer_main():
+    """Helfer auf der zweiten Karte: rechnet je Schritt den unbedingten Durchlauf (Negativ-Prompt) mit demselben DiT
+    und denselben Kerneln wie der Hauptprozess; Ergebnis daher bitgleich zum Lauf auf einer Karte."""
+    device = karte_einrichten()
+    t0 = time.time()
+    modell = wd.dit_laden(DIR, device, torch.float32)
+    n8 = 0 if GOLD else w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
+    torch.cuda.empty_cache()
+    print(f"Helfer: DiT geladen ({time.time() - t0:.1f} s, {n8} Schichten int8+fp16), warte auf 127.0.0.1:{PORT}",
+          flush=True)
+    ac = nullcontext() if GOLD else torch.autocast("cuda", dtype=torch.float16)
+    with Listener(("127.0.0.1", PORT), authkey=_schluessel()) as lst, lst.accept() as c:
+        neg, u_emb, n = None, None, 0
+        while True:
+            try:
+                msg = c.recv()
+            except EOFError:
+                break
+            if msg[0] == "neg":
+                neg, u_emb = msg[1].to(device), None
+            elif msg[0] == "stufe":
+                flash_gfx906.waehle(msg[1])
+                wd.FUSION = msg[2]
+            elif msg[0] == "schritt":
+                _, x, t, turbo, an_w8 = msg
+                flash_gfx906.TURBO, w8a8.AKTIV = turbo, an_w8
+                with torch.no_grad(), ac:
+                    if u_emb is None:
+                        u_emb = modell.text(neg)
+                    v = modell(x.to(device), t, u_emb)
+                c.send(v.cpu())
+                n += 1
+            elif msg[0] == "ende":
+                break
+    print(f"Helfer: {n} Durchlaeufe, beendet", flush=True)
+
+
 if __name__ == "__main__":
-    main()
+    helfer_main() if ROLLE == "helfer" else main()
