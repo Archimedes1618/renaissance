@@ -68,11 +68,15 @@ ZEILEN = [  # Modell, Fall, Ausgangsstand s, superspeed s
     ("FLUX 3 Image Klein", "image 2048 px, 16 steps", 415.5, 167.2),
     ("Wan 2.2 TI2V-5B", "video 720p, 33 frames, 50 steps, CFG", 799.0, 355.0),
     ("Wan 2.2 TI2V-5B, two cards", "same clip, CFG split across both cards", 799.0, 180.0),
+    # LongCat: Ausgangsstand passt nur je Block auf die Karte -> je Schritt = Block x 48 (docs\longcat_avatar_messung.md);
+    # zwei Karten = superspeed-Hochrechnung / gemessenem Context-Parallel-Faktor 1,83
+    ("LongCat-Video-Avatar 1.6 *", "talking video 736×544, per step", 275.8, 112.4),
+    ("LongCat-Video-Avatar 1.6, two cards *", "context parallel across both cards", 275.8, 112.4 / 1.83),
 ]
 W, ZH = 1100, 58
 X0, X1 = 360, 1000
 TOP = 118
-s = Svg(W, TOP + ZH * len(ZEILEN) + 70)
+s = Svg(W, TOP + ZH * len(ZEILEN) + 90)
 s.text(32, 42, "Speed-up with Renaissance superspeed", 22, INK, weight="bold")
 s.text(32, 68, "Denoising time of the project's starting point divided by superspeed, same model, same inputs, one "
                "AMD Instinct MI60 (gfx906) unless noted", 13, INK2)
@@ -98,6 +102,8 @@ for i, (modell, fall, alt, neu) in enumerate(ZEILEN):
     s.text(xv(f) + 58, y + 26, f"{alt:.0f} s → {neu:.0f} s", 12.5, INK2)
 s.text(32, TOP + ZH * len(ZEILEN) + 44, "Starting point (24 Nov 2026): original La Ruota flash kernel, fp16 mixed "
        "precision, no int8 paths. Text encoder and VAE not included. Details: docs/ in this repository.", 12, MUTED)
+s.text(32, TOP + ZH * len(ZEILEN) + 64, "* LongCat does not fit on one card in fp16: one transformer block measured per "
+       "stage, step time = block × 48 (real superspeed run: 109 s per step, 60 s on two cards).", 12, MUTED)
 s.schreibe("readme_speedup")
 
 # --- 2. Stufen FLUX.2 klein base 4B, 2048 px ---------------------------------------------------------------------

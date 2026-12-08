@@ -33,8 +33,13 @@ slower still.
 | FLUX 3 Image Klein | image, 16 steps, 1024 / 2048 px | 59.2 s / 416 s | 23.7 s / 167 s | **2.5× / 2.5×** |
 | Wan 2.2 TI2V-5B | video 720p, 33 frames, 50 steps, CFG | 799 s | 355 s (one card), 180 s (two cards) | **2.3×**, **4.4×** on two cards |
 | Wan 2.2 TI2V-5B | video 720p, 121 frames (5 s), two cards | – | 20 min denoising, about 26 min per clip | – |
-| LongCat-Video-Avatar 1.6 (13.6B) | talking video from photo + audio, 736×544 | does not fit on one card in bf16 | 71 s of video in 5 h 55 min, peak 24.1 GB | runs at all |
+| LongCat-Video-Avatar 1.6 (13.6B) | talking video from photo + audio, 736×544, per step | 276 s ¹ | 109 s (one card), 60 s (two cards, context parallel) | **2.5×** ¹, **4.5×** ¹ on two cards |
+| LongCat-Video-Avatar 1.6 (13.6B) | 71 s showcase video, 22 sections, one card | does not fit on one card in fp16 | 5 h 55 min, peak 24.1 GB (projected about 3 h 20 min on two cards) | – |
 | FLUX.2 klein base 4B LoRA training | 512 px, batch 1, per step | 9.75 s (bf16) | 1.60 s (mixed + int8 base) | **6×** |
+
+¹ LongCat does not fit on one 32 GB card in fp16, so the baseline exists only per transformer block. One block was
+measured at every stage under identical conditions (5.75 s baseline, 2.34 s `superspeed`) and multiplied by 48
+blocks. The same projection gives 112 s for `superspeed`, 3 % above the 109 s measured in the real run.
 
 Reports with all numbers, settings and image comparisons (German):
 [presets and FLUX.2 4B](docs/zusammenfassung_presets.md) ·
@@ -78,7 +83,9 @@ hair. The reports show side-by-side comparisons.
   in bf16 would overflow fp16 (LongCat reaches 13.6 million in its FFN outputs). The VAE decodes in strips or tiles
   so that convolutions under ZLUDA do not need gigabytes of workspace.
 - **Two-card use**: the API server runs one worker per card. For Wan, CFG is split across both cards (conditional
-  and unconditional pass in parallel), bit-identical to the one-card result.
+  and unconditional pass in parallel), bit-identical to the one-card result. LongCat uses context parallelism
+  (Ulysses, from the original code) with the exchange routed through pinned host memory, because ZLUDA has no NCCL
+  and direct card-to-card copies are unreliable here: 1.83× per step on two cards.
 - **HTTP API server and GUI** for FLUX.2 image generation with LoRAs, reference images and a job queue, compatible
   with the Unsloth Studio endpoints used by the APG test scripts ([api/README.md](api/README.md),
   [gui/README.md](gui/README.md)).
