@@ -186,17 +186,31 @@ Rohwerte: `docs\results\wan_zwei_karten.jsonl`.
     jetzt schneller als speed in der ersten Messung.
   - `superspeed` eignet sich für Entwürfe und Seed-Suche.
 
-## Hochrechnung 121 Frames (5 s Clip, L = 27 280)
+## 121 Frames (5 s Clip, L = 27 280), zwei Karten
 
-Nicht gemessen. Rechnung:
+`scripts\wan_zwei_karten.ps1` mit `FT_WAN_FRAMES=121`, 1280×704, 50 Schritte, CFG 5, Prompt „katzen“.
 
-- GEMM und Attention aus dem Vorabtest: superspeed 23,1 s je Durchlauf.
-- Dazu der gemessene Rest: 33 Frames ≈ 0,15 s, linear in L hochgerechnet ≈ 0,5 s.
-- Ergibt ≈ 24 s je Durchlauf, also ≈ 40 min für 50 Schritte mit CFG, plus ≈ 3,5 min VAE.
-- Bei 121 Frames entfallen rund 70 % auf die Attention; jeder Gewinn bei Flash/Turbo wirkt dort fast voll.
-- Speicher: Der VAE dekodiert kausal in Frame-Gruppen, seine Spitze wächst nicht mit der Clip-Länge. Die DiT-Aktivierungen
-  brauchen wenige GB (das größte Zwischenergebnis, ffn.0 in int32, 1,6 GB). Ein Lauf mit 121 Frames ist also möglich, aber nicht geprüft.
-- **Zwei Karten:** Mit CFG auf zwei Karten (siehe oben) sind es ≈ 20 min für 5 s in 720p.
+| Stufe | Entrauschen | je Schritt (beide Karten) | Spitze DiT | VAE | Clip gesamt |
+|---|---|---|---|---|---|
+| superspeed | **20,1 min** (1 203 s) | 24,1 s | 18,2 GB | 3,5 min (Spitze 21,1 GB) | ≈ 26 min |
+| quality | 30,9 min (1 851 s) | 37,0 s | 18,3 GB | 3,5 min | ≈ 37 min |
+
+- **Hochrechnung bestätigt:** Vorhergesagt waren für superspeed ≈ 24 s je Durchlauf und ≈ 20 min auf zwei Karten.
+  Die Messung trifft das genau. Bei dieser Länge entfallen rund 70 % auf die Attention.
+- **Gesamtzeit:** Dazu kommen einmal je Prompt der Text-Encoder (72 s) und das Laden des DiT (≈ 1 min).
+- **Speicher:**
+  - Der DiT braucht bei 27 280 Token 18,2 GB.
+  - Der VAE braucht 21,1 GB, kaum mehr als bei 33 Frames (20,6 GB), weil er kausal in Frame-Gruppen dekodiert.
+  - Beides passt ohne Auslagern in den geteilten Speicher.
+- **Bild:**
+  - Beide Clips zeigen über 5 s dieselbe Szene: Spotlight-Bühne, zwei boxende Katzen, durchgehend dieselben Figuren
+    und Kostüme, flüssige Bewegung. Fehler sind keine sichtbar.
+  - superspeed und quality unterscheiden sich wie bei 33 Frames nur in Details, z. B. der Jackenfarbe der rechten
+    Katze (18,6 dB zueinander).
+  - Gold (fp32) würde bei 121 Frames mehrere Stunden dauern und wurde nicht gerechnet.
+
+Bildstreifen superspeed: `docs\results\wan5b_katzen_121f_superspeed.jpg`, Clip:
+`docs\results\wan5b_katzen_121f_superspeed.mp4`, Rohwerte: `docs\results\wan_121f.jsonl`.
 
 ## Rohwerte
 
