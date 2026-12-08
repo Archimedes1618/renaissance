@@ -251,7 +251,7 @@ def _konv3d_streifen(conv, x):
     to, ho, wo = t - kt + 1, h - kh + 1, w - kw + 1
     groesse = c * kt * kh * kw * to * ho * wo * (2 if torch.is_autocast_enabled() else x.element_size())
     if groesse <= VOL2COL_GRENZE or tuple(conv.stride) != (1, 1, 1) or tuple(conv.dilation) != (1, 1, 1):
-        return F.conv3d(x, conv.weight, conv.bias)
+        return F.conv3d(x, conv.weight, conv.bias, conv.stride, 0, conv.dilation)
     zeilen = max(1, int(ho * VOL2COL_GRENZE / groesse))
     aus = None
     for r0 in range(0, ho, zeilen):
