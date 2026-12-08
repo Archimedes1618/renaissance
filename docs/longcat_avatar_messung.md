@@ -34,6 +34,8 @@ Showcase-Video: Foto plus 71 s TTS-Tonspur, 736×544, 22 Abschnitte, 1773 Frames
 
 Das ergibt etwa 300 s Rechenzeit pro Videosekunde. Die Rohdaten stehen in `docs\results\avatar_showcase.jsonl`, eine Zeile pro Lauf.
 
+Das Video liegt unter `docs\results\avatar_showcase_superspeed.mp4`, Einzelbilder daraus unter `docs\results\avatar_showcase_superspeed_bilder.png`.
+
 ## Was nötig war
 
 | Problem | Ursache | Lösung |
