@@ -235,6 +235,9 @@ def main():
         zeiten.append(time.time() - t0)
         arr = (out[0] * 255).astype(np.uint8)
         frames.append(arr)
+        teil = os.path.join(AUS, f"{name}_teile")
+        os.makedirs(teil, exist_ok=True)
+        la.video_mit_ton(os.path.join(teil, "abschnitt_01.mp4"), arr, None, fps=FPS)  # Zwischenstand ohne Ton
         log(f"Abschnitt 1/{n_seg}: {zeiten[-1]:.1f} s, {arr.shape[0]} Frames {arr.shape[2]}x{arr.shape[1]}, "
             f"Spitze {torch.cuda.max_memory_allocated(device) / 2**30:.1f} GB, endlich {bool(np.isfinite(out).all())}")
         video = [Image.fromarray(a) for a in arr]
@@ -255,6 +258,7 @@ def main():
             zeiten.append(time.time() - t0)
             arr = (out[0] * 255).astype(np.uint8)
             frames.append(arr[NUM_COND:])
+            la.video_mit_ton(os.path.join(teil, f"abschnitt_{s + 1:02d}.mp4"), arr[NUM_COND:], None, fps=FPS)
             video = [Image.fromarray(a) for a in arr]
             log(f"Abschnitt {s + 1}/{n_seg}: {zeiten[-1]:.1f} s, Spitze "
                 f"{torch.cuda.max_memory_allocated(device) / 2**30:.1f} GB")

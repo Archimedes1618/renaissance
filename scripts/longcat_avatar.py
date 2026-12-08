@@ -299,7 +299,8 @@ def audio_laden(pfad, sr=16000):
 
 
 def video_mit_ton(pfad, frames, audio_pfad, fps=25):
-    """frames uint8 [F, H, W, 3] -> mp4 (libx264) mit der Tonspur aus audio_pfad (AAC, auf die Videolaenge gekuerzt)."""
+    """frames uint8 [F, H, W, 3] -> mp4 (libx264) mit der Tonspur aus audio_pfad (AAC, auf die Videolaenge gekuerzt;
+    audio_pfad None: ohne Ton, z. B. fuer Zwischenstaende je Abschnitt)."""
     import av
     from fractions import Fraction
     dauer = len(frames) / fps
@@ -307,13 +308,17 @@ def video_mit_ton(pfad, frames, audio_pfad, fps=25):
         vs = aus.add_stream("libx264", rate=fps)
         vs.width, vs.height, vs.pix_fmt = frames.shape[2], frames.shape[1], "yuv420p"
         vs.options = {"crf": "16", "preset": "medium"}
-        ast = aus.add_stream("aac", rate=48000)
-        ast.layout = "stereo"
+        ast = None
+        if audio_pfad:
+            ast = aus.add_stream("aac", rate=48000)
+            ast.layout = "stereo"
         for fr in frames:
             for p in vs.encode(av.VideoFrame.from_ndarray(fr, format="rgb24")):
                 aus.mux(p)
         for p in vs.encode():
             aus.mux(p)
+        if ast is None:
+            return
         with av.open(audio_pfad) as ein:
             r = av.AudioResampler(format="fltp", layout="stereo", rate=48000)
             n = 0
