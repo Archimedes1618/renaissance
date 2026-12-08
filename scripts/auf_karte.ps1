@@ -1,6 +1,7 @@
-# Startet scripts\mi50_vllm_vorabtest.py auf einer Karte mit derselben Umgebung wie scripts\profil_schritt.ps1
-# (ZLUDA, HIP 5.7). Die Karte muss frei sein. Weitere Argumente gehen an das Skript (Teile: bw gemm qk flash).
-param([int]$Karte = 1, [string[]]$Teile = @(), [string]$Skript = "mi50_vllm_vorabtest.py")
+# Startet ein Python-Skript aus scripts\ (oder einen relativen Pfad dazu) auf einer Karte mit derselben Umgebung wie
+# scripts\profil_schritt.ps1 (ZLUDA, HIP 5.7). Die Karte muss frei sein. -Teile geht als Argumente an das Skript.
+# Beispiel: scripts\auf_karte.ps1 -Karte 1 -Skript longcat_pruefen.py -Teile attn,vae
+param([int]$Karte = 1, [string[]]$Teile = @(), [Parameter(Mandatory = $true)][string]$Skript)
 $hip = "C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7\"
 $env:HIP_PATH = $hip; $env:HIP_PATH_57 = $hip
 $env:PATH = $hip + "bin;C:\flux-train\zluda;C:\flux-train\venv-zluda\Scripts;" + $env:PATH

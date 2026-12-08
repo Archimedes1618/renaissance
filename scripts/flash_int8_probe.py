@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Obergrenzen-Test (29.11.2026): Wie schnell waere der Flash-Kernel v5, wenn Q·K^T in int8 mit v_dot4_i32_i8 liefe
 (wie SageAttention: Q und K vorab blockweise in int8, Skalen in die Softmax-Skala gefaltet)?
 Variante "v5-int8QK" liest dieselben fp16-Kacheln, rechnet Q·K^T aber mit sdot4 ueber die halbe Breite (so viele

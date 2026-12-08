@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Pruefung und Feinabstimmung des neuen Kernels (01.12.2026; S64 aus flash_slotmajor_sweep.py = BC 64, slot-major,
 V-Pipeline, ohne Dropout-Zweig, ohne K-Prefetch).
 1) Genauigkeit gegen fp32 bei krummen Sequenzlaengen (Randbehandlung, k < Sk / r < Sq), Vergleich mit v6.

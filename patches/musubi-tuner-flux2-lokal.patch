@@ -1,10 +1,11 @@
+diff --git a/src/musubi_tuner/flux_2/flux2_models.py b/src/musubi_tuner/flux_2/flux2_models.py
+index ff9d71a..5420708 100644
 --- a/src/musubi_tuner/flux_2/flux2_models.py
 +++ b/src/musubi_tuner/flux_2/flux2_models.py
-@@ -13,6 +13,18 @@
- from musubi_tuner.modules.attention import attention as unified_attention
+@@ -14,6 +14,122 @@ from musubi_tuner.modules.attention import attention as unified_attention
  
  from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
-+
+ 
 +# Lokale Erweiterung (C:\flux-train): Residual-Strom unter fp16-Autocast in fp32 halten (Standard an; FT_RESIDUAL_FP32=0 aus)
 +import os as _os
 +
@@ -16,10 +17,115 @@
 +    if _FT_RESIDUAL_FP32 and torch.is_autocast_enabled():
 +        return gate.float() * out.float()
 +    return gate * out
- 
++
++
++# Lokale Erweiterung (C:\flux-train, 05.12.2026, docs\plan_flux2_optimierung.md Ansatz 7): QK-Norm + RoPE (+ q/k/v-
++# Verkettung im Doppelblock) als ein Kernel. FT_QK_ROPE wird vom API-Worker gesetzt (scripts\qk_rope.anwenden);
++# None = PyTorch-Weg wie bisher. Greift nur ohne Gradienten, mit fp16-qkv (Autocast) und Batch 1, sonst PyTorch-Weg.
++FT_QK_ROPE = None
++
++
++def _ft_qkr(qkv: Tensor, *pes: Tensor) -> bool:
++    return (FT_QK_ROPE is not None and not torch.is_grad_enabled() and qkv.dtype == torch.float16
++            and qkv.shape[0] == 1 and qkv.stride(-1) == 1 and all(p.dtype == torch.float32 for p in pes))
++
++
++# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 7): x + gate * linear(eingang) als ein Kernel (int8-
++# Dequant bzw. fp16-Ausgabe, Gate und Residual-Addition in-place in den fp32-Residual-Strom). FT_GATE_RES vom
++# API-Worker gesetzt (scripts\gate_res.anwenden, liefert None wenn nicht anwendbar); None = PyTorch-Weg.
++FT_GATE_RES = None
++
++
++def _ft_gate_res(x: Tensor, gate: Tensor, linear: nn.Module, eingang: Tensor) -> Tensor:
++    if (FT_GATE_RES is not None and _FT_RESIDUAL_FP32 and not torch.is_grad_enabled() and torch.is_autocast_enabled()
++            and x.dtype == torch.float32 and x.is_contiguous() and x.shape[0] == 1):
++        r = FT_GATE_RES(x, gate, linear, eingang)
++        if r is not None:
++            return r
++    return x + _ft_gp(gate, linear(eingang))
++
++
++# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 7): wie _ft_gate_res, Eingang aber
++# [attn | silu(mlp[..., :F]) * mlp[..., F:]] (attn None im Doppelblock-MLP). FT_SWIGLU_RES vom API-Worker gesetzt
++# (scripts\gate_res.anwenden_swiglu: SwiGLU, Verkettung und int8-Quantisierung in einem Kernel); None = PyTorch-Weg.
++FT_SWIGLU_RES = None
++
++
++def _ft_swiglu_res(x: Tensor, gate: Tensor, linear: nn.Module, act: nn.Module, attn, mlp: Tensor) -> Tensor:
++    if (FT_SWIGLU_RES is not None and FT_GATE_RES is not None and type(act) is SiLUActivation and _FT_RESIDUAL_FP32
++            and not torch.is_grad_enabled() and torch.is_autocast_enabled() and x.dtype == torch.float32
++            and x.is_contiguous() and x.shape[0] == 1):
++        r = FT_SWIGLU_RES(x, gate, linear, attn, mlp)
++        if r is not None:
++            return r
++    eingang = act(mlp) if attn is None else torch.cat((attn, act(mlp)), 2)
++    return _ft_gate_res(x, gate, linear, eingang)
++
++
++# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 7): linear((1 + scale) * LayerNorm(x) + shift) mit
++# LayerNorm, Modulation und int8-Quantisierung (bzw. fp16-Wandlung) in einem Kernel. FT_LN_MOD vom API-Worker gesetzt
++# (scripts\ln_mod.anwenden, liefert None wenn nicht anwendbar); None = PyTorch-Weg. Nicht bitgleich (Welford).
++FT_LN_MOD = None
++
++
++def _ft_ln_mod_linear(x: Tensor, norm: nn.Module, scale: Tensor, shift: Tensor, linear: nn.Module) -> Tensor:
++    if (FT_LN_MOD is not None and not torch.is_grad_enabled() and torch.is_autocast_enabled()
++            and x.dtype == torch.float32 and x.is_contiguous() and x.shape[0] == 1
++            and type(norm) is nn.LayerNorm and norm.weight is None and norm.bias is None):
++        r = FT_LN_MOD(x, scale, shift, linear, norm.eps)
++        if r is not None:
++            return r
++    return linear((1 + scale) * norm(x) + shift)
++
++
++def _ft_attention_fertig(q: Tensor, k: Tensor, v: Tensor, attn_params) -> Tensor:
++    """attention() ohne RoPE: q, k schon normiert und gedreht, alle [B, H, L, D]."""
++    return unified_attention([q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)], attn_params=attn_params)
++
++
++# Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 9): K/V-Cache der Referenz-Token. Die Referenz-Token
++# stehen am Ende des Bildstroms (Doppelbloecke: [txt | x | ref], Einzelbloecke ebenso). FT_REF (vom API-Worker je
++# Modellaufruf gesetzt, sonst None): modus "fuellen" = normaler Durchlauf, K/V (nach QK-Norm und RoPE) der letzten R
++# Token je Block merken; modus "nutzen" = der Aufruf bekommt x ohne Referenz-Token, jeder Block haengt die gemerkten
++# K/V an (Queries nur fuer Text und Bild). Naeherung: die Referenz-K/V haengen ueber Modulation und Attention vom
++# Schritt ab.
++class FtRefCache:
++    def __init__(self, r: int):
++        self.r = r  # Anzahl Referenz-Token
++        self.kv = {}
++        self.modus = None
++        self.slot = None
++        self.i = 0
++
++    def start(self, modus, slot):
++        self.modus, self.slot, self.i = modus, slot, 0
++
++    def ende(self):
++        self.modus = None
++
++    def kv_anhaengen(self, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
++        schl = (self.slot, self.i)
++        self.i += 1
++        if self.modus == "fuellen":
++            self.kv[schl] = (k[:, :, -self.r:].clone(), v[:, :, -self.r:].clone())
++            return k, v
++        kr, vr = self.kv[schl]
++        return torch.cat((k, kr.to(k.dtype)), 2), torch.cat((v, vr.to(v.dtype)), 2)
++
++    def bytes(self) -> int:
++        return sum(t.numel() * t.element_size() for kv in self.kv.values() for t in kv)
++
++
++FT_REF = None
++
++
++def _ft_ref_aktiv() -> bool:
++    return FT_REF is not None and FT_REF.modus is not None and not torch.is_grad_enabled()
++
  # import logging
  # logger = logging.getLogger(__name__)
-@@ -598,6 +610,11 @@
+ # logging.basicConfig(level=logging.INFO)
+@@ -598,6 +714,11 @@ class Flux2(nn.Module):
          del x
          txt = self.txt_in(ctx)
          del ctx
@@ -31,38 +137,182 @@
          pe_x = self.pe_embedder(x_ids)
          del x_ids
          pe_ctx = self.pe_embedder(ctx_ids)
-@@ -749,7 +766,7 @@
+@@ -733,23 +854,43 @@ class SingleStreamBlock(nn.Module):
+     def _forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, Tensor], attn_params: AttentionParams) -> Tensor:
+         mod_shift, mod_scale, mod_gate = mod
+         del mod
+-        x_mod = (1 + mod_scale) * self.pre_norm(x) + mod_shift
++        lin1 = _ft_ln_mod_linear(x, self.pre_norm, mod_scale, mod_shift, self.linear1)
+         del mod_scale, mod_shift
+ 
+-        qkv, mlp = torch.split(self.linear1(x_mod), [3 * self.hidden_size, self.mlp_hidden_dim * self.mlp_mult_factor], dim=-1)
+-
+-        q, k, v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+-        del qkv
+-        q, k = self.norm(q, k, v)
++        qkv, mlp = torch.split(lin1, [3 * self.hidden_size, self.mlp_hidden_dim * self.mlp_mult_factor], dim=-1)
++        del lin1
++
++        if _ft_qkr(qkv, pe):  # lokale Erweiterung: QK-Norm + RoPE in einem Kernel, v bleibt eine Sicht auf qkv
++            H, L = self.num_heads, qkv.shape[1]
++            q = torch.empty(1, H, L, self.hidden_size // H, device=qkv.device, dtype=torch.float16)
++            k = torch.empty_like(q)
++            FT_QK_ROPE(qkv[0], H, self.norm, pe[0, 0], q[0], k[0])
++            v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=H)[2]
++            del qkv
++            if _ft_ref_aktiv():
++                k, v = FT_REF.kv_anhaengen(k, v)
++            attn = _ft_attention_fertig(q, k, v, attn_params)
++            del q, k, v, pe
++        elif _ft_ref_aktiv():  # lokale Erweiterung: Referenz-K/V-Cache (PyTorch-Weg)
++            q, k, v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
++            del qkv
++            q, k = self.norm(q, k, v)
++            q, k = apply_rope(q, k, pe)
++            k, v = FT_REF.kv_anhaengen(k, v)
++            attn = _ft_attention_fertig(q, k, v, attn_params)
++            del q, k, v, pe
++        else:
++            q, k, v = rearrange(qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
++            del qkv
++            q, k = self.norm(q, k, v)
+ 
+-        qkv_list = [q, k, v]
+-        del q, k, v
+-        attn = attention(qkv_list, pe, attn_params)
+-        del qkv_list, pe
++            qkv_list = [q, k, v]
++            del q, k, v
++            attn = attention(qkv_list, pe, attn_params)
++            del qkv_list, pe
  
          # compute activation in mlp stream, cat again and run second linear layer
-         output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
+-        output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
 -        return x + mod_gate * output
-+        return x + _ft_gp(mod_gate, output)
++        return _ft_swiglu_res(x, mod_gate, self.linear2, self.mlp_act, attn, mlp)
  
      def forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, Tensor], attn_params: AttentionParams) -> Tensor:
          if self.training and self.gradient_checkpointing:
-@@ -858,15 +875,15 @@
+@@ -820,53 +961,79 @@ class DoubleStreamBlock(nn.Module):
+         del img_mod1, img_mod2, txt_mod1, txt_mod2
+ 
+         # prepare image for attention
+-        img_modulated = self.img_norm1(img)
+-        img_modulated = (1 + img_mod1_scale) * img_modulated + img_mod1_shift
++        img_qkv = _ft_ln_mod_linear(img, self.img_norm1, img_mod1_scale, img_mod1_shift, self.img_attn.qkv)
+         del img_mod1_scale, img_mod1_shift
+ 
+-        img_qkv = self.img_attn.qkv(img_modulated)
+-        del img_modulated
+-        img_q, img_k, img_v = rearrange(img_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+-        del img_qkv
+-        img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+-
+         # prepare txt for attention
+-        txt_modulated = self.txt_norm1(txt)
+-        txt_modulated = (1 + txt_mod1_scale) * txt_modulated + txt_mod1_shift
++        txt_qkv = _ft_ln_mod_linear(txt, self.txt_norm1, txt_mod1_scale, txt_mod1_shift, self.txt_attn.qkv)
+         del txt_mod1_scale, txt_mod1_shift
+-        txt_qkv = self.txt_attn.qkv(txt_modulated)
+-        del txt_modulated
+-        txt_q, txt_k, txt_v = rearrange(txt_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
+-        del txt_qkv
+-        txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
+-
+-        txt_len = txt_q.shape[2]
+-        q = torch.cat((txt_q, img_q), dim=2)
+-        del txt_q, img_q
+-        k = torch.cat((txt_k, img_k), dim=2)
+-        del txt_k, img_k
+-        v = torch.cat((txt_v, img_v), dim=2)
+-        del txt_v, img_v
+-
+-        pe = torch.cat((pe_ctx, pe), dim=2)
+-        del pe_ctx
+-        qkv_list = [q, k, v]
+-        del q, k, v
+-        attn = attention(qkv_list, pe, attn_params)
+-        del qkv_list, pe
++
++        if _ft_qkr(img_qkv, pe, pe_ctx) and _ft_qkr(txt_qkv):
++            # lokale Erweiterung: QK-Norm + RoPE je Strom in einem Kernel, direkt an die Stelle im verketteten q/k/v
++            H, txt_len = self.num_heads, txt_qkv.shape[1]
++            q = torch.empty(1, H, txt_len + img_qkv.shape[1], self.hidden_size // H, device=img_qkv.device,
++                            dtype=torch.float16)
++            k, v = torch.empty_like(q), torch.empty_like(q)
++            FT_QK_ROPE(txt_qkv[0], H, self.txt_attn.norm, pe_ctx[0, 0], q[0], k[0], v[0], 0)
++            FT_QK_ROPE(img_qkv[0], H, self.img_attn.norm, pe[0, 0], q[0], k[0], v[0], txt_len)
++            del img_qkv, txt_qkv, pe_ctx, pe
++            if _ft_ref_aktiv():
++                k, v = FT_REF.kv_anhaengen(k, v)
++            attn = _ft_attention_fertig(q, k, v, attn_params)
++            del q, k, v
++        elif _ft_ref_aktiv():  # lokale Erweiterung: Referenz-K/V-Cache (PyTorch-Weg)
++            img_q, img_k, img_v = rearrange(img_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
++            del img_qkv
++            img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
++            txt_q, txt_k, txt_v = rearrange(txt_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
++            del txt_qkv
++            txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
++            txt_len = txt_q.shape[2]
++            q, k = apply_rope(torch.cat((txt_q, img_q), dim=2), torch.cat((txt_k, img_k), dim=2),
++                              torch.cat((pe_ctx, pe), dim=2))
++            v = torch.cat((txt_v, img_v), dim=2)
++            del txt_q, img_q, txt_k, img_k, txt_v, img_v, pe_ctx, pe
++            k, v = FT_REF.kv_anhaengen(k, v)
++            attn = _ft_attention_fertig(q, k, v, attn_params)
++            del q, k, v
++        else:
++            img_q, img_k, img_v = rearrange(img_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
++            del img_qkv
++            img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
++            txt_q, txt_k, txt_v = rearrange(txt_qkv, "B L (K H D) -> K B H L D", K=3, H=self.num_heads)
++            del txt_qkv
++            txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
++
++            txt_len = txt_q.shape[2]
++            q = torch.cat((txt_q, img_q), dim=2)
++            del txt_q, img_q
++            k = torch.cat((txt_k, img_k), dim=2)
++            del txt_k, img_k
++            v = torch.cat((txt_v, img_v), dim=2)
++            del txt_v, img_v
++
++            pe = torch.cat((pe_ctx, pe), dim=2)
++            del pe_ctx
++            qkv_list = [q, k, v]
++            del q, k, v
++            attn = attention(qkv_list, pe, attn_params)
++            del qkv_list, pe
+         txt_attn, img_attn = attn[:, :txt_len], attn[:, txt_len:]
          del attn
  
          # calculate the img blocks
 -        img = img + img_mod1_gate * self.img_attn.proj(img_attn)
-+        img = img + _ft_gp(img_mod1_gate, self.img_attn.proj(img_attn))
++        img = _ft_gate_res(img, img_mod1_gate, self.img_attn.proj, img_attn)
          del img_mod1_gate, img_attn
 -        img = img + img_mod2_gate * self.img_mlp((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift)
-+        img = img + _ft_gp(img_mod2_gate, self.img_mlp((1 + img_mod2_scale) * (self.img_norm2(img)) + img_mod2_shift))
-         del img_mod2_gate, img_mod2_scale, img_mod2_shift
+-        del img_mod2_gate, img_mod2_scale, img_mod2_shift
++        img_h = _ft_ln_mod_linear(img, self.img_norm2, img_mod2_scale, img_mod2_shift, self.img_mlp[0])
++        img = _ft_swiglu_res(img, img_mod2_gate, self.img_mlp[2], self.img_mlp[1], None, img_h)
++        del img_mod2_gate, img_mod2_scale, img_mod2_shift, img_h
  
          # calculate the txt blocks
 -        txt = txt + txt_mod1_gate * self.txt_attn.proj(txt_attn)
-+        txt = txt + _ft_gp(txt_mod1_gate, self.txt_attn.proj(txt_attn))
++        txt = _ft_gate_res(txt, txt_mod1_gate, self.txt_attn.proj, txt_attn)
          del txt_mod1_gate, txt_attn
 -        txt = txt + txt_mod2_gate * self.txt_mlp((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift)
-+        txt = txt + _ft_gp(txt_mod2_gate, self.txt_mlp((1 + txt_mod2_scale) * (self.txt_norm2(txt)) + txt_mod2_shift))
++        txt_h = _ft_ln_mod_linear(txt, self.txt_norm2, txt_mod2_scale, txt_mod2_shift, self.txt_mlp[0])
++        txt = _ft_swiglu_res(txt, txt_mod2_gate, self.txt_mlp[2], self.txt_mlp[1], None, txt_h)
++        del txt_h
          del txt_mod2_gate, txt_mod2_scale, txt_mod2_shift
          return img, txt
  
+diff --git a/src/musubi_tuner/flux_2/flux2_utils.py b/src/musubi_tuner/flux_2/flux2_utils.py
+index a61e97a..37f20f9 100644
 --- a/src/musubi_tuner/flux_2/flux2_utils.py
 +++ b/src/musubi_tuner/flux_2/flux2_utils.py
-@@ -327,6 +327,16 @@
+@@ -327,6 +327,16 @@ def compute_empirical_mu(image_seq_len: int, num_steps: int) -> float:
      return float(mu)
  
  
@@ -79,7 +329,7 @@
  def denoise(
      model: Flux2,
      # model input
-@@ -351,7 +361,7 @@
+@@ -351,7 +361,7 @@ def denoise(
              img_input = torch.cat((img_input, img_cond_seq), dim=1)
              img_input_ids = torch.cat((img_input_ids, img_cond_seq_ids), dim=1)
  
@@ -88,7 +338,7 @@
              pred = model(x=img_input, x_ids=img_input_ids, timesteps=t_vec, ctx=txt, ctx_ids=txt_ids, guidance=guidance_vec)
  
          if img_input_ids is not None:
-@@ -390,7 +400,7 @@
+@@ -390,7 +400,7 @@ def denoise_cfg(
              img_input = torch.cat((img_input, img_cond_seq), dim=1)
              img_input_ids = torch.cat((img_input_ids, img_cond_seq_ids), dim=1)
  
@@ -97,7 +347,7 @@
              pred_cond = model(x=img_input, x_ids=img_input_ids, timesteps=t_vec, ctx=txt, ctx_ids=txt_ids, guidance=None)
              pred_uncond = model(
                  x=img_input, x_ids=img_input_ids, timesteps=t_vec, ctx=uncond_txt, ctx_ids=uncond_txt_ids, guidance=None
-@@ -816,5 +826,11 @@
+@@ -816,5 +826,13 @@ def load_text_embedder(
      variant = model_version_info.qwen_variant
      is_8b = variant == "8B"
      tokenizer_id = "Qwen/Qwen3-8B" if is_8b else "Qwen/Qwen3-4B"
@@ -107,24 +357,28 @@
 +
 +    if not is_8b and os.environ.get("FT_QWEN3_TOKENIZER"):
 +        tokenizer_id = os.environ["FT_QWEN3_TOKENIZER"]
++    if is_8b and os.environ.get("FT_QWEN3_8B_TOKENIZER"):  # klein 9B: lokaler Qwen3-8B-Tokenizer (06.12.2026)
++        tokenizer_id = os.environ["FT_QWEN3_8B_TOKENIZER"]
      tokenizer, qwen3 = load_qwen3(ckpt_path, dtype, device, disable_mmap, state_dict, is_8b=is_8b, tokenizer_id=tokenizer_id)
      return Qwen3Embedder(tokenizer, qwen3)
+diff --git a/src/musubi_tuner/flux_2_generate_image.py b/src/musubi_tuner/flux_2_generate_image.py
+index 446f6d9..5a51b08 100644
 --- a/src/musubi_tuner/flux_2_generate_image.py
 +++ b/src/musubi_tuner/flux_2_generate_image.py
-@@ -28,6 +28,12 @@
- 
+@@ -29,6 +29,12 @@ import logging
  logger = logging.getLogger(__name__)
  logging.basicConfig(level=logging.INFO)
-+
+ 
 +# Lokale Erweiterung (C:\flux-train): Rechenpraezision des DiT per Umgebungsvariable FT_DIT_DTYPE
 +# (bf16 | fp16 | fp32). Standard hier: fp32 (auf der MI60 ~1,8x schneller als emuliertes bf16; fp16 laeuft ueber).
 +FT_DIT_DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[
 +    os.environ.get("FT_DIT_DTYPE", "fp32").lower()
 +]
- 
++
  
  class GenerationSettings:
-@@ -647,13 +653,13 @@
+     def __init__(self, device: torch.device, dit_weight_dtype: Optional[torch.dtype] = None):
+@@ -647,13 +653,13 @@ def generate(
  
      # image generation ######
      logger.info(f"Prompt: {context['prompt']}, Negative Prompt: {context_null['prompt'] if context_null is not None else 'N/A'}")
@@ -140,7 +394,7 @@
          ctx_null, ctx_null_ids = flux2_utils.prc_txt(negative_ctx_vec)
  
      # make first noise with packed shape
-@@ -661,7 +667,7 @@
+@@ -661,7 +667,7 @@ def generate(
      packed_latent_height, packed_latent_width = height // 16, width // 16
      noise_dtype = torch.float32
      noise = torch.randn(1, 128, packed_latent_height, packed_latent_width, dtype=noise_dtype, generator=seed_g, device="cpu").to(
@@ -149,7 +403,7 @@
      )
      x, x_ids = flux2_utils.prc_img(noise)
  
-@@ -670,7 +676,7 @@
+@@ -670,7 +676,7 @@ def generate(
      if control_latent is not None:
          ref_tokens, ref_ids = flux2_utils.pack_control_latent(control_latent)
          del control_latent  # free memory
@@ -158,7 +412,7 @@
          ref_ids = ref_ids.to(device)
      else:
          ref_tokens = None
-@@ -1103,7 +1109,7 @@
+@@ -1103,7 +1109,7 @@ def process_interactive(args: argparse.Namespace) -> None:
  def get_generation_settings(args: argparse.Namespace) -> GenerationSettings:
      device = torch.device(args.device)
  
@@ -167,6 +421,8 @@
      if args.fp8_scaled:
          dit_weight_dtype = None  # various precision weights, so don't cast to specific dtype
      elif args.fp8:
+diff --git a/src/musubi_tuner/flux_2_train_network.py b/src/musubi_tuner/flux_2_train_network.py
+index 0e8435f..7f310d1 100644
 --- a/src/musubi_tuner/flux_2_train_network.py
 +++ b/src/musubi_tuner/flux_2_train_network.py
 @@ -1,4 +1,5 @@
@@ -175,7 +431,7 @@
  from typing import Optional
  import torch
  
-@@ -42,6 +43,8 @@
+@@ -42,6 +43,8 @@ class Flux2NetworkTrainer(NetworkTrainer):
      def handle_model_specific_args(self, args):
          self.model_version_info = flux2_utils.FLUX2_MODEL_INFO[args.model_version]
          self.dit_dtype = torch.float16 if args.mixed_precision == "fp16" else torch.bfloat16
@@ -184,7 +440,29 @@
          self._i2v_training = False
          self._control_training = False  # this means video training, not control image training
          self.default_guidance_scale = 4.0  # CFG scale for inference for base models
-@@ -354,6 +357,10 @@
+@@ -247,6 +250,21 @@ class Flux2NetworkTrainer(NetworkTrainer):
+         )
+         return model
+ 
++    def on_transformer_loaded(self, args, accelerator, transformer):
++        super().on_transformer_loaded(args, accelerator, transformer)
++        # Lokale Erweiterung (C:\flux-train, 05.12.2026, Plan Ansatz 11): int8-Basis im Training (FT_TRAIN_W8A8 =
++        # "vor" | "voll", scripts\w8a8_training.py). Vor network.apply_to, damit die LoRA das neue forward uebernimmt.
++        modus = os.environ.get("FT_TRAIN_W8A8")
++        if modus:
++            import sys
++
++            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
++                os.path.abspath(__file__))))), "scripts"))
++            import w8a8_training
++
++            n = w8a8_training.einbauen(transformer, modus)
++            logger.info(f"int8-Basis im Training ({modus}): {n} Block-Linears, Gewichte fp16")
++
+     def compile_transformer(self, args, transformer):
+         transformer: flux2_models.Flux2 = transformer
+         return model_utils.compile_transformer(
+@@ -354,6 +372,10 @@ def main():
      args = read_config_from_file(args, parser)
  
      args.dit_dtype = None  # set from mixed_precision

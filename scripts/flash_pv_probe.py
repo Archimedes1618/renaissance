@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """P·V-Teil des Flash-Kernels v5 (29.11.2026). Im Original liest jeder Thread V^T aus der LDS mit 32 ds_read_b32 je
 Schleifendurchlauf (Spalten d = tc + 16u liegen 16 dword auseinander). Variante "b128": jeder Thread haelt die Spalten
 d = 4*tc + 64*w + z (z < 4), liest also je w ein zusammenhaengendes u4 (ds_read_b128): 8 statt 32 LDS-Lesebefehle.

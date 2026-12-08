@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Wo verliert Flash v6 die Zeit? (01.12.2026) Ablation am Vorwaertskernel D=128 (512 Threads, 128 Queries x 32 Keys).
 Jede Variante laesst einen Teil weg oder nimmt dessen LDS-Lesebefehle aus der Schleife (Adresse ohne Laufindex,
 der Compiler zieht den Load heraus). Ergebnisse dieser Varianten sind falsch, nur die Zeit zaehlt.

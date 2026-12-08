@@ -6,6 +6,8 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/LICENSE
+!/THIRD_PARTY.md
 !/WIEDERHERSTELLEN.md
 !/MESSWERTE.md
 !/docs/
@@ -16,12 +18,11 @@
 !/models/
 !/musubi-tuner/
 !/patches/
-!/phase-b/
 !/scripts/
 !/third_party/
-!/zluda/
 !/venv-zluda/
-!/venv-rocm/
+# Nicht im Repository (bleiben lokal): zluda\ (ZLUDA-Programmdateien, siehe THIRD_PARTY.md),
+# phase-b\ und venv-rocm\ (natives ROCm mit Marconi-Shim, nur Vergleich)
 
 # Modelle: nur der lokale Qwen3-Tokenizer (klein, wird offline gebraucht)
 /models/*
@@ -35,13 +36,6 @@
 !/venv-zluda/Lib/site-packages/
 /venv-zluda/Lib/site-packages/*
 !/venv-zluda/Lib/site-packages/sitecustomize.py
-/venv-rocm/*
-!/venv-rocm/pyvenv.cfg
-!/venv-rocm/Lib/
-/venv-rocm/Lib/*
-!/venv-rocm/Lib/site-packages/
-/venv-rocm/Lib/site-packages/*
-!/venv-rocm/Lib/site-packages/sitecustomize.py
 
 # API: API-Schluessel und Laufzeitdaten (Vorlage: api/config.example.json)
 /api/config.json
@@ -67,3 +61,6 @@ __pycache__/
 *.bak
 *.bak_*
 *.tmp
+
+# Lokal behalten, nicht im Repository: ROCm-Umgebung fuer den Marconi-Vergleich
+/scripts/rocm_env.ps1

@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Gegenprobe (01.12.2026): flash_gfx906.waehle mehrfach v6 <-> v7 (fp16- und Turbo-Kernel). Prueft Fehler gegen
 fp32, dass v6 nach dem Hin und Her bitgleich bleibt, und dass nach dem ersten Mal nicht neu kompiliert wird."""
 import sys

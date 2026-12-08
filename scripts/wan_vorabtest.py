@@ -6,7 +6,7 @@ r"""Vorabtest Wan (07.12.2026): unsere gfx906-Bausteine in den Formen von Wan 2.
   sdpa  - Vergleich ohne unsere Kernel: PyTorch-SDPA (Math) in Query-Bloecken.
   conv  - CausalConv3d 3x3x3 des Video-VAE-Decoders (Wan 2.2-VAE, dec_dim 256) unter ZLUDA (kein MIOpen):
           F.conv3d gegen Shift-Faltung (27 GEMMs auf Ausschnitten, wie vae_schnell fuer 2D).
-Start: scripts\mi50_vllm_vorabtest.ps1 -Karte 1 -Skript wan_vorabtest.py [-Teile attn,gemm,conv]
+Start: scripts\auf_karte.ps1 -Karte 1 -Skript wan_vorabtest.py [-Teile attn,gemm,conv]
 Ergebnis: Ausgabe und docs\results\wan_vorabtest.json"""
 import json
 import os

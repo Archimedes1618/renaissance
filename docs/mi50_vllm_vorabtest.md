@@ -10,6 +10,10 @@ seinen veröffentlichten Gesamtwerten und taugen **nicht** als Beleg gegenüber 
 dot4-GEMM per hipRTC portiert und auf derselben Karte gemessen (Abschnitt 6). Sein FA-Backend und sein GEMV sind
 weiterhin nicht gemessen.
 
+**Nicht in diesem Repository:** der Port von Brads dot4-Kerneln (`scripts\dot4_brad_port.py`, `scripts\dot4_brad_vergleich.py`),
+die Hochrechnung `api\mi50_vllm_hochrechnung.py` und ihre Rohwerte. Sie dienten nur dieser Messung; die Ergebnisse
+bleiben hier zur Dokumentation stehen. Brads Code liegt in seinem Repository (Apache-2.0).
+
 ## 1. Modell und Fork (gelesen, nichts ausgeführt)
 
 `config.json` von `curvedinf/Qwen3.8-27B-GPTQ-INT8-W8A8-GS128-PTQR` (text_config):
@@ -39,7 +43,7 @@ TP4, DFlash2 (7 Draft-Token), Chunked Prefill mit 4095 Token.
 
 ## 2. Messungen (eine MI60, Formen je Karte bei TP2 und TP4)
 
-Skript `scripts\mi50_vllm_vorabtest.py` (Start `scripts\mi50_vllm_vorabtest.ps1 -Karte 1`), Rohwerte in
+Skript `scripts\mi50_vllm_vorabtest.py` (Start `scripts\auf_karte.ps1 -Karte 1 -Skript mi50_vllm_vorabtest.py`), Rohwerte in
 `docs\results\mi50_vllm_vorabtest_{gemm_flash,chunk,qk,bw}.txt/.json`. GPU-Zeiten mit CUDA-Events, vor jeder Reihe
 eine Vorlast, damit kleine M nicht die Python-Startkosten messen. Kopierbandbreite der Karte: **821 GB/s**.
 
@@ -85,7 +89,7 @@ Token. vLLM verwendet dafür ohnehin eigene Kernel (RMSNorm, rotary_embedding), 
 | Prefill kausal 1k / 8k / 32k | 5,4 / 8,2 / 8,3 TF (SDPA-math 2,5 / 3,0 TF) | – |
 | Chunk: 4096 Queries gegen 6k … 105k Keys | 7,9 TF | **7,3 TF** |
 
-## 3. Hochrechnung gegen Brads Prefill-Werte (`api\mi50_vllm_hochrechnung.py`)
+## 3. Hochrechnung gegen Brads Prefill-Werte (`api\mi50_vllm_hochrechnung.py`, nicht im Repository)
 
 Die Zeit je Prompt-Token liegt bei seinen vier Messpunkten fast genau auf einer Geraden:
 **t(S) = 1,451 ms + 0,0075 ms je 1000 Token Kontext** (Abweichung ≤ 0,001 ms). Daraus folgt ohne seine Kernel:
@@ -156,10 +160,9 @@ liegt.** Die Spannweite ist groß, weil seine GEMM-Rate die entscheidende Unbeka
 ## 6. Nachtrag: sein dot4-GEMM portiert und gemessen (06.12.2026)
 
 Quelle: `bench/dot4_serve/dot4_serve.cu` aus mi50-vllm (main, 06.12.2026, Apache-2.0; nur diese Datei geholt und
-gelesen). Port: `scripts\dot4_brad_port.py`. Die Kernel-Rümpfe sind unverändert; nur Includes und Host-Starter sind
-ersetzt, die Templates werden über `extern "C"`-Kernel instanziiert. Vergleich: `scripts\dot4_brad_vergleich.py`
-(Start: `scripts\mi50_vllm_vorabtest.ps1 -Karte 1 -Skript dot4_brad_vergleich.py -Teile korrekt,attr,ref,formen,formen_lb`),
-Rohwerte `docs\results\dot4_brad_vergleich.txt/.json`. Eine MI60, ZLUDA, hipRTC 5.7.
+gelesen). Port und Vergleichsskript (nicht in diesem Repository): Die Kernel-Rümpfe waren unverändert; nur Includes
+und Host-Starter waren ersetzt, die Templates wurden über `extern "C"`-Kernel instanziiert. Eine MI60, ZLUDA,
+hipRTC 5.7.
 
 **Korrektheit:** Alle Kacheln weichen um rel. 2·10⁻⁴ von der fp32-Referenz ab (reine fp16-Rundung). Die
 Aktivierungs-Quantisierung stimmt bis auf ±1 Rundungsstelle mit der Formel überein.
@@ -204,7 +207,7 @@ col44 um 3–5 % schneller, pg44 nicht.
 
 **Neue Empfehlung:**
 - Für Brad taugt jetzt der **Kernel-Vergleich**, nicht eine neue rc2-Grafik:
-  - Tabelle oben plus `dot4_brad_port.py` und `dot4_brad_vergleich.py`.
+  - Tabelle oben (Port und Vergleichsskript liegen nur lokal vor).
   - Hinweis auf die 64-VGPR-Deckelung ohne `__launch_bounds__(256)`.
   - Die Bitte, auf seinem Stack zu prüfen, ob rocBLAS `gemm_ex` int8 (gepackt bzw. ROCm-7.14-Äquivalent) dort
     ~36 TOPS erreicht.

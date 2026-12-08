@@ -17,7 +17,7 @@ Umgebung:
   FT_AV_NAME       Dateiname der Ausgabe (Standard avatar)
   FT_AV_DIR / FT_LC_DIR   D:\models\longcat-avatar-16 / D:\models\longcat-video
   FT_AUS           Ausgabeordner (Standard api\test_output\avatar)
-Start: scripts\mi50_vllm_vorabtest.ps1 -Karte 1 -Skript ..\api\test_avatar.py (Umgebung vorher setzen)"""
+Start: scripts\auf_karte.ps1 -Karte 1 -Skript ..\api\test_avatar.py (Umgebung vorher setzen)"""
 import gc
 import json
 import math

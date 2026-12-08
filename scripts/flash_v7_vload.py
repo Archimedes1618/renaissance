@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """v7 mit breiteren V-Loads (01.12.2026). Zeitanteile v7 (flash_zeitanteile_v7.py): globale K/V-Loads ~15 %.
 Bisher holt jeder Thread V als NV*2 = 8 einzelne Dwords (je eigene 64-Bit-Adresse). Hier: Thread t nimmt das
 Schluesselpaar p = t / 16 und die Dword-Spalten 4g..4g+3 (g = t % 16), laedt je Schluessel ein u4 (2 globale Loads)

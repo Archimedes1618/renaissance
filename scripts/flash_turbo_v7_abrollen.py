@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """T64P3-Abrollvarianten (01.12.2026, siehe flash_turbo_v7.py): Spill (48 B Scratch) loswerden?"""
 import sys
 

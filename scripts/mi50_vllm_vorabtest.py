@@ -19,7 +19,7 @@ GPU-Zeiten mit CUDA-Events; vor jeder Messreihe eine ~30-ms-Vorlast, damit die C
 (sonst misst man bei kleinen M die Python/ctypes-Startkosten). Die Host-Zeit je Aufruf steht getrennt daneben.
 
 Start (Karte frei, Server aus oder auf der anderen Karte):
-  powershell -File scripts\\mi50_vllm_vorabtest.ps1 -Karte 1
+  powershell -File scripts\\auf_karte.ps1 -Karte 1 -Skript mi50_vllm_vorabtest.py
 Ergebnis: docs\\results\\mi50_vllm_vorabtest.txt und .json
 """
 import ctypes

@@ -12,13 +12,13 @@ Stand: 28.11.2026. Bedienung und Messwerte: `README.md`. API-Server: `api\README
 | Im Repository | Nicht im Repository (neu beschaffen) |
 |---|---|
 | `scripts\`: Umgebung, Start-, Mess- und Prüfskripte | `python312\`: Python 3.12.10 |
-| `api\`: HTTP-API (Server, Worker, LoRA-Formate, Tests); Vorlage `config.example.json` | `venv-zluda\`, `venv-rocm\`: Pakete (Listen in `env\`) |
+| `api\`: HTTP-API (Server, Worker, LoRA-Formate, Tests); Vorlage `config.example.json` | `venv-zluda\`: Pakete (Liste in `env\`) |
 | `musubi-tuner\`: Trainer **mit lokalen Änderungen** (Patch zusätzlich in `patches\`) | `hip57\`: Bibliotheken aus dem AMD HIP SDK 5.7.1 |
 | `third_party\la_ruota_flash\`: gfx906-Flash-Attention (BSD-3, unverändert) | `models\`: DiT, VAE (Prüfsummen in `env\modelle-sha256.txt`) |
-| `phase-b\`: Quellcode des Marconi-Shims (nur für `venv-rocm`) | Text-Encoder unter `C:\vegaflux-studio2\models\...` |
-| `zluda\`: ZLUDA-Programmdateien (rel. 5e71745, lshqqytiger) | `output\`, `downloads\`, Caches, API-Bilder und -Logs |
-| `models\qwen3-4b-tokenizer\`: Tokenizer (offline) | `api\config.json` mit API-Schlüssel |
-| `venv-*\...\sitecustomize.py`, `venv-*\pyvenv.cfg` | |
+| `scripts\longcat\`, `scripts\wan22\`: Modellcode von LongCat und Wan (siehe `THIRD_PARTY.md`) | Text-Encoder unter `C:\vegaflux-studio2\models\...` |
+| `models\qwen3-4b-tokenizer\`: Tokenizer (offline) | `zluda\`: ZLUDA-Programmdateien (rel. 5e71745, lshqqytiger), siehe Schritt 4 |
+| `venv-zluda\...\sitecustomize.py`, `venv-zluda\pyvenv.cfg` | `output\`, `downloads\`, Caches, API-Bilder und -Logs |
+| | `api\config.json` mit API-Schlüssel |
 | `dataset\`: Testdatensatz (Bilder und .toml, ohne Caches) | |
 | `env\`: Paketlisten, Modell-Prüfsummen, Dateiliste von `hip57\` | |
 
@@ -46,6 +46,8 @@ Stand: 28.11.2026. Bedienung und Messwerte: `README.md`. API-Server: `api\README
    venv-zluda\Scripts\python.exe -m pip install --no-deps -e musubi-tuner
    git checkout -- venv-zluda   # eigenes sitecustomize.py und pyvenv.cfg zurückholen
    ```
+   ZLUDA rel.5e71745 für ROCm 5 von https://github.com/lshqqytiger/ZLUDA/releases herunterladen und nach
+   `C:\flux-train\zluda\` entpacken (`zluda.exe`, `nvcuda.dll`, `cublas.dll` usw. direkt in diesem Ordner).
    Danach drei ZLUDA-Bibliotheken in die PyTorch-Installation kopieren (die Originale werden überschrieben):
    ```powershell
    $lib = 'C:\flux-train\venv-zluda\Lib\site-packages\torch\lib'
@@ -83,11 +85,6 @@ Stand: 28.11.2026. Bedienung und Messwerte: `README.md`. API-Server: `api\README
    Start über `gui\start_gui.cmd`. Die Verknüpfung `gui\FLUX MI50 Server.lnk` kann man neu anlegen: Ziel ist
    `venv-gui\Scripts\pythonw.exe "C:\flux-train\gui\flux_server_gui.py"`, Symbol `gui\flux_server.ico`.
 
-9. **Optional: venv-rocm (Phase B)**: AMD-Nightly-Wheels laut `env\venv-rocm-freeze.txt`
-   (Index `https://nightly.repo.amd.com/rocm/whl-next/`; ältere Nightlies verschwinden möglicherweise), dazu das
-   Marconi-Shim aus `phase-b\` mit `phase-b\build_shim_fluxtrain.cmd` neu bauen und laut `README.md` einsetzen.
-   Für den normalen Betrieb nicht nötig; ZLUDA ist gleich schnell oder schneller.
-
 ## Herkunft und Lizenzen
 
 - musubi-tuner: https://github.com/kohya-ss/musubi-tuner, Commit `f8a1b03794a49239a3539015075f5123d6c07d66`
@@ -95,5 +92,5 @@ Stand: 28.11.2026. Bedienung und Messwerte: `README.md`. API-Server: `api\README
   `patches\musubi-tuner-flux2-lokal.patch` (gegen diesen Commit).
 - ZLUDA: https://github.com/lshqqytiger/ZLUDA, Release rel.5e71745 für ROCm 5 (Apache-2.0/MIT).
 - La-Ruota-Flash-Attention: siehe `third_party\la_ruota_flash\HERKUNFT.txt` (BSD-3).
-- Marconi-Shim: `phase-b\rocm-marconi\` (MIT, Commit 34ad13c), selbst gebaut.
 - Qwen3-Tokenizer: `models\qwen3-4b-tokenizer\HERKUNFT.txt` (Apache-2.0).
+- Vollständige Liste aller fremden und portierten Teile: `THIRD_PARTY.md`.

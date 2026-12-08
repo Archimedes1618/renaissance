@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Flash v6 mit Prefetch (01.12.2026). Befund aus flash_zeitanteile.py / flash_isa.py: globale K-Loads liegen frei
 (carica: laden -> sofort in die LDS schreiben, ~15 %), und in P*V wird jeder V-Lesebefehl sofort abgewartet
 (128-VGPR-Grenze, nur 2 Wavefronts je SIMD).

@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Flash v6 mit Prefetch, Runde 2 (01.12.2026). Aufbauend auf flash_prefetch.py (P1P3: K-Prefetch + V-Pipeline in
 P*V, 1,05-1,06x, bitgleich). Hier zusaetzlich weniger Barrieren (ein Block je CU -> jede Barriere haelt alle 8
 Wavefronts an):

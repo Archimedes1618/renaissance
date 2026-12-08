@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Vergleicht Varianten des gfx906-Flash-Vorwaertskernels bei head_dim 128 (FLUX.2 klein: 24 Koepfe x 128).
 
   V0  bisher: SORGENTE_AVANTI, 256 Threads, 64 Query x 64 Keys je Block (eine Wavefront je SIMD)

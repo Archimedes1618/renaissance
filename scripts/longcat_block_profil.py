@@ -2,7 +2,7 @@ r"""Ein LongCat-Avatar-Block (Zufallsgewichte, Block-Linears int8 wie scripts\lo
 480p-Bucket 544x736 (34x46 Token je Latent-Frame), 24 Latent-Frames (ai2v, L = 37 536), 1 Bedingungs-Frame.
 Misst den ganzen Block und seine Teile (Self-Attention, Text-/Audio-Cross-Attention, FFN) mit Synchronisierung
 sowie die Speicherspitze - ohne den Speicherdruck des ganzen Modells. Optional mit einer Rang-128-LoRA je Schicht.
-Start: scripts\mi50_vllm_vorabtest.ps1 -Karte 1 -Skript longcat_block_profil.py [-Teile lora]"""
+Start: scripts\auf_karte.ps1 -Karte 1 -Skript longcat_block_profil.py [-Teile lora]"""
 import os
 import sys
 import time

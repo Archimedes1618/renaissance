@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Wo verliert Flash v7 die Zeit? (01.12.2026) Wie flash_zeitanteile.py, aber am v7-Kernel (flash_gfx906._v7).
 Ergebnis: C:\\flux-train\\output\\flash_zeitanteile_v7.txt
 Start: scripts\\profil_schritt.ps1 -Karte 1 -Skript flash_zeitanteile_v7.py"""

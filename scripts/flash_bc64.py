@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Flash: 64 statt 32 Keys je Block (01.12.2026). Q*K^T liest bei 4x2-Registerkachel ~5,3 dot2 je ds_read_b128
 (LDS-gebunden); mit BC=64 (4x4) waeren es 8. Mit Padding braucht das 70,6 KB LDS (gfx906: 64 KB), ohne Padding
 genau 64 KB (Q 32 + K bzw. V^T 16 + P 16) - dafuer Bank-Konflikte (Probe; XOR-Verschraenkung folgt, wenn es lohnt).

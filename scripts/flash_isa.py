@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Maschinencode (ISA) des Flash-Kernels v6 (01.12.2026): kompiliert wie im Server (hipRTC 5.7, exp2-Ersatz) und
 disassembliert mit llvm-objdump aus dem HIP SDK. Optional weitere Varianten aus flash_zeitanteile/flash_prefetch.
 Start: scripts\\profil_schritt.ps1 -Karte 0 -Skript flash_isa.py     Ausgabe: C:\\flux-train\\output\\isa\\<name>.s"""

@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Turbomodus der Flash-Attention fuer gfx906 (29.11.2026): Q·K^T in int8 mit v_dot4_i32_i8, Rest wie Kernel v6.
 
 Verfahren wie SageAttention (Zhang et al. 2024), angepasst an gfx906:

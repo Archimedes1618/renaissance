@@ -2,7 +2,7 @@ r"""Teilpruefung LongCat-Avatar-Port (08.12.2026), ohne DiT:
   attn   flash_attn-Ersatz (scripts\longcat\flash_attn.py) gegen Matmul+Softmax in fp32, in den Formen des Avatar-DiT
   vae    Wan-2.1-VAE (LongCat) fp16: Bild -> 13 Frames kodieren/dekodieren, Zeit, Speicher, PSNR
   ton    Whisper-Einbettung des Beispiel-Audios (Form, endlich, Zeit)
-Start: scripts\mi50_vllm_vorabtest.ps1 -Karte 1 -Skript longcat_pruefen.py -Teile attn,vae,ton"""
+Start: scripts\auf_karte.ps1 -Karte 1 -Skript longcat_pruefen.py -Teile attn,vae,ton"""
 import os
 import sys
 import time

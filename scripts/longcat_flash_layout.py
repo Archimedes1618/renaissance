@@ -1,5 +1,5 @@
 r"""Flash v7/Turbo in LongCat-Form (Sq 35 972, Sk 37 536, 32 Koepfe x 128): Einfluss des Speicherlayouts von q/k/v
-(dicht [B,H,S,D] gegen Sicht aus dem qkv-Ergebnis mit Zeilenabstand 3*H*D). Start: mi50_vllm_vorabtest.ps1 -Skript ..."""
+(dicht [B,H,S,D] gegen Sicht aus dem qkv-Ergebnis mit Zeilenabstand 3*H*D). Start: auf_karte.ps1 -Skript ..."""
 import os
 import sys
 import time

@@ -4,9 +4,7 @@ param(
     [ValidateRange(1, 1000)][int]$Steps = 30,
     [switch]$Freigabe,   # erlaubt mehr als 30 Schritte (nur nach ausdruecklicher Freigabe durch den Nutzer)
     [string]$OutputName = 'pipeline_test_lora',
-    [switch]$NoFlash,   # ohne gfx906-Flash-Attention (Standard: an, FT_FLASH=2)
-    [ValidateSet('zluda', 'rocm')][string]$Backend = 'zluda',   # rocm = natives AMD-PyTorch (venv-rocm, Phase B)
-    [ValidateSet('bf16', 'fp32', 'mixed')][string]$Dtype = 'mixed',   # mixed (Standard seit 24.11.2026) = fp32-Gewichte + fp16-Autocast (mit Grad-Scaler), ~20 % schneller als fp32; fp32 ~1,8x schneller als emuliertes bf16
+    [switch]$NoFlash,   # ohne gfx906-Flash-Attention (Standard: an, FT_FLASH=2)    [ValidateSet('bf16', 'fp32', 'mixed')][string]$Dtype = 'mixed',   # mixed (Standard seit 24.11.2026) = fp32-Gewichte + fp16-Autocast (mit Grad-Scaler), ~20 % schneller als fp32; fp32 ~1,8x schneller als emuliertes bf16
     [string]$DatasetConfig = 'C:\flux-train\dataset\pipeline_test.toml',
     [int]$Seed = 42,
     [ValidateRange(0, 1)][int]$Karte = 0,   # 0 = erste MI60 (PCI-Bus 16), 1 = zweite
@@ -37,18 +35,12 @@ $gc = @(if ($Checkpointing -eq 'an') { '--gradient_checkpointing' })   # @(...):
 if ($Dtype -eq 'fp32') { $env:FT_TRAIN_DIT_DTYPE = 'float32'; $mp = 'no' }
 elseif ($Dtype -eq 'mixed') { $env:FT_TRAIN_DIT_DTYPE = 'float32'; $mp = 'fp16' }
 else { Remove-Item Env:FT_TRAIN_DIT_DTYPE -ErrorAction SilentlyContinue; $mp = 'bf16' }
-if ($Backend -eq 'rocm') {
-    . C:\flux-train\scripts\rocm_env.ps1
-    function zl { $cmd, $rest = $args; & $cmd @rest }   # nativ: ohne ZLUDA-Starter
-    $py = 'C:\flux-train\venv-rocm\Scripts\python.exe'
-} else {
-    . C:\flux-train\scripts\zluda_env.ps1
-    $py = 'C:\flux-train\venv-zluda\Scripts\python.exe'
-}
+. C:\flux-train\scripts\zluda_env.ps1
+$py = 'C:\flux-train\venv-zluda\Scripts\python.exe'
 $env:PYTHONUNBUFFERED = '1'
 $env:CUDA_VISIBLE_DEVICES = "$Karte"   # 0 = erste MI60 (PCI-Bus 16; die GT 1030 ist unter ZLUDA ohnehin unsichtbar)
 $env:FT_FLASH = if ($NoFlash) { '0' } else { '2' }
-"{0:HH:mm:ss} START Training {1} Schritte, Flash={2}, Backend={3}, Dtype={4}, Checkpointing={5}, W8A8={6}, Ausgabe {7}, musubi aus {8}" -f (Get-Date), $Steps, $env:FT_FLASH, $Backend, $Dtype, $Checkpointing, $W8A8, $OutputName, $wurzel
+"{0:HH:mm:ss} START Training {1} Schritte, Flash={2}, Dtype={3}, Checkpointing={4}, W8A8={5}, Ausgabe {6}, musubi aus {7}" -f (Get-Date), $Steps, $env:FT_FLASH, $Dtype, $Checkpointing, $W8A8, $OutputName, $wurzel
 Set-Location "$wurzel\musubi-tuner"
 zl $py src\musubi_tuner\flux_2_train_network.py `
     --model_version klein-base-4b `

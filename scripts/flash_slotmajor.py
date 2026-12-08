@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Flash mit spaltenblockweisem LDS-Layout (01.12.2026). Gegenprobe flash_bc64_gegenprobe.py: ohne Padding kosten
 Bank-Konflikte 45 % (16 Lanes lesen 16 K-Zeilen am selben u4-Spaltenblock -> gleiche Banks). Statt Padding liegen
 Q, K und P "slot-major" in der LDS: Adresse = Spaltenblock * (Zeilen * 4) + Zeile * 4 (+ Rest). 16 verschiedene

@@ -1,3 +1,5 @@
+# Contains or modifies flash-attention kernel code derived from La Ruota (third_party/la_ruota_flash/fa_gfx906.py),
+# Copyright (c) 2026 2 Solution, BSD 3-Clause License (third_party/la_ruota_flash/LICENSE-BSD3). See THIRD_PARTY.md.
 """Turbo-Kernel ("voll": int8-Q*K^T) mit der v7-Technik (01.12.2026). Q/K liegen als int8 in der LDS (halber Platz),
 daher passt BC=64 mit Padding (53,7 KB); Q*K^T mit sdot4 ist doppelt so schnell wie dot2 und noch staerker
 LDS-gebunden. Varianten:

@@ -1,7 +1,7 @@
 r"""Zeitanteile eines Wan-5B-Blocks (07.12.2026): ein Block mit Zufallsgewichten in 720p/33 Frames (L 7920), jeder
 Abschnitt von Block.forward einzeln mit Synchronisierung gemessen, fuer hd (fp16 + v7) und superspeed (W8A8 + Turbo).
 Zeigt, was ausser GEMM und Attention je Durchlauf Zeit kostet (Grundlage fuer scripts\wan_fusion.py).
-Start: scripts\mi50_vllm_vorabtest.ps1 -Karte 1 -Skript wan_fusion_profil.py [-Teile fusion]"""
+Start: scripts\auf_karte.ps1 -Karte 1 -Skript wan_fusion_profil.py [-Teile fusion]"""
 import os
 import sys
 import time
