@@ -1,212 +1,128 @@
-# FLUX.2-klein-base-4B LoRA-Training auf AMD MI60 (Windows, ZLUDA)
+# Renaissance
 
-Getestet am 23.11.2026: Training und Bilderzeugung laufen auf einer MI60.
+**Current diffusion models on AMD Instinct MI50/MI60 (gfx906) under Windows.**
+Image generation, video, talking avatars and LoRA training on GPUs that today's ROCm no longer supports.
 
-## Aufbau
+The gfx906 cards (Instinct MI50/MI60, 32 GB HBM2) are cheap on the second-hand market and still have plenty of
+memory bandwidth, but current PyTorch and ROCm releases have dropped them. Renaissance runs CUDA PyTorch on them
+under Windows through [ZLUDA](https://github.com/lshqqytiger/ZLUDA). On top of that it adds its own gfx906 kernels:
+flash attention, int8 GEMMs over rocBLAS and fused layers. With these, the cards run models released in late 2026
+two to three times faster than the project's own starting point, which already used a gfx906 flash kernel.
 
-| Pfad | Inhalt |
-|---|---|
-| `python312\` | Python 3.12.10 (PSF-NuGet-Paket, ohne Installation) |
-| `venv-zluda\` | PyTorch 2.7.1+cu118 mit ZLUDA-DLLs gepatcht, musubi-tuner 0.3.6 |
-| `venv-zluda\Lib\site-packages\sitecustomize.py` | setzt bei `FT_ZLUDA=1` cuDNN aus, Attention auf "math", bricht ab, wenn kein MI60-Geraet |
-| `hip57\` | Bibliotheken aus dem AMD HIP SDK 5.7.1 (rocBLAS mit gfx906), nur entpackt |
-| `zluda\` | ZLUDA rel.5e71745 (lshqqytiger, rocm5) |
-| `musubi-tuner\` | Trainer (kohya-ss) |
-| `models\flux-2-klein-base-4b.safetensors` | trainierbares Base-Modell (SHA256 geprueft) |
-| `models\flux2-ae-bfl.safetensors` | VAE, aus dem Diffusers-Format umgewandelt (PSNR-Test 38 dB) |
-| Text-Encoder | `C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\` |
-| `scripts\zluda_env.ps1` | Umgebung setzen; Befehle immer mit `zl python ...` starten |
-| `scripts\train_pipeline_test.ps1` | Vorlage fuer einen Trainingslauf |
+> **Status:** a working research setup by one developer, tested on one machine (2× MI60, Windows 11). Paths are
+> fixed to `C:\flux-train`, and most measurement reports are written in German. Expect rough edges.
 
-## Eigenes Training
+![FLUX 3 Image Klein at 1024 px: Gold, baseline, hd and superspeed side by side](docs/results/readme_flux3_stages.jpg)
+*FLUX 3 Image Klein, 1024 px, 16 steps, one MI60. The all-fp32 reference, the project's starting point and two
+Renaissance stages: `superspeed` produces the same picture 2.5 times faster.*
 
-1. Bilder und gleichnamige `.txt`-Bildunterschriften in einen Ordner legen (z. B. `dataset\meinstil\`).
-2. `dataset\pipeline_test.toml` kopieren, `image_directory`, `cache_directory` und `resolution` anpassen.
-3. Caches erstellen (einmal pro Datensatz):
-   ```powershell
-   . C:\flux-train\scripts\zluda_env.ps1
-   cd C:\flux-train\musubi-tuner
-   zl C:\flux-train\venv-zluda\Scripts\python.exe src\musubi_tuner\flux_2_cache_latents.py --dataset_config <toml> --vae C:\flux-train\models\flux2-ae-bfl.safetensors --model_version klein-base-4b
-   zl C:\flux-train\venv-zluda\Scripts\python.exe src\musubi_tuner\flux_2_cache_text_encoder_outputs.py --dataset_config <toml> --text_encoder "C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\model-00001-of-00002.safetensors" --batch_size 1 --model_version klein-base-4b
-   ```
-4. `scripts\train_pipeline_test.ps1` kopieren, `--dataset_config`, `--max_train_steps`, `--output_name` anpassen und starten.
+## Results
 
-## Bilderzeugung
+Every timing below is measured on **one MI60** and covers denoising only (no text encoder, no VAE), unless noted.
+The baseline is the project's starting point of 24 Nov 2026 on the same card: the original La Ruota flash kernel
+and fp16 mixed precision, but none of the kernels and int8 paths described below. Plain PyTorch attention would be
+slower still.
 
-```powershell
-C:\flux-train\scripts\gen_timed.ps1 -Prompt "..." [-Size 1024] [-Steps 20] [-Dtype mixed|fp32|bf16] [-Lora <pfad>]
-```
+![Speed-up with Renaissance superspeed per model](docs/results/readme_speedup.png)
 
-- Standard: 20 Schritte, **mixed** (seit 24.11.2026, siehe unten; vorher fp32). Gemessen bei 1024 px ohne Flash:
-  fp32 ~10,8 s/Schritt, bf16 19-35 s/Schritt (emuliert), reines fp16 ergibt ein schwarzes Bild (Wertueberlauf).
-- Wer `flux_2_generate_image.py` direkt aufruft statt ueber das Skript, bekommt fp32 (mixed braucht zusaetzlich
-  `FT_AUTOCAST=fp16`).
-- Die Praezision kommt aus der Umgebungsvariable `FT_DIT_DTYPE` (lokale Aenderung in
-  `musubi-tuner\src\musubi_tuner\flux_2_generate_image.py`, Standard dort ebenfalls fp32).
-- **Flash-Attention (Standard an, `-NoFlash` schaltet ab):** gfx906-Kernel aus La Ruota
-  (`third_party\la_ruota_flash\`, BSD-3, unveraendert; Herkunft in `HERKUNFT.txt`), angebunden ueber
-  `scripts\flash_gfx906.py`: Kompilierung mit hipRTC 5.7 (`hip57\...\bin\hiprtc0507.dll`, aus dem AMD-Installer),
-  Start ueber die Treiber-Laufzeit. Gesteuert ueber `FT_FLASH` in `sitecustomize.py`:
-  `1` = nur ohne Gradienten (Bilderzeugung), `2` = auch Training. Rechnet Q/K/V in fp16, Rest bleibt fp32.
-  Gemessen 1024 px fp32: **7,8 s/Schritt statt 10,8** (Bild 53,9 dB PSNR zum Lauf ohne).
-  Training (vor+rueck, 1024 px): 180 ms statt 137 ms je Attention, aber 1,1 GB statt 8,7 GB Speicher.
-  Im Training ebenfalls Standard (`train_pipeline_test.ps1`, abschalten mit `-NoFlash`).
-  Echtes Training (512 px, bf16, 30 Schritte): **8,27 s/Schritt statt 9,75**,
-  Loss-Verlauf bis auf die 3. Nachkommastelle gleich, VRAM-Spitze 8,6 statt 9,4 GB, 50 Flash-Aufrufe pro Schritt
-  (Zaehler mit `FT_FLASH_DEBUG=1`).
-- Die Fortschrittsanzeige von musubi ist unter ZLUDA nicht aussagekraeftig (Schritte werden nur eingereiht);
-  massgeblich sind die Zeitstempel im Log.
-
-## Training in fp32
-
-- Standard vom 23.11. bis 24.11.2026, seitdem `-Dtype mixed` (fp32 mit `-Dtype fp32`, bf16 mit `-Dtype bf16`).
-  fp32 setzt `FT_TRAIN_DIT_DTYPE=float32` (lokale Erweiterung in
-  `musubi-tuner\src\musubi_tuner\flux_2_train_network.py`) und `--mixed_precision no`.
-- Gemessen 23.11.2026 (ZLUDA, Flash, 512 px, 30 Schritte): **4,23 s/Schritt statt 8,27 (bf16)**, Loss 0,625 vs 0,626,
-  VRAM-Spitze 16,6 statt 8,6 GB. LoRA-Gewichte weichen nach 30 Schritten deutlich von bf16 ab (bf16-Rundung der
-  sehr kleinen Updates); fp32 ist die genauere Rechnung.
-- 1024 px (`-DatasetConfig C:\flux-train\dataset\pipeline_test_1024.toml`, 30 Schritte): **fp32 15,3 s/Schritt,
-  VRAM 19,8 GB**; bf16 27,0 s/Schritt, 10,2 GB; Loss-Verlauf gleich (Ende 0,546 bei beiden).
-- Batchgroesse bei 1024 px fp32 (`pipeline_test_1024_b2.toml` / `_b4.toml`): Batch 2 30,2 s/Schritt, 23,2 GB;
-  Batch 4 60,2 s/Schritt, 30,8 GB (knapp unter 32 GB). **Pro Bild immer ~15 s** - die Karte ist schon mit Batch 1
-  ausgelastet, groessere Batches bringen keinen Durchsatz, nur glattere Gradienten (wie Gradient Accumulation).
-
-## Gemischte Praezision (fp32 + fp16-Matmuls), `-Dtype mixed`
-
-- **Standard fuer Bild und Training seit 24.11.2026** (`gen_timed.ps1`, `train_pipeline_test.ps1`);
-  zurueck mit `-Dtype fp32`.
-
-- Analyse (`scripts\ueberlauf_analyse.py`, `scripts\autocast_diagnose.py`): fp16 laeuft nur im Residual-Strom ueber
-  (bis ~86.600) bzw. im Produkt `gate * ausgabe` vor der Residual-Addition; alle Matmul-Ein-/Ausgaben bleiben <= 16.300.
-- Umsetzung (lokale Erweiterungen in musubi-tuner):
-  - `flux_2\flux2_utils.py`: `FT_AUTOCAST=fp16` -> Autocast fp16 beim Entrauschen (Gewichte bleiben fp32);
-  - `flux_2\flux2_models.py`: unter Autocast Residual-Strom ab `img_in`/`txt_in` in fp32 und `gate * ausgabe` in fp32
-    (`_ft_gp`, abschaltbar mit `FT_RESIDUAL_FP32=0`);
-  - Training: `FT_TRAIN_DIT_DTYPE=float32` + `--mixed_precision fp16` (Accelerate-Autocast + Grad-Scaler).
-- Gemessen 23.11.2026, 1024 px, Flash: **Bild 6,4 s/Schritt statt 7,8** (47,4 dB PSNR zu fp32);
-  **Training 12,2 s/Schritt statt 15,3**, VRAM 18,7 statt 19,8 GB, Loss-Verlauf gleich (0,546), LoRA-Norm 2,82 vs 2,86.
-- Gradient Checkpointing: `train_pipeline_test.ps1 -Checkpointing auto|an|aus`, Standard `auto` (seit 05.12.2026)
-  = aus bei hoechstens 512 px, Batch 1 und mixed/bf16, sonst an. Ohne Checkpointing
-  gemessen 05.12.2026 (mixed, 30 Schritte) **2,32 statt 3,38 s/Schritt**, VRAM-Spitze 27,9 statt 16,3 GB,
-  LoRA bitgleich. Bei 1024 px reicht der Speicher dafuer nicht (MESSWERTE 8). `-OutputDir` setzt den Ausgabeordner;
-  musubi kommt aus dem Checkout, in dem das Skript liegt. `-Seed` (Standard 42), `-Karte 0|1`.
-- int8-Basis (seit 05.12.2026, nur `-Dtype mixed`, Standard aus): `-W8A8 vor` rechnet die eingefrorenen
-  Block-Linears vorwaerts in int8 (`scripts\w8a8_training.py`), `-W8A8 voll` auch den Eingangsgradienten.
-  Gemessen (30 Schritte): 512 px 1,80 bzw. 1,60 statt 2,32 s/Schritt, 1024 px 9,96 bzw. 9,16 statt 12,2 s/Schritt,
-  weniger VRAM. Loss-Verlauf gleich; nach 300 Schritten liegt die LoRA so nah an der ohne int8 wie eine
-  fp32-Rechnung, gleicher Stil in den Bildern, keine Drift (MESSWERTE 8).
-- Mehr als 30 Schritte nur mit `-Freigabe` (Vorgabe des Nutzers); Zwischenstaende alle 100 Schritte.
-
-## Phase B: natives PyTorch (Alternative, `venv-rocm`)
-
-- AMDs offizielles Nightly-Wheel `torch 2.14.0+rocm10.3.0a20261122` + `amd-torch-device-gfx906`
-  (Index `https://nightly.repo.amd.com/rocm/whl-next/`), Python 3.12, musubi-tuner editierbar (gleicher Quellcode).
-- Laeuft ueber das **selbst gebaute Marconi-Shim** (`phase-b\rocm-marconi`, Commit 34ad13c, MIT, Quellcode geprueft;
-  Bau: `phase-b\build_shim_fluxtrain.cmd` mit Clang 17 aus dem HIP SDK + VS Build Tools 2026, 557 Exporte).
-  Eigener Patch in `hipGetDevicePropertiesR0600`: echte Kartenwerte (Name, 32 GB, 60 CUs, Takt, PCI-Bus)
-  statt fester Radeon-VII-Werte. Das Shim ersetzt `venv-rocm\...\_rocm_sdk_core\bin\amdhip64_7.dll`
-  (Original: `amdhip64_7.dll.amd-original`).
-- Umgebung: `scripts\rocm_env.ps1` (MIOpen-Umgehungen gesetzt), Python-Aufruf `rocmpy`;
-  `gen_timed.ps1 -Backend rocm`, `train_pipeline_test.ps1 -Backend rocm`. Flash-Attention per `sitecustomize.py`
-  der venv, hipRTC 7.18 aus dem Wheel (kein exp2-Ersatz noetig).
-- Ergebnis 23.11.2026: 69/69 Operationen korrekt, VAE 38,1 dB, Flash-Attention korrekt.
-  Tempo **nicht besser als ZLUDA**: DiT fp32 10,7 s/Schritt (gleich), bf16 22,3 (ZLUDA 18,9),
-  Bild 1024 px mit Flash 7,6 s/Schritt (ZLUDA 7,8), Training 512 px bf16 mit Flash 9,16 s/Schritt (ZLUDA 8,27).
-  Grund: die Rechenzeit liegt zu 97 % in rocBLAS-GEMMs und Attention, die in beiden Wegen gleich schnell sind.
-- Hinweis: Laut HIP-Laufzeit melden beide Karten 60 CUs und 1725 MHz (Daten einer MI50 32 GB), Name "MI60".
-
-## API-Server (Bilderzeugung per HTTP, Heimnetz)
-
-- `api\` (seit 24.11.2026): Studio-kompatible HTTP-API fuer die APG-Testskripte, ein Worker je MI50,
-  Modelle resident, LoRAs aus `C:\adaptercheckpoint` (ai-toolkit, diffusers, PEFT/Unsloth, musubi) oder per Upload,
-  Referenzbilder (FLUX.2-Edit), Auftragslisten, PNG-Metadaten. Start: `api\start_api.ps1`. Details: `api\README.md`.
-- Mit zwei Workern: Kartenwahl per `HIP_VISIBLE_DEVICES` (0 = Bus 16, 1 = Bus 13), gleiche Seeds ergeben auf
-  beiden Karten pixelgleiche Bilder.
-
-## Ergebnisse (Results)
-
-Stand 05.12.2026. Maßstab ist **Gold**: alles in fp32 gerechnet, auch Attention und VAE. Die Gewichte von
-FLUX.2-klein sind bf16 und in fp32 exakt darstellbar, Gold ist also die genaue Auswertung des Modells. Alle Zahlen und
-Quellen stehen in `MESSWERTE.md` (Abschnitte 4.4 bis 4.7). Den Rauschabstand der Turbo-Stufen zeigt die Übersicht
-als Median über 20 Motive und 180 Fälle (4.7), alles andere über die 3 Figuren der Tabelle.
-
-![Übersicht: Zeit, TFLOPS, Speicher und Rauschabstand zu Gold je Stufe und Bildgröße](docs/results/uebersicht.png)
-
-Lauf-Sheets (v4ext2-Endstand, 3 Figuren, 20 Schritte, eine Karte), Mittel über die Figuren:
-
-| Stufe (`"turbo"`) | Entrauschen 1024 / 1664 / 2048 px | zu Gold 1024–1664 px | zu Gold 2048 px | Bemerkung |
+| Model | Task | Baseline | Renaissance `superspeed` | Speedup |
 |---|---|---|---|---|
-| ohne (v6, Standard) | 118 / 370 / 642 s | 36–42 dB | 45,6 dB | bisheriger Server-Standard |
-| `"hd"` | 112 / 344 / 589 s | 38–43 dB | 44,7 dB | v7-Attention, keine Quantisierung |
-| `"quality"` | 86 / 277 / 492 s | 30–32 dB | 27,6 dB | 40 % der Schritte fp16, dann W8A8; Layout stabil |
-| `"speed"` | 68 / 231 / 430 s | 22–26 dB | 25,5 dB | v7 + W8A8 (seit 05.12.2026 ohne SmoothQuant) |
-| `"superspeed"` | 65 / 206 / 375 s | 22–26 dB | 25,5 dB | v7 + W8A8 + int8-Q·Kᵀ (seit 05.12.2026 ohne SmoothQuant) |
-| *speed mit SmoothQuant (bis 04.12.)* | 69 / 236 / 805 s¹ | 25–28 dB | 28,0 dB | abgeschaltet, Config `"smoothquant": true` |
-| *superspeed mit SmoothQuant (bis 04.12.)* | 66 / 210 / 749 s¹ | 25–27 dB | 26,3 dB | abgeschaltet, Config `"smoothquant": true` |
-| Gold (fp32) | 210 / 980 / 1853 s | – | – | Referenz |
+| FLUX.2 klein base 4B + LoRA | image, 20 steps, CFG, 1024 / 2048 px | 128 s / 814 s | 50 s / 326 s | **2.6× / 2.5×** |
+| FLUX.2 klein 4B (distilled) | image, 8 steps, 1024 / 2048 px | 26.2 s / 163 s | 10.7 s / 66 s | **2.4× / 2.5×** |
+| FLUX.2 klein 9B (distilled) | image, 8 steps, 1024 / 2048 px | 59.2 s / 397 s | 23.1 s / 143 s | **2.6× / 2.8×** |
+| FLUX 3 Image Klein | image, 16 steps, 1024 / 2048 px | 59.2 s / 416 s | 23.7 s / 167 s | **2.5× / 2.5×** |
+| Wan 2.2 TI2V-5B | video 720p, 33 frames, 50 steps, CFG | 799 s | 355 s (one card), 180 s (two cards) | **2.3×**, **4.4×** on two cards |
+| Wan 2.2 TI2V-5B | video 720p, 121 frames (5 s), two cards | – | 20 min denoising, about 26 min per clip | – |
+| LongCat-Video-Avatar 1.6 (13.6B) | talking video from photo + audio, 736×544 | does not fit on one card in bf16 | 71 s of video in 5 h 55 min, peak 24.1 GB | runs at all |
+| FLUX.2 klein base 4B LoRA training | 512 px, batch 1, per step | 9.75 s (bf16) | 1.60 s (mixed + int8 base) | **6×** |
 
-¹ Server-Stand. Mit getauschtem SmoothQuant-Satz und Glättung in Zeilenstücken (erprobt, pixelgleich, noch nicht im
-Server): `"speed"` 453 s, `"superspeed"` 395 s bei 2048 px. Die Übersicht oben zeigt diese erprobten Werte.
+Reports with all numbers, settings and image comparisons (German):
+[presets and FLUX.2 4B](docs/zusammenfassung_presets.md) ·
+[FLUX.2 klein 9B](docs/klein9b_messung.md) ·
+[FLUX 3 Image Klein](docs/flux3_klein_messung.md) ·
+[Wan 2.2](docs/wan5b_messung.md) ·
+[LongCat-Video-Avatar](docs/longcat_avatar_messung.md) ·
+[all measurements](MESSWERTE.md).
 
-Bis 04.12.2026 (mit SmoothQuant) brachen `"speed"` und `"superspeed"` bei 2048 px ein: Mit dem SmoothQuant-Satz liegt die Spitze beim Entrauschen bei
-26,8 GB statt 23,1 GB, die Rechenleistung fällt von ~20 auf ~10 TFLOPS und beide sind langsamer als `"hd"`. Ohne
-SmoothQuant (v7 + W8A8 bzw. v7 voll) läuft 2048 px normal schnell. Ein Gegentest mit 3,4 GB Ballast statt SmoothQuant
-bremst genauso: Ursache ist die Speichergrenze des Workers (PyTorch gibt Zwischenspeicher frei und fordert neu an),
-nicht die SmoothQuant-Rechnung. Für 2048 px ist im Server-Stand derzeit `"quality"` die schnellste Stufe. Erprobte
-Abhilfe: Die geglätteten int8-Gewichte ersetzen die normalen statt daneben zu liegen, und die Glättung läuft in
-Stücken zu 2048 Zeilen. Damit bleibt die Spitze bei 22,3 GB und SmoothQuant kostet bei 2048 px noch ~6 % Zeit.
-Der Gewinn an Rauschabstand streut bei 2048 px stark je Figur (superspeed −1,6 bis +3,4 dB, speed +0,7 bis +4,5 dB). Gold rechnet bei 2048 px den VAE in fp16 (fp32 passt nicht in den Speicher). Die LoRAs sind bei 2048 px im
-Layout weniger stabil; auch der Stand 24.11. liegt dort nur bei 36,4 dB zu Gold.
+Sample outputs: [LongCat avatar showcase video](docs/results/avatar_showcase_superspeed.mp4),
+[Wan 2.2 5-second clip](docs/results/wan5b_katzen_121f_superspeed.mp4).
 
-**SmoothQuant bringt keinen Gewinn (große Reihe, 4.7).** Mit 20 Motiven (Sheets und Fotos), bei 1024 px je 5 Seeds,
-sonst je 1 Seed, zusammen 180 Fällen, liegt der Median des Gewinns bei 1024 px bei −0,9 dB (speed) bzw. −1,0 dB
-(superspeed), über alle Fälle bei −0,6 / −0,5 dB; das 95-%-Intervall schließt 0 aus. Das bleibt ohne Ausreißer
-(Fälle mit kippendem Layout) und mit einer Stimme je Motiv (4 bzw. 6 von 20 Motiven positiv). Die positiven Werte der
-3 Kalibrier-Figuren oben gelten nur für diese. Alle int8-Stufen liegen 23–25 dB von Gold, mit oder ohne SmoothQuant.
-Im Bild wirkt SmoothQuant oft wie ein anderer Seed, während v7 ohne ihn trotz gleichen Rauschabstands fast immer
-dasselbe Bild wie Gold zeigt. **Seit 05.12.2026 rechnen speed und superspeed deshalb ohne SmoothQuant**; das spart
-3,4 GB und beseitigt den Einbruch bei 2048 px.
+## Speed stages
 
-Bildreihen (Spalten: Originale vom 23.11., Gold und die Entwicklungsstufen; darunter der Abstand zu Gold mit gleicher
-Schrittzahl). Unterhalb von ~35 dB bleiben Komposition, Bäume und Spiegelung gleich; es kippen Details wie die
-Fensterteilung im Innenraum oder bei der Kamera eine statt zwei Linsen über dem Objektiv.
+Every model can run at one of five stages, chosen per job. "Gold" is the same model computed entirely in fp32.
 
-Pavillon, Seed 1234, 5 Schritte (23.11. fp32 liegt mit 74,6 dB praktisch auf Gold):
-![Pavillon 5 Schritte](docs/results/pavillon_s1234_5_schritte.jpg)
+![FLUX.2 klein base 4B at 2048 px: denoising time per stage](docs/results/readme_stages.png)
 
-Pavillon, Seed 99, 5 Schritte (Original 23.11. in bf16):
-![Pavillon Seed 99](docs/results/pavillon_s99_5_schritte.jpg)
+| Stage | What it does | Distance to Gold |
+|---|---|---|
+| `hd` | Flash attention v7, otherwise unchanged | as close as the original fp16 path |
+| `hdfast` | adds fp16 weights, merged LoRA and fused kernels | no measurable loss |
+| `quality` | `hdfast` for the first 40 % of steps, then int8 | about 30 dB; composition and details stay |
+| `speed` | int8 weights and activations (W8A8) for all block linears | 22–26 dB; same image, small details change |
+| `superspeed` | `speed` plus int8 Q·Kᵀ in attention | like `speed` |
 
-Pavillon, Seed 1234, 20 Schritte:
-![Pavillon 20 Schritte](docs/results/pavillon_s1234_20_schritte.jpg)
+The int8 stages keep composition, pose and colours. What changes are small details, such as a button or a strand of
+hair. The reports show side-by-side comparisons.
 
-Pavillon, Seed 1234, 50 Schritte, oben ganz, unten 1:1-Ausschnitt. Das erste Original (23.11., musubi bf16) zeigt
-als einziges eine Plattform: Der bf16-Rechenweg rechnete damals ungenauer als heute (bf16 heute 38 dB zu Gold) und
-ist kein Referenzkandidat:
-![Pavillon 50 Schritte](docs/results/pavillon_s1234_50_schritte.jpg)
+## What is inside
 
-Kamera, 512 px, 28 Schritte, LoRA aus dem Pipeline-Test:
-![Kamera](docs/results/kamera_s1234_28_schritte.jpg)
+- **Flash attention for gfx906**: kernels v7 and Turbo (int8 Q·Kᵀ with `v_dot4_i32_i8`), developed from the
+  gfx906 kernel of [La Ruota](https://github.com/2S-2Solution/la-ruota) (BSD-3). On one MI60 at video sequence
+  lengths (27k tokens): 13.9 TF fp16 and 17.1 TF with int8 Q·Kᵀ, against 7.1 TF for the original kernel and
+  4.7 TF for PyTorch's attention.
+- **W8A8 over rocBLAS**: per-token int8 activations and per-channel int8 weights, run through `rocblas_gemm_ex`
+  with packed int8x4. Reaches 34–38 TOPS on one MI60, against 9–10 TF for fp16 GEMMs.
+- **Fused kernels**: QK norm + RoPE, LayerNorm + modulation + quantisation, dequant + gate + residual, and the Wan
+  counterparts. They remove most of the elementwise PyTorch work between GEMMs.
+- **Numerics for fp16 hardware**: gfx906 has no bf16 units. The residual stream stays in fp32 where models trained
+  in bf16 would overflow fp16 (LongCat reaches 13.6 million in its FFN outputs). The VAE decodes in strips or tiles
+  so that convolutions under ZLUDA do not need gigabytes of workspace.
+- **Two-card use**: the API server runs one worker per card. For Wan, CFG is split across both cards (conditional
+  and unconditional pass in parallel), bit-identical to the one-card result.
+- **HTTP API server and GUI** for FLUX.2 image generation with LoRAs, reference images and a job queue, compatible
+  with the Unsloth Studio endpoints used by the APG test scripts ([api/README.md](api/README.md),
+  [gui/README.md](gui/README.md)).
+- **LoRA training** through a modified [musubi-tuner](https://github.com/kohya-ss/musubi-tuner) with flash attention,
+  mixed precision and an optional int8 base.
 
-## Pruefungen und Werkzeuge
+## Hardware and software
 
-- `scripts\korrektheit_ops.py`: 69 Operationen (sort, topk, cumsum, unique, softmax, Normen ...) gegen die CPU,
-  am 23.11.2026 alle korrekt.
-- `scripts\gpu_sensoren.py [intervall anzahl]`: Temperatur, Takt, Last, Leistung beider MI60 ueber ADL.
-  `cuda:0` unter ZLUDA = PCI-Bus 16. Dauerlast: ~90 C Hotspot, ~1390 MHz, 225 W (Leistungsgrenze), kein Drosseln.
-- `scripts\test_flash.py`: Korrektheit und Tempo der Flash-Attention.
-- Backup vor Phase A: `D:\Backups\flux-train_2026-11-23_vor-phase-A.zip` (unkomprimiert, CRC geprueft).
-- Quellen-Backup (Skripte, Patches, Shim, Flash, Configs, Paketlisten, ohne venvs/Modelle):
-  `D:\Backups\flux-train_2026-11-24_quellen.zip`, neu erzeugen mit `python scripts\backup_quellen.py <ziel.zip>`.
-- Seit 28.11.2026 zusätzlich im privaten GitHub-Repository `gfx906-flux` (Inhalt per `.gitignore` festgelegt,
-  ohne Modelle, venvs und API-Schlüssel). Neuaufbau eines Rechners: `WIEDERHERSTELLEN.md`.
-  Paketlisten und Modell-Prüfsummen in `env\` nach Änderungen an den venvs bzw. Modellen neu erzeugen.
+| | Tested |
+|---|---|
+| GPU | 2× AMD Instinct MI60 32 GB (gfx906), PCIe; MI50 32 GB should behave the same. Radeon VII and MI50 16 GB are untested. |
+| OS | Windows 11 Pro |
+| Runtime | ZLUDA rel.5e71745 (ROCm 5 build), AMD HIP SDK 5.7.1 (rocBLAS, hipRTC), Python 3.12.10 |
+| Python packages | torch 2.7.1+cu118, diffusers 0.40.0, transformers 5.17.0 (full list: `env\venv-zluda-freeze.txt`) |
 
-## Bekannte Einschraenkungen
+## Getting started
 
-- Immer ueber `zl` (zluda.exe) starten. Ohne ZLUDA wuerde CUDA-PyTorch die GT 1030 verwenden.
-- Direkte Kopien GPU0 -> GPU1 liefern falsche Daten. Kein Multi-GPU-Training; stattdessen zwei getrennte
-  Laeufe mit `$env:CUDA_VISIBLE_DEVICES='0'` bzw. `'1'`.
-- Kein 8-Bit-Optimizer (`adamw8bit`): bitsandbytes laeuft nicht unter ZLUDA. `--optimizer_type adamw` verwenden.
-- Der erste Lauf einer neuen Konfiguration uebersetzt Kernel und dauert deutlich laenger (Text-Encoder: ~9 min).
-- Gemessen: ~9,4 s pro Trainingsschritt bei 512 px, Batch 1, bf16. 1024 px ist nicht gemessen.
+Setup is manual for now. The step-by-step guide is [WIEDERHERSTELLEN.md](WIEDERHERSTELLEN.md) (German). In short:
+
+1. Clone to `C:\flux-train` (paths are fixed).
+2. Extract Python 3.12.10, the HIP SDK 5.7.1 libraries and ZLUDA into the folders named in the guide.
+3. Create `venv-zluda` from `env\venv-zluda-freeze.txt` and copy three ZLUDA DLLs into PyTorch.
+4. Download the model weights from their Hugging Face pages. Weights are not part of this repository.
+5. Check the setup with `scripts\korrektheit_ops.py` and a 20-step test image via `scripts\gen_timed.ps1`.
+6. Start the API server with `api\start_api.ps1`, or run a model script on a free card with
+   `scripts\auf_karte.ps1 -Karte 1 -Skript <script>`.
+
+## Known limitations
+
+- Windows only. Everything runs through ZLUDA, so CUDA-only packages such as bitsandbytes, Triton and
+  flash-attn do not work.
+- Direct GPU-to-GPU copies return wrong data on this setup. Multi-card work goes through the CPU or separate
+  processes.
+- The first run of a new configuration compiles kernels and can take several minutes.
+- Models larger than one card's 32 GB only run in the int8 stages.
+
+## Licence and credits
+
+Renaissance's own code is licensed under the [Apache License 2.0](LICENSE). Third-party code keeps its licence.
+[THIRD_PARTY.md](THIRD_PARTY.md) lists every external component, every modified or ported file and every dependency
+that is not distributed here. Model weights are not included. Each model has its own licence, and some Black Forest
+Labs models are non-commercial.
+
+Built on the work of 2 Solution (La Ruota), kohya-ss (musubi-tuner), lshqqytiger and the ZLUDA authors,
+Black Forest Labs, the Alibaba Wan team, the Meituan LongCat team and the Qwen team.
+
+The previous project README (German) is archived at [docs/archiv/README_2026-12.md](docs/archiv/README_2026-12.md).
