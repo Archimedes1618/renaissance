@@ -17,6 +17,10 @@ Umgebung:
   FT_AV_NAME       Dateiname der Ausgabe (Standard avatar)
   FT_AV_DIR / FT_LC_DIR   D:\models\longcat-avatar-16 / D:\models\longcat-video
   FT_AUS           Ausgabeordner (Standard api\test_output\avatar)
+  FT_AV_CP_RANG, FT_AV_CP_PORT, FT_AV_CP_SCHLUESSEL   Context Parallel auf 2 Karten (Ulysses wie im Original,
+                   Austausch ueber den Arbeitsspeicher, scripts\host_dist.py); setzt scripts\avatar_zwei_karten.ps1.
+                   Rang 0 kodiert Text und Ton und schreibt die Ausgaben, Rang 1 rechnet nur mit.
+  FT_AV_CP_FP16    1: q/k/v vor dem All-to-All nach fp16 (ein Drittel weniger Austausch, nicht schneller)
 Start: scripts\auf_karte.ps1 -Karte 1 -Skript ..\api\test_avatar.py (Umgebung vorher setzen)"""
 import gc
 import json
@@ -120,6 +124,16 @@ def main():
     assert rb.rocblas_set_atomics_mode(ctypes.c_void_p(torch.cuda.current_blas_handle()), ctypes.c_int(0)) == 0
     os.makedirs(AUS, exist_ok=True)
     t_start = time.time()
+    cp_rang = int(os.environ.get("FT_AV_CP_RANG", "-1"))
+    cp = None
+    if cp_rang >= 0:
+        import host_dist
+        schluessel = os.environ.get("FT_AV_CP_SCHLUESSEL", "")
+        if len(schluessel) < 16:
+            raise SystemExit(r"FT_AV_CP_SCHLUESSEL fehlt (scripts\avatar_zwei_karten.ps1 setzt ihn)")
+        cp = host_dist.verbinden(cp_rang, int(os.environ["FT_AV_CP_PORT"]), schluessel.encode())
+        log(f"Context Parallel: Rang {cp_rang} verbunden, Puffer fixiert {cp.fixiert}")
+    haupt = cp_rang <= 0
 
     from transformers import AutoTokenizer, UMT5EncoderModel
     from diffusers.utils import load_image
@@ -148,7 +162,9 @@ def main():
     sched = FlowMatchEulerDiscreteScheduler.from_pretrained(AV, subfolder="scheduler")
     t5_quelle = os.environ.get("FT_AV_T5") or ("longcat" if os.path.exists(
         os.path.join(LC, "text_encoder", "model-00005-of-00005.safetensors")) else "wan")
-    if t5_quelle == "longcat":  # google/umt5-xxl fp32 aus LongCat-Video (transformers)
+    if not haupt:  # Rang 1: Text und Ton kommen von Rang 0
+        t5_quelle, te = "Rang 0", None
+    elif t5_quelle == "longcat":  # google/umt5-xxl fp32 aus LongCat-Video (transformers)
         import transformers.modeling_utils as tmu
         tmu.caching_allocator_warmup = lambda *a, **k: None  # reserviert sonst 21 GB am Stueck (scheitert hier)
         te = UMT5EncoderModel.from_pretrained(LC, subfolder="text_encoder", torch_dtype=torch.float32,
@@ -159,7 +175,9 @@ def main():
                                       model_type="avatar-v1.5")
     pipe.device = device
     with torch.no_grad():
-        if te is not None:
+        if not haupt:
+            pe = maske = None
+        elif te is not None:
             pe, maske = pipe._get_t5_prompt_embeds(prompt=prompt, max_sequence_length=512, device=device,
                                                    dtype=torch.float32)
         else:
@@ -174,33 +192,36 @@ def main():
             maske = torch.zeros(1, 512, dtype=torch.int64, device=device)
             maske[0, :n] = 1  # Polster-Positionen setzt der DiT ohnehin auf 0 (text_tokens_zero_pad)
             del kodiere, ctx  # kodiere haelt den Encoder (fp32, ~23 GB) fest
-    assert torch.isfinite(pe).all(), "T5-Ausgabe nicht endlich"
-    pe, maske = pe.cpu(), maske.cpu()
     pipe.text_encoder = la.TextEncoderErsatz()
-    del te
-    gc.collect()
-    torch.cuda.empty_cache()
-    la.kodierung_festhalten(pipe, pe, maske)
-    log(f"Text kodiert ({int(maske.sum())} Token, umT5 aus {t5_quelle}, {time.time() - t0:.1f} s), Encoder freigegeben")
+    voll = None
+    if haupt:
+        assert torch.isfinite(pe).all(), "T5-Ausgabe nicht endlich"
+        pe, maske = pe.cpu(), maske.cpu()
+        del te
+        gc.collect()
+        torch.cuda.empty_cache()
+        log(f"Text kodiert ({int(maske.sum())} Token, umT5 aus {t5_quelle}, {time.time() - t0:.1f} s), "
+            f"Encoder freigegeben")
 
-    # 2. Ton
-    t0 = time.time()
-    wpfad = os.path.join(AV, "whisper-large-v3")
-    pipe.audio_encoder = get_audio_encoder(wpfad, "avatar-v1.5").to(device=device, dtype=torch.float32)
-    pipe.audio_feature_extractor = get_audio_feature_extractor(wpfad, "avatar-v1.5")
-    with torch.no_grad():
-        voll = pipe.get_audio_embedding(sprache, fps=FPS, device=device, sample_rate=sr, model_type="avatar-v1.5",
-                                        use_loudness_norm=False).float().cpu()
-    assert torch.isfinite(voll).all(), "Audio-Einbettung nicht endlich"
-    pipe.audio_encoder = None
-    gc.collect()
-    torch.cuda.empty_cache()
-    log(f"Ton eingebettet ({tuple(voll.shape)}, {time.time() - t0:.1f} s), Whisper freigegeben")
+        # 2. Ton
+        t0 = time.time()
+        wpfad = os.path.join(AV, "whisper-large-v3")
+        pipe.audio_encoder = get_audio_encoder(wpfad, "avatar-v1.5").to(device=device, dtype=torch.float32)
+        pipe.audio_feature_extractor = get_audio_feature_extractor(wpfad, "avatar-v1.5")
+        with torch.no_grad():
+            voll = pipe.get_audio_embedding(sprache, fps=FPS, device=device, sample_rate=sr,
+                                            model_type="avatar-v1.5", use_loudness_norm=False).float().cpu()
+        assert torch.isfinite(voll).all(), "Audio-Einbettung nicht endlich"
+        pipe.audio_encoder = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        log(f"Ton eingebettet ({tuple(voll.shape)}, {time.time() - t0:.1f} s), Whisper freigegeben")
 
     # 3. DiT
     t0 = time.time()
     zufall = os.environ.get("FT_AV_ZUFALL") == "1"
-    dit, n8 = la.dit_laden(os.path.join(AV, "base_model"), device, fehlende_zufall=zufall)
+    dit, n8 = la.dit_laden(os.path.join(AV, "base_model"), device, fehlende_zufall=zufall,
+                           cp_split_hw=(1, 2) if cp else (1, 1))
     if zufall:
         log("ACHTUNG: fehlende DiT-Teile mit Zufallsgewichten (nur Zeit-/Speichertest)")
     n32 = la.fp32_ausgaenge(dit)  # FFN und Attention-Ausgaenge in fp32 zurueckrechnen (fp16-Ueberlauf, Block 10 ffn.w2)
@@ -209,6 +230,22 @@ def main():
     pipe.dit = dit
     log(f"DiT geladen ({time.time() - t0:.1f} s): {n8} Schichten int8, fp32-Ausgang {n32}, gestueckelt {gestueckelt}, LoRAs DMD/OPSD; belegt "
         f"{torch.cuda.memory_allocated(device) / 2**30:.1f} GB")
+    if haupt:
+        la.kodierung_festhalten(pipe, pe, maske)  # Rang 1 bekommt die Kodierung ueber den Broadcast der Pipeline
+    if cp:
+        from longcat_video.context_parallel import context_parallel_util
+        if haupt:
+            cp.senden_obj((tuple(voll.shape), str(voll.dtype)))
+            cp.tausch(voll, None)
+        else:
+            form, _ = cp.empfangen_obj()
+            voll = torch.empty(form, dtype=torch.float32)
+            cp.tausch(None, voll)
+        cp.aktivieren(context_parallel_util)
+        if os.environ.get("FT_AV_CP_FP16", "0") == "1":
+            la.cp_austausch_fp16()
+        cp.bytes, cp.sekunden = 0, 0.0
+        log(f"Context Parallel aktiv (Rang {cp_rang}, cp_split_hw {dit.cp_split_hw}), Ton-Einbettung geteilt")
 
     if os.environ.get("FT_AV_DIAG") == "1":
         diag_einbauen(pipe)
@@ -237,9 +274,11 @@ def main():
         frames.append(arr)
         teil = os.path.join(AUS, f"{name}_teile")
         os.makedirs(teil, exist_ok=True)
-        la.video_mit_ton(os.path.join(teil, "abschnitt_01.mp4"), arr, None, fps=FPS)  # Zwischenstand ohne Ton
+        if haupt:
+            la.video_mit_ton(os.path.join(teil, "abschnitt_01.mp4"), arr, None, fps=FPS)  # Zwischenstand ohne Ton
         log(f"Abschnitt 1/{n_seg}: {zeiten[-1]:.1f} s, {arr.shape[0]} Frames {arr.shape[2]}x{arr.shape[1]}, "
-            f"Spitze {torch.cuda.max_memory_allocated(device) / 2**30:.1f} GB, endlich {bool(np.isfinite(out).all())}")
+            f"Spitze {torch.cuda.max_memory_allocated(device) / 2**30:.1f} GB, endlich {bool(np.isfinite(out).all())}"
+            + (f", ausgetauscht {cp.bytes / 1e9:.0f} GB (Zeit darin inkl. Warten auf die Karte {cp.sekunden:.0f} s)" if cp else ""))
         video = [Image.fromarray(a) for a in arr]
         ref = latent[:, :, :1].clone()
         start = 0
@@ -258,11 +297,17 @@ def main():
             zeiten.append(time.time() - t0)
             arr = (out[0] * 255).astype(np.uint8)
             frames.append(arr[NUM_COND:])
-            la.video_mit_ton(os.path.join(teil, f"abschnitt_{s + 1:02d}.mp4"), arr[NUM_COND:], None, fps=FPS)
+            if haupt:
+                la.video_mit_ton(os.path.join(teil, f"abschnitt_{s + 1:02d}.mp4"), arr[NUM_COND:], None, fps=FPS)
             video = [Image.fromarray(a) for a in arr]
             log(f"Abschnitt {s + 1}/{n_seg}: {zeiten[-1]:.1f} s, Spitze "
-                f"{torch.cuda.max_memory_allocated(device) / 2**30:.1f} GB")
+                f"{torch.cuda.max_memory_allocated(device) / 2**30:.1f} GB"
+                + (f", ausgetauscht bisher {cp.bytes / 1e9:.0f} GB" if cp else ""))
     flash_gfx906.TURBO, w8a8.AKTIV = False, False
+    if not haupt:
+        log(f"Rang {cp_rang} fertig: Abschnitte {sum(zeiten):.0f} s")
+        cp.schliessen()
+        return
     alle = np.concatenate(frames, 0)
     ziel = os.path.join(AUS, name)
     la.video_mit_ton(ziel + ".mp4", alle, audio, fps=FPS)
@@ -272,11 +317,13 @@ def main():
     zeile = {"name": name, "stufe": stufe, "aufloesung": aufl, "segmente": n_seg, "frames": int(len(alle)),
              "video_s": round(len(alle) / FPS, 2), "segment_s": [round(z, 1) for z in zeiten],
              "gesamt_s": round(t_ges, 1), "bild": os.path.basename(bild), "audio": os.path.basename(audio),
-             "breite": int(alle.shape[2]), "hoehe": int(alle.shape[1])}
+             "breite": int(alle.shape[2]), "hoehe": int(alle.shape[1]), "karten": 2 if cp else 1}
     with open(os.path.join(AUS, "ergebnisse.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(zeile, ensure_ascii=False) + "\n")
     log(f"fertig: {ziel}.mp4, {len(alle)} Frames ({len(alle) / FPS:.1f} s), Abschnitte {sum(zeiten):.0f} s, "
         f"gesamt {t_ges:.0f} s")
+    if cp:
+        cp.schliessen()
 
 
 if __name__ == "__main__":

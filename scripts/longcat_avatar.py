@@ -61,16 +61,17 @@ def _vollstaendig(pfad):
     return os.path.getsize(pfad) >= 8 + n + ende
 
 
-def dit_laden(ordner, device, lora_dtype=torch.float16, fehlende_zufall=False):
+def dit_laden(ordner, device, lora_dtype=torch.float16, fehlende_zufall=False, cp_split_hw=(1, 1)):
     """DiT aus base_model (bf16 safetensors): Block-Linears int8 (W8A8), Rest fp32. Gibt (Modell, Anzahl int8) zurueck.
     fehlende_zufall: noch nicht geladene Teildateien durch Zufallsgewichte ersetzen (nur fuer Zeit-/Speichertests
-    waehrend des Downloads; das Video ist dann sinnlos)."""
+    waehrend des Downloads; das Video ist dann sinnlos). cp_split_hw: Aufteilung der Latent-Flaeche bei Context
+    Parallel (2 Karten: (1, 2), wie context_parallel_util.get_optimal_split(2))."""
     from safetensors import safe_open
     from longcat_video.modules.avatar.longcat_video_dit_avatar import LongCatVideoAvatarTransformer3DModel
     with open(os.path.join(ordner, "config.json"), encoding="utf-8") as f:
         cfg = {k: v for k, v in json.load(f).items() if not k.startswith("_") and k not in ("architectures",
                                                                                            "model_max_length")}
-    cfg["cp_split_hw"] = [1, 1]
+    cfg["cp_split_hw"] = list(cp_split_hw)
     with torch.device("meta"):
         m = LongCatVideoAvatarTransformer3DModel(**cfg)
     with open(os.path.join(ordner, "diffusion_pytorch_model.safetensors.index.json"), encoding="utf-8") as f:
@@ -382,3 +383,18 @@ def kodierung_festhalten(pipe, prompt_embeds, maske):
         return prompt_embeds.to(device=device, dtype=dtype), maske.to(device=device), None, None
 
     pipe.encode_prompt = encode_prompt
+
+
+def cp_austausch_fp16():
+    r"""Context Parallel: q, k, v vor dem Ulysses-All-to-All nach fp16. Nach RMSNorm/RoPE liegen q und k in fp32 vor;
+    der Flash-Ersatz (scripts\longcat\flash_attn.py) rechnet ohnehin in fp16 (nur die int8-Quantisierung
+    der proj-Eingaenge sieht dann fp16 statt fp32). Es geht ein Drittel weniger ueber den Host (je Schritt 15 statt 23 GB
+    je Richtung und Karte), messbar schneller wurde es nicht (59,4-59,8 statt 59,3-61,3 s je Schritt); daher nur mit
+    FT_AV_CP_FP16=1."""
+    from longcat_video.context_parallel import ulysses_wrapper as uw
+    org = uw.ulysses_a2a_in
+
+    def a2a_in(q, k, v):
+        return org(*(t.half() if t.dtype == torch.float32 else t for t in (q, k, v)))
+
+    uw.ulysses_a2a_in = a2a_in

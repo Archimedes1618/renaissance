@@ -17,5 +17,7 @@ die Teile, die LongCat-Video-Avatar 1.6 für Bild + Audio → Video braucht. Lad
 | `modules/avatar/longcat_video_dit_avatar.py` | LoRA-Datentyp über `lora_dtype` einstellbar (fp16 statt Modell-dtype); Patch-Einbettung als fp32 und dicht (`.float().contiguous()`), damit der Residual-Strom unter Autocast fp16 in fp32 bleibt und nicht als transponierte Sicht durch alle Blöcke läuft (sonst je Block 4,3 statt 2,2 s) |
 | `__init__.py` | leere Paketdateien ergänzt |
 
-Alles Weitere ist unverändert. Nicht übernommen: Context Parallel über NCCL, FP8/Transformer Engine, Vocal-Separator,
+Alles Weitere ist unverändert. Context Parallel (`context_parallel\`) läuft unverändert, nur ohne NCCL: Auf zwei
+Karten ersetzt `scripts\host_dist.py` zur Laufzeit die `torch.distributed`-Aufrufe durch einen Austausch über den
+Arbeitsspeicher (`scripts\avatar_zwei_karten.ps1`). Nicht übernommen: FP8/Transformer Engine, Vocal-Separator,
 Demo-Skripte.

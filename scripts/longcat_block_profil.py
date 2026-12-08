@@ -2,7 +2,8 @@ r"""Ein LongCat-Avatar-Block (Zufallsgewichte, Block-Linears int8 wie scripts\lo
 480p-Bucket 544x736 (34x46 Token je Latent-Frame), 24 Latent-Frames (ai2v, L = 37 536), 1 Bedingungs-Frame.
 Misst den ganzen Block und seine Teile (Self-Attention, Text-/Audio-Cross-Attention, FFN) mit Synchronisierung
 sowie die Speicherspitze - ohne den Speicherdruck des ganzen Modells. Optional mit einer Rang-128-LoRA je Schicht.
-Start: scripts\auf_karte.ps1 -Karte 1 -Skript longcat_block_profil.py [-Teile lora]"""
+Start: scripts\auf_karte.ps1 -Karte 1 -Skript longcat_block_profil.py [-Teile lora]
+Stufenvergleich (Ausgangsstand, hd, speed, superspeed): -Teile stufen [,ballast] [,nur=speed+superspeed]"""
 import os
 import sys
 import time
@@ -224,6 +225,129 @@ def echt_gegen_zufall():
 
 if __name__ == "__main__" and "echt" in sys.argv[1:]:
     echt_gegen_zufall()
+    sys.exit(0)
+
+
+STUFEN_BLOCK = {  # Name -> (Flash, Turbo, W8A8), wie api\test_wan.py
+    "Ausgangsstand": ("alt", False, False), "hd": ("v7", False, False),
+    "speed": ("v7", False, True), "superspeed": ("v7", True, True)}
+# Ziele der LoRAs von 1.6 je Block (Kopf von loraB\lora.safetensors) -> Anzahl lora_up-Bloecke (qkv getrennt, kv getrennt)
+LORA_ZIELE = {"attn.qkv": 3, "attn.proj": 1, "cross_attn.q_linear": 1, "cross_attn.kv_linear": 2,
+              "ffn.w1": 1, "ffn.w2": 1, "ffn.w3": 1}
+
+
+def _block_zufall():
+    torch.manual_seed(0)
+    blk = LongCatAvatarSingleStreamBlock(4096, 32, 4, 512, enable_flashattn2=True, cp_split_hw=[1, 1], output_dim=768,
+                                         audio_prenorm=False).to(DEV)
+    with torch.no_grad():
+        for n, p in blk.named_parameters():
+            p.normal_(0, 0.02) if p.dim() > 1 else (p.fill_(1.0) if "norm" in n else p.zero_())
+    return blk
+
+
+def _lora_einbauen(blk, original):
+    """Eine Rang-128-LoRA (alpha 64) je Ziel wie im Lauf (immer nur eine der beiden aktiv). original: Vorwaerts des
+    Originals (Ausgabe dem Eingang folgend, nicht in-place), sonst longcat_avatar._lora_forward_fp16 wie im Lauf."""
+    from longcat_video.modules.lora_utils import LoRAModule
+    from longcat_video.modules.avatar.longcat_video_dit_avatar import LongCatVideoAvatarTransformer3DModel as M
+    alt = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        for name, n in LORA_ZIELE.items():
+            mod = blk.get_submodule(name)
+            lora = LoRAModule("lora_" + name, mod, 1.0, 128, 64, n_seperate=n).to(DEV)
+            with torch.no_grad():
+                for p in lora.parameters():
+                    p.normal_(0, 0.01)
+            mod._lora = lora
+            mod.org_forward = mod.forward
+            mod.forward = (M._create_multi_lora_forward(None, mod, [lora]) if original
+                           else la._lora_forward_fp16(None, mod, [lora]))
+    finally:
+        torch.set_default_dtype(alt)
+
+
+def stufen_vergleich():
+    """Block-Zeit je Stufe unter gleichen Bedingungen (480p-Bucket, L 37 536, Zufallsgewichte, LoRA wie im Lauf):
+      Ausgangsstand  fp16-Gewichte, fp16-GEMMs ueber PyTorch, Flash "alt", Originalcode (keine Stueckelung, LoRA-Vorwaerts
+                     des Originals), keine int8-Wege, keine Fusionen (LongCat hat ohnehin keine)
+      hd             wie Ausgangsstand, Flash v7
+      speed          wie im Lauf (api\test_avatar.py): Block-Linears int8 (W8A8), fp32-Ausgaenge, speicher_sparen,
+                     LoRA fp16 in-place; Flash v7
+      superspeed     wie speed, Turbo (int8-QK)
+    Argumente: 'ballast' (Speicherlimit und 16 GB belegt wie im Lauf), 'nur=speed+superspeed'."""
+    flash_gfx906.pruefe_geraet(DEV)
+    frei, ges = torch.cuda.mem_get_info()
+    if ges - frei > 3e9:
+        sys.exit("Karte belegt - Abbruch")
+    nur = next((a[4:].split("+") for a in sys.argv[1:] if a.startswith("nur=")), list(STUFEN_BLOCK))
+    ballast = None
+    if "ballast" in sys.argv[1:]:
+        torch.cuda.set_per_process_memory_fraction((ges - 2.5 * 2**30) / ges, DEV)
+        ballast = [torch.empty(2**30, dtype=torch.uint8, device=DEV) for _ in range(16)]
+    L = T * H * W
+    torch.manual_seed(1)
+    x = torch.randn(1, L, 4096, device=DEV)
+    y = torch.randn(1, 51, 4096, device=DEV)
+    t = torch.randn(1, T, 512, device=DEV)
+    aud = torch.randn(T, 32, 768, device=DEV)
+    xm = torch.randn(1, L, 4096, device=DEV)
+    print(f"L {L}, Ballast {len(ballast) if ballast else 0} GB, Stufen {', '.join(nur)}", flush=True)
+    erg = {}
+    for satz in ("fp16", "int8"):
+        stufen = [s for s in nur if STUFEN_BLOCK[s][2] == (satz == "int8")]
+        if not stufen:
+            continue
+        blk = _block_zufall()
+        if satz == "fp16":
+            for m in blk.modules():
+                if isinstance(m, torch.nn.Linear):
+                    m.half()
+            _lora_einbauen(blk, original=True)
+        else:
+            for name, m in list(blk.named_modules()):
+                if la.INT8_SCHICHTEN.match("blocks.0." + name + ".weight"):
+                    la._int8_setzen(m, m.weight.data, DEV)
+            for n, p in blk.named_parameters():
+                if la.FP16_GEWICHTE.search(n):
+                    p.data = p.data.half()
+            print(f"fp32_ausgaenge {la.fp32_ausgaenge(blk)}, speicher_sparen {la.speicher_sparen(blk)}", flush=True)
+            _lora_einbauen(blk, original=False)
+        torch.cuda.empty_cache()
+        print(f"Satz {satz}: Gewichte + LoRA {sum(p.numel() * p.element_size() for p in blk.parameters()) / 2**30:.2f}"
+              f" GB (+ int8 {sum(m._w8.numel() for m in blk.modules() if hasattr(m, '_w8')) / 2**30:.2f} GB)",
+              flush=True)
+        for stufe in stufen:
+            flash, turbo, an_w8 = STUFEN_BLOCK[stufe]
+            flash_gfx906.waehle(flash)
+            flash_gfx906.TURBO, w8a8.AKTIV = turbo, an_w8
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+                torch.cuda.reset_peak_memory_stats()
+                basis = torch.cuda.memory_allocated()
+                o = blk(x, y, t, [51], (T, H, W), 1, audio_hidden_states=aud)
+                endlich = bool(torch.isfinite(o).all())
+                del o
+                ganz = zeit(lambda: blk(x, y, t, [51], (T, H, W), 1, audio_hidden_states=aud), n=3)
+                spitze = (torch.cuda.max_memory_allocated() - basis) / 2**30
+                a = zeit(lambda: blk.attn(xm, shape=(T, H, W), num_cond_latents=1))
+                c = zeit(lambda: blk.cross_attn(xm, y, [51], num_cond_latents=1, shape=(T, H, W)))
+                au = zeit(lambda: blk.audio_cross_attn(xm, aud, shape=(T, H, W), num_cond_latents=1))
+                f = zeit(lambda: blk.ffn(xm))
+            erg[stufe] = ganz
+            print(f"{stufe:13s} Block {ganz:7.0f} ms (x48 = {ganz * 48 / 1000:6.1f} s je Schritt, Hochrechnung), "
+                  f"Spitze +{spitze:.1f} GB, endlich {endlich} | Self-Attn {a:.0f}, Text-Cross {c:.0f}, "
+                  f"Audio-Cross {au:.0f}, FFN {f:.0f} ms", flush=True)
+        flash_gfx906.TURBO, w8a8.AKTIV = False, False
+        del blk
+        torch.cuda.empty_cache()
+    if "Ausgangsstand" in erg:
+        print("Faktor gegen Ausgangsstand: " + ", ".join(f"{s} {erg['Ausgangsstand'] / v:.2f}x" for s, v in erg.items()),
+              flush=True)
+
+
+if __name__ == "__main__" and "stufen" in sys.argv[1:]:
+    stufen_vergleich()
     sys.exit(0)
 
 
