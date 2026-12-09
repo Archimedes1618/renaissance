@@ -1,10 +1,10 @@
-"""Sichert Quellcode, Skripte, Patches und Konfigurationen von C:\\flux-train als ZIP (ohne venvs, Modelle, Caches).
+"""Sichert Quellcode, Skripte, Patches und Konfigurationen dieses Repositorys als ZIP (ohne venvs, Modelle, Caches).
 Aufruf: python backup_quellen.py <ziel.zip>"""
 import os
 import sys
 import zipfile
 
-WURZEL = r"C:\flux-train"
+WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ORDNER = ["scripts", "third_party", "phase-b", "musubi-tuner", "dataset", "zluda", "api"]
 EINZELN = [
     "README.md",

@@ -16,7 +16,7 @@ import time
 import traceback
 from collections import OrderedDict
 
-# musubi und scripts aus demselben Checkout wie dieser Worker (C:\flux-train bzw. ein Worktree mit eigenen Aenderungen)
+# musubi und scripts aus demselben Checkout wie dieser Worker (auch ein Worktree mit eigenen Aenderungen)
 _WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_WURZEL, "musubi-tuner", "src"))
 sys.path.insert(0, os.path.join(_WURZEL, "scripts"))
@@ -187,7 +187,7 @@ def rocblas_ohne_atomics():
     Kostet nichts beim DiT, 2-5 % bei der Shift-Faltung (api\\test_atomics_tempo.py, test_determinismus_ref.py)."""
     import ctypes
 
-    rb = ctypes.CDLL(os.path.join(os.environ.get("HIP_PATH", r"C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7"),
+    rb = ctypes.CDLL(os.path.join(os.environ.get("HIP_PATH", os.path.join(_WURZEL, "hip57", "Program Files 64", "AMD", "ROCm", "5.7")),
                                   "bin", "rocblas.dll"))
     h = ctypes.c_void_p(torch.cuda.current_blas_handle())
     modus = ctypes.c_int(-1)
@@ -563,7 +563,8 @@ def main():
         geladen = F.get("version") or PP.get("model")
         try:
             antw = srv.post("next", {"lora_cache": F["schalter"].cache_sigs() if F else [], "dit": geladen,
-                                     "lora_aktiv": F["schalter"].gemergte_sigs() if F else None}, timeout=60)
+                                     "lora_aktiv": F["schalter"].gemergte_sigs() if F else None,
+                                     "card_free": not F and not PP}, timeout=60)
             weg_seit = None
         except requests.RequestException as e:
             weg_seit = weg_seit or time.time()
@@ -577,6 +578,11 @@ def main():
             log("Beenden auf Anweisung des Servers")
             pipeline_stoppen()
             return
+        if antw.get("release"):  # another worker borrows this card for a two-card job
+            log("Card lent to a two-card job: freeing everything on it")
+            flux2_freigeben()
+            pipeline_stoppen()
+            continue
         auftrag = antw.get("task")
         if not auftrag:
             continue
@@ -590,7 +596,7 @@ def main():
                 srv.post("done", {"task_id": tid, **ergebnis})
                 continue
             if wunsch not in dit_pfade:
-                raise RuntimeError(f"Modell {wunsch!r} ist im Worker nicht eingerichtet" if not flux2_fehlt
+                raise RuntimeError(f"Model {wunsch!r} is not set up in the worker" if not flux2_fehlt
                                    else flux2_fehlt)
             pipeline_stoppen()  # FLUX.2 job: an open pipeline process gives the card back first
             if not F:
@@ -617,7 +623,7 @@ def main():
             srv.post("done", {"task_id": tid, **ergebnis})
         except Abbruch:
             log(f"Auftrag {tid} abgebrochen")
-            srv.post("failed", {"task_id": tid, "error": "abgebrochen", "cancelled": True})
+            srv.post("failed", {"task_id": tid, "error": "cancelled", "cancelled": True})
         except Exception as e:  # noqa: BLE001 - Fehler an den Server melden, Worker laeuft weiter
             tb = traceback.format_exc()
             log(f"Fehler bei {tid}:\n{tb}")
@@ -674,17 +680,92 @@ def _pipeline_starten(mid):
     log(f"Pipeline-Prozess fuer {mid} gestartet (PID {proc.pid}); er bleibt fuer weitere Auftraege geladen")
 
 
+def _partner_starten(auftrag):
+    """Two-card job: partner process (api\\pipelines.py --partner) on the lent card. The connection key goes to the
+    partner by environment and to the main process over its stdin pipe, never to disk."""
+    import secrets
+    import socket
+    import subprocess
+
+    gpu, tid = auftrag["partner_gpu"], auftrag["task_id"]
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    schluessel = secrets.token_hex(32)
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    jobdatei = os.path.join(log_dir, f"partner_{tid}.json")
+    with open(jobdatei, "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in auftrag.items() if k != "partner"} | {"partner": {"port": port, "rang": 1}}, f)
+    logpfad = os.path.join(log_dir, f"partner_gpu{gpu}.log")
+    logf = open(logpfad, "w", encoding="utf-8")
+    env = dict(os.environ, HIP_VISIBLE_DEVICES=str(gpu), FT_PARTNER_KEY=schluessel)
+    if "CUDA_VISIBLE_DEVICES" in env:
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    zluda = os.path.join(_WURZEL, "zluda", "zluda.exe")
+    cmd = ([zluda, "--"] if os.environ.get("FT_ZLUDA") and os.path.exists(zluda) else []) + \
+          [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipelines.py"), "--partner",
+           jobdatei]
+    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    auftrag["partner"] = {"port": port, "key": schluessel, "rang": 0}
+    log(f"Partner process on GPU {gpu} started (PID {proc.pid}, log {os.path.basename(logpfad)})")
+    return {"proc": proc, "log": logf, "logpfad": logpfad, "jobdatei": jobdatei}
+
+
+def _partner_ende(partner, warten_s=60):
+    import subprocess
+
+    proc = partner["proc"]
+    try:
+        proc.wait(warten_s)
+    except Exception:  # noqa: BLE001
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        log("Partner process did not end by itself - stopped")
+    partner["log"].close()
+    try:
+        os.remove(partner["jobdatei"])
+    except OSError:
+        pass
+
+
+def _log_ende(pfad, zeilen=6):
+    try:
+        with open(pfad, encoding="utf-8", errors="replace") as f:
+            rest = [z.rstrip() for z in f.readlines() if z.strip() and "Compilation is in progress" not in z]
+        return " | ".join(rest[-zeilen:])
+    except OSError:
+        return ""
+
+
 def pipeline_lauf(auftrag, srv):
     """Runs a job of another model in the pipeline process of this card (api\\pipelines.py --dienst). The process
     stays alive for further jobs of the same model, so their models stay loaded. Progress goes to the server at least
-    every 30 s (long video sections must not look like a hang); cancelling ends the process."""
-    import queue
-    import subprocess
-
+    every 30 s (long video sections must not look like a hang); cancelling ends the process. A two-card job
+    ("partner_gpu") also starts a partner process on the lent card (see _partner_starten)."""
     tid, mid = auftrag["task_id"], auftrag["model"]
     if PP.get("model") != mid or PP["proc"].poll() is not None:
         pipeline_stoppen()
         _pipeline_starten(mid)
+    if auftrag.get("partner_gpu") is None:
+        return _pipeline_lauf(auftrag, srv, None)
+    partner = _partner_starten(auftrag)
+    ok = False
+    try:
+        ergebnis = _pipeline_lauf(auftrag, srv, partner)
+        ok = True
+        return ergebnis
+    finally:
+        _partner_ende(partner, 60 if ok else 5)
+        if mid == "longcat-avatar-1.6":
+            pipeline_stoppen()  # context parallel replaced torch.distributed in that process: start clean next time
+
+
+def _pipeline_lauf(auftrag, srv, partner):
+    import queue
+    import subprocess
+
+    tid = auftrag["task_id"]
     proc, zeilen = PP["proc"], PP["zeilen"]
     try:
         proc.stdin.write(json.dumps(auftrag, ensure_ascii=False) + "\n")
@@ -717,9 +798,16 @@ def pipeline_lauf(auftrag, srv):
                 return {"meta": ev.get("meta", {})}
             elif ev.get("event") == "error":
                 raise RuntimeError(ev.get("message", "error"))
+        if partner and partner["proc"].poll() not in (None, 0):  # second card failed: stop the main side too
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            PP.clear()
+            raise RuntimeError(f"The process on the second card failed (exit code {partner['proc'].returncode}): "
+                               + _log_ende(partner["logpfad"]))
         antw = srv.post("progress", {"task_id": tid, **letzte}, timeout=10) or {}
         if antw.get("cancel"):
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            if partner:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(partner["proc"].pid)], capture_output=True)
             PP.clear()
             raise Abbruch()
 

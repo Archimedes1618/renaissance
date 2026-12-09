@@ -118,12 +118,24 @@ class Block(nn.Module):
         self.modulation = nn.Parameter(torch.zeros(1, 6, dim))
 
     def forward(self, x, e0, cos, sin, ctx):
-        """x [B, L, C] fp32 (Residual-Strom bleibt fp32 wie im Original), e0 [B, 6, C] fp32."""
-        e = (self.modulation.float() + e0).unsqueeze(2).unbind(1)  # je [B, 1, C]
-        if FUSION and not GOLD:
-            r = wan_fusion.block(self, x, e, cos, sin, ctx)  # scripts\wan_fusion.py; None = nicht anwendbar
-            if r is not None:
-                return r
+        """x [B, L, C] fp32 (Residual-Strom bleibt fp32 wie im Original), e0 [B, 6, C] fp32, oder (n0, e0_erstes,
+        e0_rest) bei Bild-zu-Video: die ersten n0 Token (erstes Latent-Frame = das Bild) mit eigener Zeitstufe."""
+        if isinstance(e0, tuple):
+            n0, e0a, e0b = e0
+            ea = (self.modulation.float() + e0a).unsqueeze(2).unbind(1)
+            eb = (self.modulation.float() + e0b).unsqueeze(2).unbind(1)
+            if FUSION and not GOLD:
+                r = wan_fusion.block(self, x, (n0, ea, eb), cos, sin, ctx)
+                if r is not None:
+                    return r
+            rest = x.shape[1] - n0  # PyTorch-Weg: Modulation je Token [B, L, C]
+            e = tuple(torch.cat([a.expand(-1, n0, -1), b.expand(-1, rest, -1)], 1) for a, b in zip(ea, eb))
+        else:
+            e = (self.modulation.float() + e0).unsqueeze(2).unbind(1)  # je [B, 1, C]
+            if FUSION and not GOLD:
+                r = wan_fusion.block(self, x, e, cos, sin, ctx)  # scripts\wan_fusion.py; None = nicht anwendbar
+                if r is not None:
+                    return r
         c = x.shape[-1]
         y = self.self_attn(F.layer_norm(x, (c,), eps=self.eps) * (1 + e[1]) + e[0], cos, sin)
         x = x + y.float() * e[2]
@@ -171,8 +183,10 @@ class WanDiT(nn.Module):
             h = F.gelu(F.linear(voll.float(), p[0].weight.float(), p[0].bias.float()), approximate="tanh")
             return F.linear(h, p[2].weight.float(), p[2].bias.float())
 
-    def forward(self, x, t, ctx_emb):
-        """x [48, F, H, W] Latent, t Zeitstufe (0..1000), ctx_emb [1, 512, dim] aus text(). -> [48, F, H, W] fp32."""
+    def forward(self, x, t, ctx_emb, t_erstes=None):
+        """x [48, F, H, W] Latent, t Zeitstufe (0..1000), ctx_emb [1, 512, dim] aus text(). -> [48, F, H, W] fp32.
+        t_erstes: eigene Zeitstufe fuer das erste Latent-Frame (Bild-zu-Video von TI2V-5B: 0, das Bild ist sauber;
+        wie temp_ts in wan/textimage2video.py), sonst None."""
         with torch.autocast("cuda", enabled=False):
             u = F.conv3d(x[None].float(), self.patch_embedding.weight.float(), self.patch_embedding.bias.float(),
                          stride=self.patch)
@@ -183,16 +197,26 @@ class WanDiT(nn.Module):
         if (f, h, w) not in self._rope:
             self._rope = {(f, h, w): rope_winkel(f, h, w, self.dim // self.heads, device=x.device)}
         cos, sin = self._rope[(f, h, w)]
-        with torch.autocast("cuda", enabled=False):
-            te = self.time_embedding
-            s = sinus_einbettung(self.freq_dim, torch.tensor([float(t)], device=x.device)).float()
-            e = F.linear(F.silu(F.linear(s, te[0].weight.float(), te[0].bias.float())), te[2].weight.float(),
-                         te[2].bias.float())
-            tp = self.time_projection[1]
-            e0 = F.linear(F.silu(e), tp.weight.float(), tp.bias.float()).unflatten(1, (6, self.dim))
-        for blk in self.blocks:
-            xs = blk(xs, e0, cos, sin, ctx_emb)
-        y = self.head(xs, e)[0]
+        def zeit(tv):
+            with torch.autocast("cuda", enabled=False):
+                te = self.time_embedding
+                s = sinus_einbettung(self.freq_dim, torch.tensor([float(tv)], device=x.device)).float()
+                e = F.linear(F.silu(F.linear(s, te[0].weight.float(), te[0].bias.float())), te[2].weight.float(),
+                             te[2].bias.float())
+                tp = self.time_projection[1]
+                return e, F.linear(F.silu(e), tp.weight.float(), tp.bias.float()).unflatten(1, (6, self.dim))
+
+        e, e0 = zeit(t)
+        if t_erstes is not None:
+            n0 = h * w  # Token des ersten Latent-Frames (Patch 1 in der Zeit, Reihenfolge f, h, w)
+            ea, e0a = zeit(t_erstes)
+            for blk in self.blocks:
+                xs = blk(xs, (n0, e0a, e0), cos, sin, ctx_emb)
+            y = torch.cat([self.head(xs[:, :n0], ea), self.head(xs[:, n0:], e)], 1)[0]
+        else:
+            for blk in self.blocks:
+                xs = blk(xs, e0, cos, sin, ctx_emb)
+            y = self.head(xs, e)[0]
         pt, ph, pw = self.patch
         y = y.view(f, h, w, pt, ph, pw, self.out_dim)
         return torch.einsum("fhwpqrc->cfphqwr", y).reshape(self.out_dim, f * pt, h * ph, w * pw)

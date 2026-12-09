@@ -77,5 +77,5 @@ pruefe("abgebrochener Aufruf meldet Fehler", ergebnis.get("r") and ergebnis["r"]
 
 # Standard-lora_id des Clients gibt es hier nicht -> verstaendlicher Fehler statt Haengen
 erfolg, res = sc.generate_spritesheet(LAUF, width=512, height=512, seed=1)
-pruefe("unbekannte Standard-LoRA -> Fehlermeldung", not erfolg and "nicht gefunden" in str(res), str(res)[:120])
+pruefe("unbekannte Standard-LoRA -> Fehlermeldung", not erfolg and "not found" in str(res), str(res)[:120])
 print("ALLES OK" if ok else "ES GAB FEHLER")

@@ -11,22 +11,26 @@ param(
 if ($Dtype -eq 'mixed') { $env:FT_DIT_DTYPE = 'fp32'; $env:FT_AUTOCAST = 'fp16' }
 else { $env:FT_DIT_DTYPE = $Dtype; Remove-Item Env:FT_AUTOCAST -ErrorAction SilentlyContinue }
 $env:FT_FLASH = if ($NoFlash) { '0' } else { '1' }   # gfx906-Flash-Attention (Standard an)
-. C:\flux-train\scripts\zluda_env.ps1
-$py = 'C:\flux-train\venv-zluda\Scripts\python.exe'
+$wurzel = Split-Path $PSScriptRoot -Parent
+. "$wurzel\scripts\zluda_env.ps1"
+$py = "$wurzel\venv-zluda\Scripts\python.exe"
+# FLUX.2 klein base 4B files: config.json "model" block or the model catalogue (Hugging Face cache, api\modelle.py)
+$m = & $py "$wurzel\api\modelle.py" flux2 | ConvertFrom-Json
+if (-not $m) { throw 'FLUX.2 klein base 4B not found - download it in the GUI (Models tab)' }
 $env:PYTHONUNBUFFERED = '1'
 $env:CUDA_VISIBLE_DEVICES = '0'
-Set-Location C:\flux-train\musubi-tuner
+Set-Location "$wurzel\musubi-tuner"
 $genArgs = @(
     'src\musubi_tuner\flux_2_generate_image.py',
     '--model_version', 'klein-base-4b',
-    '--dit', 'C:\flux-train\models\flux-2-klein-base-4b.safetensors',
-    '--vae', 'C:\flux-train\models\flux2-ae-bfl.safetensors',
-    '--text_encoder', 'C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\model-00001-of-00002.safetensors',
+    '--dit', $m.dit,
+    '--vae', $m.vae,
+    '--text_encoder', $m.text_encoder,
     '--prompt', $Prompt,
     '--image_size', $Size, $Size,
     '--infer_steps', $Steps,
     '--seed', $Seed,
-    '--save_path', 'C:\flux-train\output\samples',
+    '--save_path', "$wurzel\output\samples",
     '--output_type', 'images'
 )
 if ($Lora) { $genArgs += @('--lora_weight', $Lora, '--lora_multiplier', '1.0') }

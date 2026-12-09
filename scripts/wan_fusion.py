@@ -383,8 +383,8 @@ def _linear(m, eingang):
 
 
 def block(blk, x, e, cos, sin, ctx):
-    """Wie wan_dit.Block.forward (x [1, L, C] fp32 dicht, wird in-place weitergefuehrt; e = 6 x [1, 1, C] fp32).
-    None = nicht anwendbar."""
+    """Wie wan_dit.Block.forward (x [1, L, C] fp32 dicht, wird in-place weitergefuehrt; e = 6 x [1, 1, C] fp32, oder
+    (n0, e_erstes, e_rest) fuer Bild-zu-Video: Zeilen 0..n0 mit e_erstes moduliert). None = nicht anwendbar."""
     if not (AN and x.dim() == 3 and x.shape[0] == 1 and x.is_contiguous() and x.dtype == torch.float32
             and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.float16
             and x.shape[-1] % 1024 == 0 and x.shape[-1] <= 12288 and not torch.is_grad_enabled()):
@@ -394,26 +394,41 @@ def block(blk, x, e, cos, sin, ctx):
     L, C = x.shape[1], x.shape[2]
     H, D = sa.heads, sa.hd
     x2 = x.view(L, C)
-    ev = [t.reshape(C) for t in e]
-    a1, a4 = 1 + ev[1], 1 + ev[4]  # wie (1 + e[1]) im PyTorch-Weg, fp32
+    if len(e) == 3 and isinstance(e[0], int):  # (n0, e_erstes, e_rest): Abschnitte mit eigener Modulation (Zeilen sind dicht: Zeilen-Views bleiben dicht)
+        n0, ea, eb = e
+        teile = [(0, n0, [t.reshape(C) for t in ea]), (n0, L, [t.reshape(C) for t in eb])]
+    else:
+        teile = [(0, L, [t.reshape(C) for t in e])]
+    for _r0, _r1, ev in teile:
+        ev.append(1 + ev[1])  # ev[6] = a1, ev[7] = a4, wie (1 + e[1]) im PyTorch-Weg, fp32
+        ev.append(1 + ev[4])
     eps = blk.eps
     i8 = _int8(sa.q) is not None and _int8(sa.k) is not None and _int8(sa.v) is not None
+
+    def ln_mod(ka, kb, int8):
+        r = [ln_ab(x2[r0:r1], eps, ev[ka], ev[kb], int8) for r0, r1, ev in teile]
+        if len(r) == 1:
+            return r[0]
+        if int8:
+            return torch.cat([a for a, _ in r]), torch.cat([b for _, b in r])
+        return torch.cat(r)
 
     # Self-Attention
     if i8:
         w8, sw, b = _qkv8(sa)
-        h8, hs = ln_ab(x2, eps, a1, ev[0], True)
+        h8, hs = ln_mod(6, 0, True)
         qkv = _dequant(w8a8.gemm_i8(h8, w8), hs, sw, b)  # [L, 3C] fp16
         q, k, v = qkv[:, :C], qkv[:, C:2 * C], qkv[:, 2 * C:]
     else:
-        h = ln_ab(x2, eps, a1, ev[0], False)
+        h = ln_mod(6, 0, False)
         q, k, v = _linear(sa.q, h), _linear(sa.k, h), _linear(sa.v, h)
     q = rms_rope(q, sa.norm_q.weight, sa.norm_q.eps, cos, sin)
     k = rms_rope(k, sa.norm_k.weight, sa.norm_k.eps, cos, sin)
     o = flash_gfx906.sdpa_fa(q.view(1, L, H, D).transpose(1, 2), k.view(1, L, H, D).transpose(1, 2),
                              v.reshape(1, L, H, D).transpose(1, 2))
     o = o.transpose(1, 2).reshape(L, C)
-    _ausgang(sa.o, o, x2, ev[2])
+    for r0, r1, ev in teile:
+        _ausgang(sa.o, o[r0:r1], x2[r0:r1], ev[2])
 
     # Cross-Attention (LayerNorm mit norm3-Gewichten, Residual ohne Gate)
     if not hasattr(blk.norm3, "_w32"):
@@ -434,12 +449,15 @@ def block(blk, x, e, cos, sin, ctx):
     f0, f2 = blk.ffn[0], blk.ffn[2]
     l0, l2 = _int8(f0), _int8(f2)
     if l0 is not None and l2 is not None and f0.out_features % 1024 == 0 and f0.out_features <= 16384:
-        h8, hs = ln_ab(x2, eps, a4, ev[3], True)
+        h8, hs = ln_mod(7, 3, True)
         g8, gs = gelu_quant(w8a8.gemm_i8(h8, l0[0]), hs, l0[1], l0[2])
-        res_i8(x2, w8a8.gemm_i8(g8, l2[0]), gs, l2[1], l2[2], ev[5])
+        y32 = w8a8.gemm_i8(g8, l2[0])
+        for r0, r1, ev in teile:
+            res_i8(x2[r0:r1], y32[r0:r1], gs[r0:r1], l2[1], l2[2], ev[5])
     else:
-        y = blk.ffn[1](_linear(f0, ln_ab(x2, eps, a4, ev[3], False)))
-        _ausgang(f2, y, x2, ev[5])
+        y = blk.ffn[1](_linear(f0, ln_mod(7, 3, False)))
+        for r0, r1, ev in teile:
+            _ausgang(f2, y[r0:r1], x2[r0:r1], ev[5])
     return x
 
 

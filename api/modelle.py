@@ -385,6 +385,13 @@ def main(argv):
         return 0
     if len(argv) >= 3 and argv[1] == "download":
         return download(argv[2])
+    if len(argv) >= 2 and argv[1] == "flux2":  # files of FLUX.2 klein base 4B for scripts (gen_timed, training)
+        try:
+            print(json.dumps(flux2_pfade(), ensure_ascii=False))
+        except ModellFehlt as e:
+            print(e, file=sys.stderr)
+            return 1
+        return 0
     print(__doc__)
     return 2
 

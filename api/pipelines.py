@@ -12,6 +12,8 @@ their parts do not fit on one card together. Every job reports on stdout as JSON
     {"event": "done", "meta": {...}}
     {"event": "error", "message": "..."}
 A separate process keeps the worker free of fragmentation and crashes; cancelling ends the process.
+Two-card jobs (Wan CFG, LongCat context parallel) add a partner process on the second card:
+    python pipelines.py --partner <job.json>     (key in FT_PARTNER_KEY, output only in its log)
 """
 import gc
 import json
@@ -332,7 +334,34 @@ WAN_STUFEN = {"hd": ("v7", False, False, 0.0), "hdfast": ("v7", False, False, 0.
               "speed": ("v7", False, True, 0.0), "superspeed": ("v7", True, True, 0.0)}
 
 
+def wan_bild(pfad, breite, hoehe):
+    """Start image for image-to-video: scaled to cover width x height and center-cropped (as wan/textimage2video.py),
+    [3, 1, H, W] in -1..1."""
+    img = Image.open(pfad).convert("RGB")
+    s = max(breite / img.width, hoehe / img.height)
+    img = img.resize((max(breite, round(img.width * s)), max(hoehe, round(img.height * s))), Image.LANCZOS)
+    x1, y1 = (img.width - breite) // 2, (img.height - hoehe) // 2
+    img = img.crop((x1, y1, x1 + breite, y1 + hoehe))
+    return torch.from_numpy(np.asarray(img).copy()).float().div(127.5).sub(1).permute(2, 0, 1).unsqueeze(1)
+
+
+def _partner_verbinden(p, warten_s=900):
+    """Wan CFG on two cards: connects to the partner process on the second card (it loads its transformer meanwhile)."""
+    from multiprocessing.connection import Client
+
+    t0 = time.time()
+    while True:
+        try:
+            return Client(("127.0.0.1", int(p["port"])), authkey=p["key"].encode())
+        except (ConnectionRefusedError, OSError):
+            if time.time() - t0 > warten_s:
+                raise RuntimeError("The second card did not answer within 15 min (see the worker log).")
+            time.sleep(2)
+
+
 def wan22(t):
+    """Wan 2.2 TI2V 5B: text-to-video, or image-to-video with ref_images[0] as the first frame. With t["partner"] the
+    unconditional CFG pass runs on the second card at the same time (wan22_partner); the result is bit-identical."""
     import flash_gfx906
     import w8a8
     import wan_dit as wd
@@ -343,6 +372,7 @@ def wan22(t):
     flash, turbo, an_w8, anteil = WAN_STUFEN[stufe]
     schritte, cfg, frames = t["steps"], float(t["guidance"]), int(t["frames"])
     breite, hoehe = t["width"], t["height"]
+    bild = (t.get("ref_images") or [None])[0]
     device = karte(4.0)
     wd.GOLD = False
     t_start = time.time()
@@ -353,6 +383,17 @@ def wan22(t):
     neg = kodiere(t.get("negative_prompt") or WAN_NEG) if cfg != 1.0 else None
     del t5m, kodiere
     frei()
+    helfer = _partner_verbinden(t["partner"]) if t.get("partner") and neg is not None else None
+    if helfer:
+        helfer.send(("neg", neg.cpu()))
+    z = None
+    if bild:  # first latent frame = the encoded image, kept clean in every step (timestep 0 for its tokens)
+        fortschritt(0, schritte, "image")
+        vae = wd.vae_laden(os.path.join(ordner, "Wan2.2_VAE.pth"), device, torch.float16)
+        with torch.no_grad():
+            z = vae.encode([wan_bild(bild, breite, hoehe).to(device)])[0][:, :1].float()
+        del vae
+        frei()
     fortschritt(0, schritte, "load")
     modell = wd.dit_laden(ordner, device, torch.float32)
     w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
@@ -364,19 +405,42 @@ def wan22(t):
     lf, lh, lw = (frames - 1) // 4 + 1, hoehe // 16, breite // 16
     g = torch.Generator(device="cpu").manual_seed(int(t["seed"]))
     x = torch.randn(48, lf, lh, lw, generator=g).to(device)
+    t_erstes = None
+    if z is not None:
+        x[:, :1] = z
+        t_erstes = 0.0
     sig = wd.zeitplan(schritte)
     t0 = time.time()
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
-        c_emb = modell.text(ctx)
-        u_emb = modell.text(neg) if neg is not None else None
-        for i in range(schritte):
-            if n16 and i == n16:
-                flash_gfx906.TURBO, w8a8.AKTIV = turbo, an_w8
-            tt = sig[i].item() * 1000
-            vc = modell(x, tt, c_emb)
-            vu = modell(x, tt, u_emb) if u_emb is not None else vc
-            x = x + (sig[i + 1] - sig[i]).item() * (vu + cfg * (vc - vu))
-            fortschritt(i + 1, schritte, "denoise")
+    try:
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            c_emb = modell.text(ctx)
+            u_emb = modell.text(neg) if neg is not None and not helfer else None
+            for i in range(schritte):
+                if n16 and i == n16:
+                    flash_gfx906.TURBO, w8a8.AKTIV = turbo, an_w8
+                tt = sig[i].item() * 1000
+                if helfer:  # unconditional pass at the same time on the second card
+                    helfer.send(("schritt", x.cpu(), tt, flash_gfx906.TURBO, w8a8.AKTIV, t_erstes))
+                    vc = modell(x, tt, c_emb, t_erstes)
+                    try:
+                        vu = helfer.recv().to(device)
+                    except EOFError:
+                        raise RuntimeError("The process on the second card ended unexpectedly (see the worker "
+                                           "log).") from None
+                else:
+                    vc = modell(x, tt, c_emb, t_erstes)
+                    vu = modell(x, tt, u_emb, t_erstes) if u_emb is not None else vc
+                x = x + (sig[i + 1] - sig[i]).item() * (vu + cfg * (vc - vu))
+                if z is not None:
+                    x[:, :1] = z
+                fortschritt(i + 1, schritte, "denoise")
+    finally:
+        if helfer:
+            try:
+                helfer.send(("ende",))
+                helfer.close()
+            except OSError:
+                pass
     t_entr = time.time() - t0
     flash_gfx906.TURBO, w8a8.AKTIV = False, False
     lat = x.cpu()
@@ -395,8 +459,53 @@ def wan22(t):
     vorschau = os.path.splitext(t["out_path"])[0] + ".jpg"
     Image.fromarray(arr[len(arr) // 2]).save(vorschau, quality=90)
     return {**t.get("meta", {}), "frames": int(arr.shape[0]), "fps": 24, "width": int(arr.shape[2]),
-            "height": int(arr.shape[1]), "preview": vorschau,
+            "height": int(arr.shape[1]), "preview": vorschau, "cards": 2 if helfer else 1,
+            "image_to_video": z is not None,
             "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
+
+
+def wan22_partner(t):
+    """Second card for Wan CFG: computes the unconditional pass of every step with the same transformer and kernels
+    as the main process (same as api\\test_wan.py helfer_main)."""
+    import flash_gfx906
+    import w8a8
+    import wan_dit as wd
+    from multiprocessing.connection import Listener
+
+    ordner = modelle.pfade("wan22-ti2v-5b")["wan22-ti2v-5b"]
+    flash = WAN_STUFEN[t.get("turbo") or "speed"][0]
+    device = karte(4.0)
+    wd.GOLD = False
+    modell = wd.dit_laden(ordner, device, torch.float32)
+    w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
+    frei()
+    flash_gfx906.waehle(flash)
+    wd.FUSION = True
+    w8a8.GLATT = False
+    p = t["partner"]
+    print(f"partner: transformer loaded, waiting on 127.0.0.1:{p['port']}", flush=True)
+    n = 0
+    with Listener(("127.0.0.1", int(p["port"])), authkey=p["key"].encode()) as lst, lst.accept() as c:
+        neg, u_emb = None, None
+        while True:
+            try:
+                msg = c.recv()
+            except EOFError:
+                break
+            if msg[0] == "neg":
+                neg, u_emb = msg[1].to(device), None
+            elif msg[0] == "schritt":
+                _, x, tt, turbo, an_w8, t_erstes = msg
+                flash_gfx906.TURBO, w8a8.AKTIV = turbo, an_w8
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+                    if u_emb is None:
+                        u_emb = modell.text(neg)
+                    v = modell(x.to(device), tt, u_emb, t_erstes)
+                c.send(v.cpu())
+                n += 1
+            elif msg[0] == "ende":
+                break
+    print(f"partner: {n} passes, done", flush=True)
 
 
 # --- LongCat-Video-Avatar 1.6 -------------------------------------------------------------------------------------
@@ -404,6 +513,9 @@ LC_FRAMES, LC_COND, LC_FPS, LC_SCHRITTE = 93, 13, 25, 8
 
 
 def longcat_avatar(t):
+    r"""LongCat-Video-Avatar 1.6: talking video from one photo and an audio clip. With t["partner"] two cards share every
+    step (context parallel, Ulysses; exchange through RAM, scripts\host_dist.py): rank 0 is this process (text, audio,
+    outputs), rank 1 runs the same function in the partner process on the second card."""
     import flash_gfx906
     import w8a8
     import longcat_avatar as la
@@ -420,6 +532,13 @@ def longcat_avatar(t):
     bild, audio = t["ref_images"][0], t["audio_path"]
     device = karte(2.5)
     t_start = time.time()
+    part = t.get("partner")
+    rang = int(part["rang"]) if part else -1
+    cp = None
+    if part:
+        import host_dist
+        cp = host_dist.verbinden(rang, int(part["port"]), part["key"].encode())
+    haupt = rang <= 0
     sprache, sr = la.audio_laden(audio)
     n_seg = int(t.get("sections") or 0)
     if n_seg <= 0:
@@ -436,36 +555,52 @@ def longcat_avatar(t):
     vae.enable_tiling()
     tok = AutoTokenizer.from_pretrained(lc, subfolder="tokenizer")
     sched = FlowMatchEulerDiscreteScheduler.from_pretrained(av, subfolder="scheduler")
-    import transformers.modeling_utils as tmu
-    tmu.caching_allocator_warmup = lambda *a, **k: None
-    te = UMT5EncoderModel.from_pretrained(lc, subfolder="text_encoder", torch_dtype=torch.float32,
-                                          device_map={"": device}).eval()
+    te = None
+    if haupt:  # rank 1 gets text and audio from rank 0
+        import transformers.modeling_utils as tmu
+        tmu.caching_allocator_warmup = lambda *a, **k: None
+        te = UMT5EncoderModel.from_pretrained(lc, subfolder="text_encoder", torch_dtype=torch.float32,
+                                              device_map={"": device}).eval()
     pipe = LongCatVideoAvatarPipeline(tokenizer=tok, text_encoder=te, vae=vae, scheduler=sched, dit=None,
                                       model_type="avatar-v1.5")
     pipe.device = device
-    with torch.no_grad():
-        pe, maske = pipe._get_t5_prompt_embeds(prompt=t["prompt"], max_sequence_length=512, device=device,
-                                               dtype=torch.float32)
+    voll = None
+    if haupt:
+        with torch.no_grad():
+            pe, maske = pipe._get_t5_prompt_embeds(prompt=t["prompt"], max_sequence_length=512, device=device,
+                                                   dtype=torch.float32)
+        pe, maske = pe.cpu(), maske.cpu()
     pipe.text_encoder = la.TextEncoderErsatz()
-    pe, maske = pe.cpu(), maske.cpu()
     del te
     frei()
-    fortschritt(1, gesamt, "audio")
-    wpfad = os.path.join(av, "whisper-large-v3")
-    pipe.audio_encoder = get_audio_encoder(wpfad, "avatar-v1.5").to(device=device, dtype=torch.float32)
-    pipe.audio_feature_extractor = get_audio_feature_extractor(wpfad, "avatar-v1.5")
-    with torch.no_grad():
-        voll = pipe.get_audio_embedding(sprache, fps=LC_FPS, device=device, sample_rate=sr, model_type="avatar-v1.5",
-                                        use_loudness_norm=False).float().cpu()
-    pipe.audio_encoder = None
-    frei()
-    fortschritt(2, gesamt, "load")
-    dit, _ = la.dit_laden(os.path.join(av, "base_model"), device)
+    if haupt:
+        fortschritt(1, gesamt, "audio")
+        wpfad = os.path.join(av, "whisper-large-v3")
+        pipe.audio_encoder = get_audio_encoder(wpfad, "avatar-v1.5").to(device=device, dtype=torch.float32)
+        pipe.audio_feature_extractor = get_audio_feature_extractor(wpfad, "avatar-v1.5")
+        with torch.no_grad():
+            voll = pipe.get_audio_embedding(sprache, fps=LC_FPS, device=device, sample_rate=sr,
+                                            model_type="avatar-v1.5", use_loudness_norm=False).float().cpu()
+        pipe.audio_encoder = None
+        frei()
+        fortschritt(2, gesamt, "load")
+    dit, _ = la.dit_laden(os.path.join(av, "base_model"), device, cp_split_hw=(1, 2) if cp else (1, 1))
     la.fp32_ausgaenge(dit)
     la.speicher_sparen(dit)
     la.loras_laden(dit, av, mix_steps=4, mix_alpha=1.0)
     pipe.dit = dit
-    la.kodierung_festhalten(pipe, pe, maske)
+    if haupt:
+        la.kodierung_festhalten(pipe, pe, maske)  # rank 1 gets the encoding through the pipeline's broadcast
+    if cp:
+        from longcat_video.context_parallel import context_parallel_util
+        if haupt:
+            cp.senden_obj((tuple(voll.shape), str(voll.dtype)))
+            cp.tausch(voll, None)
+        else:
+            form, _ = cp.empfangen_obj()
+            voll = torch.empty(form, dtype=torch.float32)
+            cp.tausch(None, voll)
+        cp.aktivieren(context_parallel_util)
     flash_gfx906.waehle("v7")
     flash_gfx906.TURBO, w8a8.AKTIV = stufe == "superspeed", True
     gen = torch.Generator(device=device).manual_seed(int(t["seed"]))
@@ -503,18 +638,26 @@ def longcat_avatar(t):
             fortschritt(3 + s, gesamt, "section")
     flash_gfx906.TURBO, w8a8.AKTIV = False, False
     t_entr = time.time() - t0
+    if not haupt:
+        cp.schliessen()
+        print(f"partner: rank 1 done, {n_seg} sections in {t_entr:.0f} s", flush=True)
+        return None
     alle = np.concatenate(frames, 0)
     os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
     la.video_mit_ton(t["out_path"], alle, audio, fps=LC_FPS)
     vorschau = os.path.splitext(t["out_path"])[0] + ".jpg"
     Image.fromarray(alle[0]).save(vorschau, quality=90)
-    return {**t.get("meta", {}), "frames": int(len(alle)), "fps": LC_FPS, "sections": n_seg,
+    if cp:
+        cp.schliessen()
+    return {**t.get("meta", {}), "frames": int(len(alle)), "fps": LC_FPS, "sections": n_seg, "cards": 2 if cp else 1,
             "video_seconds": round(len(alle) / LC_FPS, 2), "width": int(alle.shape[2]), "height": int(alle.shape[1]),
             "preview": vorschau, "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
 
 
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "wan22-ti2v-5b": wan22,
              "longcat-avatar-1.6": longcat_avatar}
+# second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
+PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
 
 def ein_auftrag(t):
@@ -557,9 +700,24 @@ def dienst():
     return 0
 
 
+def partner(pfad):
+    """Partner process on the second card: job from a file, connection key from FT_PARTNER_KEY (not on disk)."""
+    with open(pfad, encoding="utf-8") as f:
+        t = json.load(f)
+    t["partner"]["key"] = os.environ["FT_PARTNER_KEY"]
+    try:
+        PARTNER[t["model"]](t)
+        return 0
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        return 1
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "--dienst":
         return dienst()
+    if len(argv) >= 3 and argv[1] == "--partner":
+        return partner(argv[2])
     with open(argv[1], encoding="utf-8") as f:
         return 0 if ein_auftrag(json.load(f)) else 1
 

@@ -5,14 +5,14 @@ param(
     [switch]$Freigabe,   # erlaubt mehr als 30 Schritte (nur nach ausdruecklicher Freigabe durch den Nutzer)
     [string]$OutputName = 'pipeline_test_lora',
     [switch]$NoFlash,   # ohne gfx906-Flash-Attention (Standard: an, FT_FLASH=2)    [ValidateSet('bf16', 'fp32', 'mixed')][string]$Dtype = 'mixed',   # mixed (Standard seit 24.11.2026) = fp32-Gewichte + fp16-Autocast (mit Grad-Scaler), ~20 % schneller als fp32; fp32 ~1,8x schneller als emuliertes bf16
-    [string]$DatasetConfig = 'C:\flux-train\dataset\pipeline_test.toml',
+    [string]$DatasetConfig = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dataset\pipeline_test.toml'),
     [int]$Seed = 42,
     [ValidateRange(0, 1)][int]$Karte = 0,   # 0 = erste MI60 (PCI-Bus 16), 1 = zweite
     # Gradient Checkpointing. auto (Standard seit 05.12.2026, Plan Ansatz 8b): aus, wenn alle Aufloesungen im
     # Dataset-Config <= 512 px, Batch 1 und Dtype mixed/bf16 (gemessen 2,32 statt 3,38 s/Schritt, 27,9 GB, LoRA
     # bitgleich); sonst an (1024 px und fp32 passen ohne nicht in 32 GB).
     [ValidateSet('auto', 'an', 'aus')][string]$Checkpointing = 'auto',
-    [string]$OutputDir = 'C:\flux-train\output',
+    [string]$OutputDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'output'),
     # int8-Basis (Plan Ansatz 11, scripts\w8a8_training.py, nur -Dtype mixed): vor = Block-Linears vorwaerts int8,
     # Eingangsgradient fp16; voll = auch der Eingangsgradient int8
     [ValidateSet('aus', 'vor', 'voll')][string]$W8A8 = 'aus'
@@ -35,8 +35,11 @@ $gc = @(if ($Checkpointing -eq 'an') { '--gradient_checkpointing' })   # @(...):
 if ($Dtype -eq 'fp32') { $env:FT_TRAIN_DIT_DTYPE = 'float32'; $mp = 'no' }
 elseif ($Dtype -eq 'mixed') { $env:FT_TRAIN_DIT_DTYPE = 'float32'; $mp = 'fp16' }
 else { Remove-Item Env:FT_TRAIN_DIT_DTYPE -ErrorAction SilentlyContinue; $mp = 'bf16' }
-. C:\flux-train\scripts\zluda_env.ps1
-$py = 'C:\flux-train\venv-zluda\Scripts\python.exe'
+. "$wurzel\scripts\zluda_env.ps1"
+$py = "$wurzel\venv-zluda\Scripts\python.exe"
+# FLUX.2 klein base 4B files: config.json "model" block or the model catalogue (Hugging Face cache, api\modelle.py)
+$m = & $py "$wurzel\api\modelle.py" flux2 | ConvertFrom-Json
+if (-not $m) { throw 'FLUX.2 klein base 4B not found - download it in the GUI (Models tab)' }
 $env:PYTHONUNBUFFERED = '1'
 $env:CUDA_VISIBLE_DEVICES = "$Karte"   # 0 = erste MI60 (PCI-Bus 16; die GT 1030 ist unter ZLUDA ohnehin unsichtbar)
 $env:FT_FLASH = if ($NoFlash) { '0' } else { '2' }
@@ -44,9 +47,9 @@ $env:FT_FLASH = if ($NoFlash) { '0' } else { '2' }
 Set-Location "$wurzel\musubi-tuner"
 zl $py src\musubi_tuner\flux_2_train_network.py `
     --model_version klein-base-4b `
-    --dit C:\flux-train\models\flux-2-klein-base-4b.safetensors `
-    --vae C:\flux-train\models\flux2-ae-bfl.safetensors `
-    --text_encoder "C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\model-00001-of-00002.safetensors" `
+    --dit $m.dit `
+    --vae $m.vae `
+    --text_encoder $m.text_encoder `
     --dataset_config $DatasetConfig `
     --sdpa --mixed_precision $mp `
     --timestep_sampling flux2_shift --weighting_scheme none `

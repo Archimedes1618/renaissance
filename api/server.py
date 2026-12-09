@@ -186,7 +186,7 @@ class LoraVerzeichnis:
     def hole(self, lid):
         e = self.alle().get(lid)
         if e is None:
-            raise HTTPException(404, f"LoRA '{lid}' nicht gefunden")
+            raise HTTPException(404, f"LoRA '{lid}' not found")
         return e
 
 
@@ -259,26 +259,26 @@ def bild_antwort(bid):
 def _ref_speichern(daten):
     """data-URL oder Base64 -> Datei in refs/ (Name = SHA256). Gibt (pfad, sha) zurueck."""
     if not isinstance(daten, str) or not daten:
-        raise HTTPException(400, "init_image muss ein Base64-String oder eine data:-URL sein")
+        raise HTTPException(400, "init_image must be a Base64 string or a data: URL")
     if daten.startswith("data:"):
         daten = daten.split(",", 1)[1] if "," in daten else ""
     try:
         roh = base64.b64decode(daten, validate=False)
     except (binascii.Error, ValueError):
-        raise HTTPException(400, "init_image: Base64 nicht lesbar") from None
+        raise HTTPException(400, "init_image: Base64 not readable") from None
     if len(roh) > 40 * 2**20:
-        raise HTTPException(413, "init_image groesser als 40 MB")
+        raise HTTPException(413, "init_image larger than 40 MB")
     try:
         with Image.open(io.BytesIO(roh)) as im:
             im.verify()
         with Image.open(io.BytesIO(roh)) as im:
             if im.width * im.height > 4096 * 4096:
-                raise HTTPException(400, "init_image zu gross (max. 4096x4096)")
+                raise HTTPException(400, "init_image too large (max. 4096x4096)")
             fmt = (im.format or "png").lower()
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001
-        raise HTTPException(400, "init_image ist kein lesbares Bild") from None
+        raise HTTPException(400, "init_image is not a readable image") from None
     sha = hashlib.sha256(roh).hexdigest()
     pfad = os.path.join(REF_DIR, f"{sha}.{fmt}")
     if not os.path.exists(pfad):
@@ -377,6 +377,11 @@ def baue_media_tasks(body, job_id, mid):
         if (frames - 1) % 4:
             raise HTTPException(400, "frames must be 4*k+1 (e.g. 33, 81, 121)")
         params["frames"] = frames
+        bilder = (_als_liste(body.get("init_image")) or []) + (_als_liste(body.get("reference_images")) or [])
+        if len(bilder) > 1:
+            raise HTTPException(400, "Wan takes at most one start image (init_image) for image-to-video")
+        if bilder:  # image-to-video: the image becomes the first frame (scaled and center-cropped to the size)
+            refs.append(_ref_speichern(bilder[0]))
     else:  # avatar
         bilder = (_als_liste(body.get("init_image")) or []) + (_als_liste(body.get("reference_images")) or [])
         if len(bilder) != 1:
@@ -390,10 +395,23 @@ def baue_media_tasks(body, job_id, mid):
     params["ref_sha256"] = [sh for _, sh in refs]
     if audio:
         params["audio_sha256"] = audio[1]
+    karten = zahl("cards", int, 1, 1, 2)
+    if body.get("two_cards") in (True, "true", "1", 1):
+        karten = 2
+    if karten == 2:
+        if art == "image":
+            raise HTTPException(400, "two cards are only used for video (Wan CFG) and avatar (LongCat context parallel)")
+        if art == "video" and params["guidance"] == 1.0:
+            raise HTTPException(400, "two cards only help Wan with guidance above 1 (the second card runs the "
+                                     "unconditional CFG pass)")
+        if len(CFG["gpus"]) < 2:
+            raise HTTPException(400, "two-card jobs need two cards in config.json \"gpus\" (e.g. [0, 1])")
+        params["cards"] = 2
     tasks = []
     for seed in seeds:
         p = {**params, "seed": int(seed)}
-        key = hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
+        # same result on one or two cards (bit-identical for Wan; LongCat within rounding): same cache key
+        key = hashlib.sha256(json.dumps({k: v for k, v in p.items() if k != "cards"}, sort_keys=True).encode()).hexdigest()
         tasks.append({
             "task_id": uuid.uuid4().hex, "job_id": job_id, "params": p, "key": key, "lora_resolved": [],
             "ref_paths": [pf for pf, _ in refs], "audio_path": audio[0] if audio else None,
@@ -412,24 +430,24 @@ def _als_liste(wert):
 def baue_tasks(body, job_id):
     """Studio-Generate-Body -> Liste von Task-Dicts (ein Bild je Prompt/Seed-Paar)."""
     if not isinstance(body, dict):
-        raise HTTPException(400, "JSON-Objekt erwartet")
+        raise HTTPException(400, "JSON object expected")
     mid = str(body.get("model") or "").strip()
     if mid in modelle.MODELLE and mid not in modelle.FLUX2_FAMILIE:
         return baue_media_tasks(body, job_id, mid)
     if body.get("strength") is not None or body.get("mask") is not None or str(body.get("workflow", "")).lower() in ("img2img", "inpaint"):
-        raise HTTPException(400, "img2img/strength/mask wird nicht unterstuetzt - init_image wirkt als Referenz (FLUX.2-Edit)")
+        raise HTTPException(400, "img2img/strength/mask is not supported - init_image acts as a reference image (FLUX.2 edit)")
     d = CFG["defaults"]
     prompts = _als_liste(body.get("prompts")) or _als_liste(body.get("prompt"))
     if not prompts or not all(isinstance(p, str) and p.strip() for p in prompts):
-        raise HTTPException(400, "prompt fehlt")
+        raise HTTPException(400, "prompt missing")
     seeds = _als_liste(body.get("seeds")) or _als_liste(body.get("seed"))
     if seeds is None:
         seeds = [secrets.randbelow(2**32)]
     if len(prompts) > 1 and len(seeds) > 1 and len(prompts) != len(seeds):
-        raise HTTPException(400, "prompts und seeds muessen gleich lang sein (ein Bild je Paar)")
+        raise HTTPException(400, "prompts and seeds must have the same length (one image per pair)")
     n = max(len(prompts), len(seeds))
     if n > 256:
-        raise HTTPException(400, "hoechstens 256 Bilder je Anfrage")
+        raise HTTPException(400, "at most 256 images per request")
     paare = [(prompts[i if len(prompts) > 1 else 0], int(seeds[i if len(seeds) > 1 else 0])) for i in range(n)]
 
     def zahl(name, typ, lo, hi):
@@ -438,14 +456,14 @@ def baue_tasks(body, job_id):
         try:
             wert = typ(wert)
         except (TypeError, ValueError):
-            raise HTTPException(400, f"{name} ungueltig") from None
+            raise HTTPException(400, f"{name} invalid") from None
         if not lo <= wert <= hi:
-            raise HTTPException(400, f"{name} ausserhalb {lo}..{hi}")
+            raise HTTPException(400, f"{name} must be between {lo} and {hi}")
         return wert
 
     breite, hoehe = zahl("width", int, 16, 2048), zahl("height", int, 16, 2048)  # 16 px = ein Latent-Token
     if breite % 16 or hoehe % 16:
-        raise HTTPException(400, "width und height muessen Vielfache von 16 sein")
+        raise HTTPException(400, "width and height must be multiples of 16")
     schritte = zahl("steps", int, 1, 100)
     guidance = zahl("guidance", float, 0.0, 30.0)
     negativ = body.get("negative_prompt")
@@ -481,7 +499,7 @@ def baue_tasks(body, job_id):
     vae = body.get("vae")
     vae = str(d.get("vae", "fp16") if vae is None else vae).strip().lower()
     if vae not in VAE_MODI:
-        raise HTTPException(400, f"vae: einer von {', '.join(VAE_MODI)}")
+        raise HTTPException(400, f"vae: one of {', '.join(VAE_MODI)}")
     # Text kuerzen (seit 05.12.2026, Performance-Stellschraube, MESSWERTE.md 4.9): der DiT sieht statt 512 Text-Positionen
     # nur die ersten 256 bzw. 128 (echte Token + ein Teil des Paddings). Entrauschen ~-6 bis -8 % (256) bzw. ~-10 % (128)
     # in allen Stufen; das Bild wird ein anderes (wie ein anderer Seed, 13-22 dB zu heute), bleibt aber sauber.
@@ -494,9 +512,9 @@ def baue_tasks(body, job_id):
         try:
             text_kurz = int(text_kurz)
         except (TypeError, ValueError):
-            raise HTTPException(400, "text_kurz: 0 (aus), 256 oder 128") from None
+            raise HTTPException(400, "text_kurz: 0 (off), 256 or 128") from None
         if text_kurz not in TEXT_KURZ_MODI:
-            raise HTTPException(400, "text_kurz: 0 (aus), 256 oder 128")
+            raise HTTPException(400, "text_kurz: 0 (off), 256 or 128")
     # Referenz-K/V-Cache (seit 05.12.2026, Performance-Stellschraube, MESSWERTE.md 4.11): mit Referenzbild rechnet der
     # DiT die Referenz-Token nur jeden 2. bzw. 4. Schritt voll, dazwischen nur deren K/V aus dem letzten vollen Schritt.
     # Aktions-Sheet 1024 px: Entrauschen ~-20 % (2) bzw. ~-32 % (4); die Figur bleibt kaum unterscheidbar, der
@@ -509,9 +527,9 @@ def baue_tasks(body, job_id):
         try:
             ref_cache = int(ref_cache)
         except (TypeError, ValueError):
-            raise HTTPException(400, "ref_cache: 0 (aus), 2 oder 4") from None
+            raise HTTPException(400, "ref_cache: 0 (off), 2 or 4") from None
         if ref_cache not in REF_CACHE_MODI:
-            raise HTTPException(400, "ref_cache: 0 (aus), 2 oder 4")
+            raise HTTPException(400, "ref_cache: 0 (off), 2 or 4")
     # Attention-Kernel (seit 01.12.2026, scripts\flash_gfx906.py): "v7" ist ~1,25x schneller (Turbo-Kernel ~1,3x),
     # das Entrauschen 4-14 % kuerzer; Bilder gleiche Komposition, Details weichen ab. Standard: flash_avanti128 ("v6").
     # DiT je Aufruf (seit 01.12.2026): "klein-base-4b" (Standard) oder "klein-4b" (distilled, ohne CFG, schneller;
@@ -527,21 +545,21 @@ def baue_tasks(body, job_id):
                                      "with POST /api/catalog/flux2-klein-base-4b/download.")
         raise HTTPException(400, f"model: one of {', '.join(list(MODELLE) + [m for m in modelle.MODELLE if m not in modelle.FLUX2_FAMILIE])}")
     if turbo in TURBO_STUFEN and not (CFG["precision"] == "mixed" and CFG.get("w8a8", True)) and turbo not in ("hd", "hdfast"):
-        raise HTTPException(400, f"turbo {turbo!r} braucht precision \"mixed\" mit W8A8")
+        raise HTTPException(400, f"turbo {turbo!r} needs precision \"mixed\" (W8A8)")
     flash = body.get("flash")
     if flash is None:
         flash = str(CFG.get("turbo_stage_flash", "v7") if turbo in TURBO_STUFEN else CFG.get("flash_avanti128", "v6"))
     else:
         flash = str(flash).strip().lower()
         if flash not in FLASH_MODI:
-            raise HTTPException(400, f"flash: einer von {', '.join(FLASH_MODI)}")
+            raise HTTPException(400, f"flash: one of {', '.join(FLASH_MODI)}")
 
     loras = []
     for l in body.get("loras") or []:
         if isinstance(l, str):
             l = {"id": l}
         if not isinstance(l, dict) or not l.get("id"):
-            raise HTTPException(400, "loras: Eintraege {id, weight} erwartet")
+            raise HTTPException(400, "loras: entries {id, weight} expected")
         e = LORAS.hole(str(l["id"]))
         gewicht = float(l.get("weight", l.get("scale", 1.0)))
         loras.append({"id": e["id"], "weight": gewicht, "sig": e["sig"], "path": e["path"], "format": e["format"]})
@@ -552,7 +570,7 @@ def baue_tasks(body, job_id):
     for b in bilder_in:
         refs.append(_ref_speichern(b))
     if len(refs) > 4:
-        raise HTTPException(400, "hoechstens 4 Referenzbilder")
+        raise HTTPException(400, "at most 4 reference images")
 
     tasks = []
     for prompt, seed in paare:
@@ -826,7 +844,7 @@ async def auth(request: Request, call_next):
     kopf = request.headers.get("authorization", "")
     schluessel = kopf[7:].strip() if kopf.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
     if not schluessel or not secrets.compare_digest(schluessel, CFG["api_key"]):
-        return JSONResponse({"detail": "Authorization: Bearer <api_key> fehlt oder falsch"}, status_code=401)
+        return JSONResponse({"detail": "Authorization: Bearer <api_key> missing or wrong"}, status_code=401)
     return await call_next(request)
 
 
@@ -838,6 +856,29 @@ async def i_register(req: Request):
     w.update(state=d["state"], info=d.get("info", {}), last_seen=time.time())
     log.info("Worker %d: %s %s", d["wid"], d["state"], d.get("info", {}))
     return {"ok": True}
+
+
+# Two-card jobs (Wan CFG, LongCat context parallel): the worker that runs the job borrows the card of another worker.
+# {"task": task id, "wid": worker that runs it, "partner": lent worker, "frei": partner has emptied its card}
+LEIHE = {}
+
+
+def _leihe_pruefen():
+    """Ends a loan whose task is no longer queued or running (done, failed, cancelled)."""
+    if LEIHE:
+        t = Z.tasks.get(LEIHE["task"])
+        if not t or t["status"] not in ("queued", "running"):
+            log.info("Card of worker %d is free again (two-card job finished)", LEIHE["partner"])
+            WORKER.get(LEIHE["partner"], {}).update(state="ready")
+            LEIHE.clear()
+
+
+def _partner_fuer(wid):
+    """Another worker whose card can be lent (not disabled), or None."""
+    for andere, w in sorted(WORKER.items()):
+        if andere != wid and w.get("state") not in ("disabled", "stopped"):
+            return andere
+    return None
 
 
 def _waehle_task(cache, dit=None, aktiv=None):
@@ -870,8 +911,37 @@ async def i_next(req: Request):
     ende = time.time() + 25
     while True:
         async with SPERRE:
-            aktiv = d.get("lora_aktiv")
-            t = _waehle_task(set(d.get("lora_cache", [])), d.get("dit"), set(aktiv) if aktiv is not None else None)
+            _leihe_pruefen()
+            t = None
+            if LEIHE and LEIHE["partner"] == wid:  # card is lent: empty it, then wait until the loan ends
+                if not d.get("card_free"):
+                    w.update(state="lending")
+                    return {"task": None, "release": True}
+                if not LEIHE["frei"]:
+                    LEIHE["frei"] = True
+                    w.update(state="lent")
+                    log.info("Worker %d has emptied its card for the two-card job of worker %d", wid, LEIHE["wid"])
+                    async with NEUE_ARBEIT:
+                        NEUE_ARBEIT.notify_all()
+                w.update(state="lent")
+            elif LEIHE and LEIHE["wid"] == wid:  # this worker waits for the lent card, then runs the job
+                if LEIHE["frei"] and Z.tasks[LEIHE["task"]]["status"] == "queued":
+                    t = Z.tasks[LEIHE["task"]]
+            elif not LEIHE:
+                aktiv = d.get("lora_aktiv")
+                t = _waehle_task(set(d.get("lora_cache", [])), d.get("dit"), set(aktiv) if aktiv is not None else None)
+                if t and t["params"].get("cards") == 2:
+                    partner = _partner_fuer(wid)
+                    if partner is None:
+                        t.update(status="error", error="this job needs a second card, but no other worker is "
+                                                       "running (config.json \"gpus\")", finished=time.time())
+                        Z.speichere()
+                        continue
+                    LEIHE.update(task=t["task_id"], wid=wid, partner=partner, frei=False)
+                    log.info("Two-card job %s: worker %d borrows the card of worker %d", t["task_id"], wid, partner)
+                    async with NEUE_ARBEIT:
+                        NEUE_ARBEIT.notify_all()
+                    t = None
             if t:
                 # LoRA-Datei erst jetzt aufloesen (aktuelle Groesse/Zeit)
                 try:
@@ -898,9 +968,11 @@ async def i_next(req: Request):
                         "precision": CFG["precision"], "server": "flux-train-api",
                         "image_id": bid, "task_id": t["task_id"], "job_id": t["job_id"],
                         "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
-                return {"task": {"task_id": t["task_id"], **p, "loras": t["lora_resolved"],
-                                 "ref_images": t["ref_paths"], "audio_path": t.get("audio_path"), "out_path": out,
-                                 "meta": meta}}
+                auftrag = {"task_id": t["task_id"], **p, "loras": t["lora_resolved"], "ref_images": t["ref_paths"],
+                           "audio_path": t.get("audio_path"), "out_path": out, "meta": meta}
+                if p.get("cards") == 2:
+                    auftrag["partner_gpu"] = CFG["gpus"][LEIHE["partner"]]
+                return {"task": auftrag}
         rest = ende - time.time()
         if rest <= 0:
             return {"task": None}
@@ -940,6 +1012,7 @@ async def i_done(req: Request):
                      progress={"step": t["params"]["steps"], "total": t["params"]["steps"], "phase": "done"})
             Z.speichere()
             log.info("Bild %s fertig (Worker %d, %.0f s)", bid, d["wid"], d.get("meta", {}).get("duration_s", 0))
+        _leihe_pruefen()
     async with NEUE_ARBEIT:
         NEUE_ARBEIT.notify_all()
     return {"ok": True}
@@ -957,6 +1030,7 @@ async def i_failed(req: Request):
             t.update(status="cancelled" if d.get("cancelled") else "error", error=d.get("error"), finished=time.time())
             Z.speichere()
             log.warning("Auftrag %s: %s", d["task_id"], d.get("error"))
+        _leihe_pruefen()
     async with NEUE_ARBEIT:
         NEUE_ARBEIT.notify_all()
     return {"ok": True}
@@ -982,7 +1056,7 @@ async def admin_beenden(request: Request):
     host = request.client.host if request.client else ""
     token = request.headers.get("x-control-token", "")
     if not CONTROL_TOKEN or host not in ("127.0.0.1", "::1") or not secrets.compare_digest(token, CONTROL_TOKEN):
-        raise HTTPException(403, "Beenden nur durch die Steuer-GUI auf diesem Rechner")
+        raise HTTPException(403, "Shutdown only by the control GUI on this computer")
     log.info("Beenden angefordert (Steuer-GUI)")
     # wie Strg+C: uvicorn faehrt sauber herunter, lifespan beendet die Worker
     asyncio.get_running_loop().call_later(0.3, signal.raise_signal, signal.SIGINT)
@@ -1046,7 +1120,7 @@ async def load(req: Request):
     d = d if isinstance(d, dict) else {}
     repo = d.get("model_path") or d.get("repo_id") or d.get("model") or d.get("base_repo")
     if repo and "base" not in str(repo).lower():
-        raise HTTPException(400, f"Nur {CFG['model']['repo_id']} ist verfuegbar (angefragt: {repo})")
+        raise HTTPException(400, f"Only {CFG['model']['repo_id']} is available (requested: {repo})")
     return {"status": "loaded" if _bereit() else "loading", "loaded": bool(_bereit()), "repo_id": CFG["model"]["repo_id"],
             "note": "Basismodell bleibt resident; load/unload kosten nichts"}
 
@@ -1116,7 +1190,7 @@ async def generate_cancel():
     async with SPERRE:
         for t in _sync_laufend():
             if t["status"] == "queued":
-                t.update(status="cancelled", error="abgebrochen", finished=time.time())
+                t.update(status="cancelled", error="cancelled", finished=time.time())
             else:
                 t["cancel_requested"] = True
             n += 1
@@ -1153,7 +1227,7 @@ async def bild_datei(name: str):
     bid = name.rsplit(".", 1)[0]
     b = Z.bilder.get(bid)
     if not b or not os.path.exists(b["path"]):
-        raise HTTPException(404, "Bild nicht gefunden")
+        raise HTTPException(404, "image not found")
     return FileResponse(b["path"], media_type="image/png")
 
 
@@ -1258,7 +1332,7 @@ async def medien_datei(name: str):
 @app.get("/api/images/{bid}")
 async def bild_meta(bid: str):
     if bid not in Z.bilder:
-        raise HTTPException(404, "Bild nicht gefunden")
+        raise HTTPException(404, "image not found")
     return bild_antwort(bid)
 
 
@@ -1283,7 +1357,7 @@ async def lora_upload(file: UploadFile = File(...), id: str = Form(None), lora_i
     if lid.endswith(".safetensors"):
         lid = lid[: -len(".safetensors")]
     if not ID_MUSTER.match(lid):
-        raise HTTPException(400, "id: nur Buchstaben, Ziffern und _ . @ + - erlaubt")
+        raise HTTPException(400, "id: only letters, digits and _ . @ + - allowed")
     ziel = os.path.join(CFG["upload_dir"], f"{lid}.safetensors")
     tmp = ziel + f".{uuid.uuid4().hex}.part"
     grenze = int(CFG.get("max_upload_gb", 4) * 2**30)
@@ -1296,21 +1370,21 @@ async def lora_upload(file: UploadFile = File(...), id: str = Form(None), lora_i
                     break
                 groesse += len(stueck)
                 if groesse > grenze:
-                    raise HTTPException(413, "Datei zu gross")
+                    raise HTTPException(413, "file too large")
                 f.write(stueck)
         vorhanden = LORAS.alle().get(lid)
         if vorhanden and vorhanden["size_bytes"] == groesse:
             return {"id": lid, "skipped": True, "reason": "gleicher Name und gleiche Groesse schon vorhanden",
                     "lora": _lora_oeffentlich(vorhanden)}
         if vorhanden and not vorhanden["deletable"]:
-            raise HTTPException(409, f"id '{lid}' gibt es schon im festen Adapterordner ({vorhanden['path']})")
+            raise HTTPException(409, f"id '{lid}' already exists in a fixed LoRA folder ({vorhanden['path']})")
         try:
             kopf, _ = lora_formate.lies_kopf(tmp)
             fmt = lora_formate.erkenne_format(kopf.keys())
         except Exception:  # noqa: BLE001
             fmt = None
         if fmt is None:
-            raise HTTPException(400, "keine erkennbare FLUX.2-LoRA (safetensors mit lora_A/lora_B- oder lora_down/up-Schluesseln)")
+            raise HTTPException(400, "not a recognisable FLUX.2 LoRA (safetensors with lora_A/lora_B or lora_down/lora_up keys)")
         os.replace(tmp, ziel)
         log.info("LoRA hochgeladen: %s (%s, %.0f MB)", lid, fmt, groesse / 2**20)
         return {"id": lid, "skipped": False, "lora": _lora_oeffentlich(LORAS.hole(lid))}
@@ -1322,7 +1396,7 @@ async def lora_upload(file: UploadFile = File(...), id: str = Form(None), lora_i
 async def _lora_loeschen(lid):
     e = LORAS.hole(lid)
     if not e["deletable"]:
-        raise HTTPException(403, "Nur hochgeladene LoRAs koennen geloescht werden (Dateien im Adapterordner bleiben)")
+        raise HTTPException(403, "Only uploaded LoRAs can be deleted (files in the LoRA folders stay)")
     os.remove(e["path"])
     log.info("LoRA geloescht: %s", lid)
     return {"id": lid, "deleted": True}
@@ -1344,7 +1418,7 @@ async def job_anlegen(req: Request):
     d = await req.json()
     items = d.get("items")
     if not isinstance(items, list) or not items:
-        raise HTTPException(400, "items: Liste von Generate-Anfragen erwartet")
+        raise HTTPException(400, "items: list of generate requests expected")
     job_id, tasks, uebersprungen = await neuer_job(items, "job", d.get("name"), skip_existing=d.get("skip_existing", True))
     return {"job_id": job_id, "tasks": len(tasks), "skipped_existing": uebersprungen, **job_status(job_id)}
 
@@ -1357,19 +1431,19 @@ async def jobs_liste():
 @app.get("/api/jobs/{job_id}")
 async def job_detail(job_id: str):
     if job_id not in Z.jobs:
-        raise HTTPException(404, "Job nicht gefunden")
+        raise HTTPException(404, "job not found")
     return {**job_status(job_id), "tasks": [task_antwort(Z.tasks[t]) for t in Z.jobs[job_id]["tasks"]]}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
 async def job_abbrechen(job_id: str):
     if job_id not in Z.jobs:
-        raise HTTPException(404, "Job nicht gefunden")
+        raise HTTPException(404, "job not found")
     async with SPERRE:
         for tid in Z.jobs[job_id]["tasks"]:
             t = Z.tasks[tid]
             if t["status"] == "queued":
-                t.update(status="cancelled", error="abgebrochen", finished=time.time())
+                t.update(status="cancelled", error="cancelled", finished=time.time())
             elif t["status"] == "running":
                 t["cancel_requested"] = True
         Z.speichere()
@@ -1379,7 +1453,7 @@ async def job_abbrechen(job_id: str):
 @app.post("/api/jobs/{job_id}/resume")
 async def job_fortsetzen(job_id: str):
     if job_id not in Z.jobs:
-        raise HTTPException(404, "Job nicht gefunden")
+        raise HTTPException(404, "job not found")
     async with SPERRE:
         for tid in Z.jobs[job_id]["tasks"]:
             t = Z.tasks[tid]
@@ -1395,25 +1469,25 @@ async def job_fortsetzen(job_id: str):
 @app.delete("/api/jobs/{job_id}")
 async def job_entfernen(job_id: str):
     if job_id not in Z.jobs:
-        raise HTTPException(404, "Job nicht gefunden")
+        raise HTTPException(404, "job not found")
     async with SPERRE:
         if any(Z.tasks[t]["status"] in ("queued", "running") for t in Z.jobs[job_id]["tasks"]):
-            raise HTTPException(409, "Job laeuft noch - erst abbrechen")
+            raise HTTPException(409, "job is still running - cancel it first")
         for tid in Z.jobs.pop(job_id)["tasks"]:
             Z.tasks.pop(tid, None)
         Z.reihenfolge = [t for t in Z.reihenfolge if t in Z.tasks]
         Z.speichere()
-    return {"deleted": job_id, "note": "Bilder bleiben erhalten"}
+    return {"deleted": job_id, "note": "the images are kept"}
 
 
 # --------------------------------------------------------------------------------------------- Startseite
 @app.get("/", response_class=HTMLResponse)
 async def startseite():
-    return ("<!doctype html><meta charset=utf-8><title>flux-train API</title>"
+    return ("<!doctype html><meta charset=utf-8><title>Renaissance API</title>"
             "<body style='font-family:system-ui;max-width:40rem;margin:2rem auto'>"
-            "<h1>flux-train API</h1><p>FLUX.2-klein-base-4B auf AMD MI50. Endpunkte siehe "
-            "<code>C:\\flux-train\\api\\README.md</code>; alle ausser <code>/api/health</code> und den Bilddateien "
-            "brauchen <code>Authorization: Bearer &lt;api_key&gt;</code>.</p></body>")
+            "<h1>Renaissance API</h1><p>FLUX.2, FLUX 3, Wan 2.2 and LongCat-Avatar on AMD gfx906 (MI50/MI60). Endpoints: "
+            "<code>api/README.md</code> in the repository; everything except <code>/api/health</code> and the "
+            "image files needs <code>Authorization: Bearer &lt;api_key&gt;</code>.</p></body>")
 
 
 if __name__ == "__main__":

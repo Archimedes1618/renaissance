@@ -259,10 +259,11 @@ class ModelsSeite(QtWidgets.QWidget):
 
 # ------------------------------------------------------------------------------------------------ Create tab
 class CreateSeite(QtWidgets.QWidget):
-    def __init__(self, farben, api, server_laeuft, loras, port, oeffne_modelle):
+    def __init__(self, farben, api, server_laeuft, loras, port, oeffne_modelle, anzahl_karten=lambda: 1):
         super().__init__()
         self.C, self.api, self.server_laeuft, self.loras, self.port = farben, api, server_laeuft, loras, port
         self.oeffne_modelle = oeffne_modelle
+        self.anzahl_karten = anzahl_karten  # cards in config.json "gpus" (two-card jobs need 2)
         self.katalog = []
         self.job = None
         self.ergebnis_pfad = None
@@ -314,6 +315,9 @@ class CreateSeite(QtWidgets.QWidget):
         self.frames_info = QtWidgets.QLabel()
         f.addRow("Duration", self.dauer)
         f.addRow("Frames", self.frames_info)
+        self.startbild = self._datei_zeile("optional: start image (image-to-video; scaled and cropped to the size)",
+                                           "Images (*.png *.jpg *.jpeg *.webp)")
+        f.addRow("Start image", self.startbild)
         # avatar
         self.foto = self._datei_zeile("Photo of the person (PNG/JPG)", "Images (*.png *.jpg *.jpeg *.webp)")
         f.addRow("Photo", self.foto)
@@ -325,6 +329,9 @@ class CreateSeite(QtWidgets.QWidget):
         self.max_s.setSuffix(" s")
         self.max_s.setSpecialValueText("whole clip")
         f.addRow("Max. length", self.max_s)
+        # video and avatar: both cards (Wan: CFG split, LongCat: context parallel)
+        self.zwei = QtWidgets.QCheckBox("Use both cards")
+        f.addRow("Cards", self.zwei)
         # FLUX.2 4B extras
         self.lora = QtWidgets.QComboBox()
         f.addRow("LoRA", self.lora)
@@ -462,8 +469,23 @@ class CreateSeite(QtWidgets.QWidget):
         fl4 = bool(m) and m["id"] in FLUX2_4B
         for feld in (self.format, self.groesse, self.masse):
             self._zeile(feld, art == "image")
-        for feld in (self.video_groesse, self.dauer, self.frames_info):
+        for feld in (self.video_groesse, self.dauer, self.frames_info, self.startbild):
             self._zeile(feld, art == "video")
+        self._zeile(self.zwei, art in ("video", "avatar"))
+        try:
+            n = int(self.anzahl_karten())
+        except Exception:  # noqa: BLE001
+            n = 1
+        self.zwei.setEnabled(n >= 2)
+        self.zwei.setToolTip(
+            ("Wan: the second card computes the unconditional (CFG) pass at the same time, about 2x faster, same "
+             "result. Needs guidance above 1." if art == "video" else
+             "LongCat: both cards share every step (context parallel), about 1.8x faster.")
+            + ("" if n >= 2 else "\nOnly one card is set up in Settings - tick both cards there and restart the "
+                                 "server.")
+            + "\nWhile the job runs, the other card's worker lends its card and takes no jobs.")
+        if n < 2:
+            self.zwei.setChecked(False)
         for feld in (self.foto, self.audio, self.max_s):
             self._zeile(feld, art == "avatar")
         self._zeile(self.negativ, art == "video" or (m is not None and m["id"] == "flux2-klein-base-4b"))
@@ -553,6 +575,8 @@ class CreateSeite(QtWidgets.QWidget):
                 body.update(frames=self._frames(), steps=self.schritte.value(), guidance=round(self.guidance.value(), 2))
                 if self.negativ.text().strip():
                     body["negative_prompt"] = self.negativ.text().strip()
+                if self.startbild.feld.text().strip():
+                    body["init_image"] = self._b64(self.startbild.feld.text().strip(), "image/png")
             else:
                 if not self.foto.feld.text().strip() or not self.audio.feld.text().strip():
                     self.info.setText("The avatar needs a photo and an audio clip.")
@@ -561,6 +585,8 @@ class CreateSeite(QtWidgets.QWidget):
                 body["audio"] = self._b64(self.audio.feld.text().strip(), "audio/mpeg")
                 if self.max_s.value():
                     body["max_seconds"] = self.max_s.value()
+            if m["task"] in ("video", "avatar") and self.zwei.isEnabled() and self.zwei.isChecked():
+                body["cards"] = 2
         except OSError as e:
             self.info.setText(f"File not readable: {e}")
             return
@@ -617,6 +643,7 @@ class CreateSeite(QtWidgets.QWidget):
             lauf = time.time() - self.job["start"]
             p = t.get("progress") or {}
             phase = {"text": "encoding the prompt", "audio": "reading the audio", "load": "loading the model",
+                     "image": "encoding the start image",
                      "model": "loading the model", "prepare": "preparing", "denoise": "denoising",
                      "decode": "decoding", "section": "video sections", "queued": "waiting for a card"}.get(
                 p.get("phase"), p.get("phase") or "")

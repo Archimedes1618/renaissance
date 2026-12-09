@@ -32,7 +32,7 @@ SERVER_PY = os.path.join(API_DIR, "server.py")
 SERVER_PYTHON = os.path.join(FLUX, "venv-zluda", "Scripts", "python.exe")
 GUI_DIR = os.path.join(os.environ.get("LOCALAPPDATA", FLUX), "flux-train-gui")
 GUI_ZUSTAND = os.path.join(GUI_DIR, "gui.json")
-KARTEN = [(0, 16, "Card 0"), (1, 13, "Card 1")]  # HIP-Index -> PCI-Bus (fest, siehe api\README.md)
+KARTEN = []  # [(HIP index, PCI bus, name)], filled by karten_erkennen() below
 
 # ------------------------------------------------------------------------------------------------ Farben / Stil
 C = {"bg": "#1e1f22", "panel": "#2b2d31", "panel2": "#313338", "rand": "#3f4147", "text": "#e3e5e8",
@@ -102,6 +102,45 @@ def schreibe_json(pfad, daten, sicherung=False):
         json.dump(daten, f, indent=2, ensure_ascii=False)
         f.write("\n")
     os.replace(tmp, pfad)
+
+
+_HIP_ABFRAGE = r"""
+import ctypes, json
+h = ctypes.WinDLL("amdhip64.dll")
+n = ctypes.c_int(0)
+if h.hipGetDeviceCount(ctypes.byref(n)) != 0:
+    raise SystemExit(1)
+aus = []
+for i in range(n.value):
+    b = ctypes.create_string_buffer(64)
+    if h.hipDeviceGetPCIBusId(b, 64, i) == 0:
+        aus.append([i, int(b.value.decode().split(":")[1], 16)])
+print(json.dumps(aus))
+"""
+
+
+def karten_erkennen():
+    """HIP index -> PCI bus of every card, read from the HIP runtime of the driver (amdhip64.dll) in a short child
+    process, so a driver problem cannot take the GUI down. The HIP index is what config "gpus" and the workers use;
+    the PCI bus is what the sensors (ADL) report. The last result is kept in the GUI folder as a fallback."""
+    cache = os.path.join(GUI_DIR, "cards.json")
+    karten = None
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", _HIP_ABFRAGE], capture_output=True, text=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode == 0:
+            karten = [(int(i), int(bus)) for i, bus in json.loads(r.stdout.strip().splitlines()[-1])]
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        karten = None
+    if karten:
+        if lies_json(cache, None) != [list(k) for k in karten]:
+            try:
+                schreibe_json(cache, [list(k) for k in karten])
+            except OSError:
+                pass
+    else:
+        karten = [tuple(k) for k in lies_json(cache, [])] or [(0, None), (1, None)]
+    return [(i, bus, f"Card {i}") for i, bus in karten]
 
 
 def ist_admin():
@@ -423,7 +462,7 @@ class KartenWidget(QtWidgets.QFrame):
         titel.setObjectName("kartentitel")
         kopf.addWidget(self.punkt)
         kopf.addWidget(titel)
-        kopf.addWidget(dim(f"PCI bus {bus} · HIP {index}"))
+        kopf.addWidget(dim(f"PCI bus {bus if bus is not None else '?'} · HIP {index}"))
         kopf.addStretch()
         self.zustand = QtWidgets.QLabel("–")
         kopf.addWidget(self.zustand)
@@ -506,7 +545,7 @@ class EinstellungenSeite(QtWidgets.QWidget):
         gl = QtWidgets.QHBoxLayout(g)
         self.karten = {}
         for idx, bus, name in KARTEN:
-            cb = QtWidgets.QCheckBox(f"{name}  (PCI bus {bus})")
+            cb = QtWidgets.QCheckBox(f"{name}  (PCI bus {bus if bus is not None else '?'})")
             self.karten[idx] = cb
             gl.addWidget(cb)
         gl.addStretch()
@@ -738,7 +777,8 @@ class Hauptfenster(QtWidgets.QMainWindow):
         laeuft = lambda: bool(self.letzte.get("health"))  # noqa: E731
         self.modelle_seite = erstellen.ModelsSeite(C, self._api, laeuft)
         self.create = erstellen.CreateSeite(C, self._api, laeuft, lambda: self.loras, port,
-                                            lambda: self.tabs.setCurrentWidget(self.modelle_seite))
+                                            lambda: self.tabs.setCurrentWidget(self.modelle_seite),
+                                            lambda: len(lies_json(CONFIG_PFAD, {}).get("gpus") or [0]))
         self.modelle_seite.katalog_neu.connect(self.create.katalog_setzen)
         self.tabs.insertTab(0, self.create, "Create")
         self.tabs.addTab(self.modelle_seite, "Models")
@@ -1123,6 +1163,7 @@ class Hauptfenster(QtWidgets.QMainWindow):
 
 
 def main():
+    KARTEN[:] = karten_erkennen()
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Renaissance")
     app.setStyle("Fusion")

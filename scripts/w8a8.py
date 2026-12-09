@@ -109,7 +109,9 @@ void w8_dequant(const int* __restrict__ Y32, const float* __restrict__ SX, const
 }
 """
 
-ROCBLAS = r"C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7\bin\rocblas.dll"
+ROCBLAS = os.path.join(os.environ.get("HIP_PATH") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                                  "hip57", "Program Files 64", "AMD", "ROCm", "5.7"),
+                       "bin", "rocblas.dll")
 OP_N, OP_T, I8, I32, PACK_INT8X4 = 111, 112, 160, 162, 1
 
 _lock = threading.Lock()

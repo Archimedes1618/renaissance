@@ -12,8 +12,12 @@ Always start it as a normal user, never as administrator.
   - **Images:** FLUX.2 klein base 4B and 4B distilled (with LoRAs and a reference image), FLUX.2 klein 9B,
     FLUX 3 Image Klein. Format, long side, steps, guidance, seed, stage.
   - **Video:** Wan 2.2 TI2V 5B, with resolution, duration and frame count at 24 fps, and an optional negative prompt.
+    An optional start image turns it into image-to-video (the image is scaled and cropped to the resolution).
   - **Avatar:** LongCat-Video-Avatar 1.6, from one photo and one audio clip (WAV, MP3, FLAC, OGG or M4A). The length
     follows the audio clip, and you can set an upper limit.
+  - **Use both cards** (video and avatar, when both cards are ticked in Settings): Wan computes the CFG passes on
+    both cards at once (about 2× faster), LongCat splits every step (about 1.8× faster). The other card's worker
+    lends its card for that job and shows the state `lent`.
   - **Running a job:** it goes to the server as a job. Progress shows the phase (prompt, model, denoising, decoding,
     video sections) and the elapsed time. Images appear in the tab, and videos play there with sound.
   - **Cancel** ends the running job.

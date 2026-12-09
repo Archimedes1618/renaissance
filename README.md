@@ -9,8 +9,9 @@ under Windows through [ZLUDA](https://github.com/lshqqytiger/ZLUDA). On top of t
 flash attention, int8 GEMMs over rocBLAS and fused layers. With these, the cards run models released in late 2026
 two to three times faster than the project's own starting point, which already used a gfx906 flash kernel.
 
-> **Status:** a working research setup by one developer, tested on one machine (2× MI60, Windows 11). Paths are
-> fixed to `C:\flux-train`, and most measurement reports are written in German. Expect rough edges.
+> **Status:** a working research setup by one developer, tested on one machine (2× MI60, Windows 11). Server, GUI
+> and launch scripts work from any folder; some older measurement scripts still expect `C:\flux-train`, and most
+> measurement reports are written in German. Expect rough edges.
 
 ![FLUX 3 Image Klein at 1024 px: Gold, baseline, hd and superspeed side by side](docs/results/readme_flux3_stages.jpg)
 *FLUX 3 Image Klein, 1024 px, 16 steps, one MI60. The all-fp32 reference, the project's starting point and two
@@ -106,8 +107,8 @@ hair. The reports show side-by-side comparisons.
 
 Setup is manual for now. The step-by-step guide is [WIEDERHERSTELLEN.md](WIEDERHERSTELLEN.md) (German). In short:
 
-1. Clone the repository. The server and GUI find their folders relative to the clone; some measurement scripts
-   still expect `C:\flux-train`.
+1. Clone the repository. Server, GUI and the launch scripts in `scripts\` find their folders relative to the clone;
+   some older measurement scripts still expect `C:\flux-train`.
 2. Extract Python 3.12.10, the HIP SDK 5.7.1 libraries and ZLUDA into the folders named in the guide.
 3. Create `venv-zluda` from `env\venv-zluda-freeze.txt` and copy three ZLUDA DLLs into PyTorch. Create `venv-gui`
    with PySide6 and requests.

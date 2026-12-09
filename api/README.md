@@ -312,7 +312,7 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 | `klein-base-4b`, `klein-4b` (also `flux2-klein-base-4b`, `flux2-klein-4b`) | image | everything listed above |
 | `flux2-klein-9b` | image | `width`, `height` (multiples of 16, up to 2048), `steps` (8), `guidance` (1.0) |
 | `flux3-image-klein` | image | `width`, `height`, `steps` (16) |
-| `wan22-ti2v-5b` | video (MP4, 24 fps) | `width`, `height` (multiples of 32, default 1280×704), `frames` (4k+1, 5–121) or `duration` (s), `steps` (50), `guidance` (5.0), `negative_prompt` |
+| `wan22-ti2v-5b` | video (MP4, 24 fps) | `width`, `height` (multiples of 32, default 1280×704), `frames` (4k+1, 5–121) or `duration` (s), `steps` (50), `guidance` (5.0), `negative_prompt`, optional `init_image` = start image (image-to-video) |
 | `longcat-avatar-1.6` | avatar (MP4 with sound, 25 fps) | `init_image` (one photo), `audio` (Base64/data URL of WAV, MP3, FLAC, OGG or M4A), `max_seconds` (0 = whole clip) |
 
 - **Stages** (`turbo`): `hd`, `hdfast`, `quality`, `speed`, `superspeed`.
@@ -330,6 +330,16 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
     loaded again.
   - The server prefers jobs for the model that is already loaded on a card.
   - Only one job of these large models runs at a time, because loading them goes through the 32 GB of RAM.
+- **Image-to-video (Wan):** with `init_image` the image becomes the first frame. It is scaled to cover `width` ×
+  `height` and center-cropped. Its latent frame keeps timestep 0 in every step, as in Wan's own TI2V code.
+- **Two cards** (`"cards": 2`, needs two cards in `gpus`): the worker that takes the job borrows the other worker's
+  card. That worker frees its card (state `lent`) and takes no jobs until the two-card job ends. The job then runs
+  with a partner process on the second card (`api\pipelines.py --partner`, log `api\logs\partner_gpu<n>.log`).
+  - Wan: the second card computes the unconditional CFG pass of every step at the same time. Bit-identical to one
+    card, about 2× faster. Needs `guidance` above 1.
+  - LongCat avatar: context parallel (Ulysses), both cards share every step; the exchange goes through RAM
+    (`scripts\host_dist.py`). About 1.8× faster per step.
+  - Results are cached under the same key as one-card results.
 - **Results:** `image.url` in `/api/jobs/<id>`. Videos are served as `/api/files/<id>.mp4`, with a preview image at
   `preview_url` (`/api/files/<id>.jpg`).
 - **Missing model:** a model that is not downloaded yet returns HTTP 409 with a hint.
