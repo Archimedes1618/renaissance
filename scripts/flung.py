@@ -172,6 +172,8 @@ def int8_einbauen(modell, opt, device):
     torch.cuda.empty_cache()
     w8a8.AKTIV, w8a8.GLATT = True, False
     log(f"W8A8: {n} Schichten int8, belegt {torch.cuda.memory_allocated(device) / 2**30:.1f} GB")
+    if "had" in opt:  # Hadamard-Rotation (scripts\w8a8.py); der fusionierte Block kennt sie noch nicht
+        log(f"Hadamard-Rotation: {w8a8.hadamard_einbauen(modell, tuple(praef))} Schichten")
     if "falten" in opt and FUSION[0]:
         import importlib
         import flung_kernel

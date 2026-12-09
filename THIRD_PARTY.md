@@ -51,6 +51,8 @@ watermark. No third-party photographs are included.
 ### Ideas and methods (no code taken)
 
 - Turbo attention (int8 Q·Kᵀ with K smoothing) follows the method of SageAttention (Zhang et al., 2024).
+- The Hadamard rotation before int8 quantisation (`scripts\w8a8.py` `had_rot`, the FWHT kernels in
+  `scriptslung_kernel.py`) follows QuaRot (Ashkboos et al., 2024) and SpinQuant (Liu et al., 2024).
 - The API server implements the endpoints of Unsloth Studio used by the APG test scripts, for compatibility only.
 
 ## Not included, obtained separately

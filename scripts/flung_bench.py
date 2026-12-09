@@ -34,7 +34,10 @@ MODI = {"fp16": "", "int8": "zeit,topk,qkrope,fusion", "int8kopf": "zeit,topk,qk
         "neu": "zeit,topk,qkrope,fusion,falten,ohneflow", "neu_s32": "zeit,topk,qkrope,fusion,falten,ohneflow",
         "neu_m2": "zeit,topk,qkrope,fusion,falten,ohneflow,m2fp16",
         "neu_kopf8": "zeit,topk,qkrope,fusion,falten,ohneflow,kopf8",
-        "neu_kopf8_s32": "zeit,topk,qkrope,fusion,falten,ohneflow,kopf8"}
+        "neu_kopf8_s32": "zeit,topk,qkrope,fusion,falten,ohneflow,kopf8",
+        # A/B der Hadamard-Rotation, beide ohne fusionierten Block (der kennt die Rotation noch nicht)
+        "unfus_kopf8": "zeit,topk,qkrope,ohneflow,kopf8", "had_kopf8": "zeit,topk,qkrope,ohneflow,kopf8,had",
+        "neu_had": "zeit,topk,qkrope,fusion,falten,ohneflow,kopf8,had"}
 SCHRITTE = {"neu_s32": 32, "neu_kopf8_s32": 32}
 
 

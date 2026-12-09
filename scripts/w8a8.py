@@ -161,6 +161,46 @@ def quant_akt(x2d):
     return x8, sx
 
 
+# --- Hadamard-Rotation vor der int8-Quantisierung (09.12.2026, Prinzip QuaRot/SpinQuant) ---------------------------
+# y = x W^T = (x H)(W H)^T fuer orthonormales, symmetrisches H = blockdiag(H_128 / sqrt(128)). Die Rotation verteilt
+# einzelne Ausreisser-Kanaele ueber 128 Werte; die int8-Quantisierung je Token (Aktivierung) und je Kanal (Gewicht)
+# wird dadurch genauer. Der GEMM (rocBLAS) bleibt unveraendert: Gewichte einmal rotiert, Aktivierungen vor der
+# Quantisierung. Nur Schichten mit _had (hadamard_einbauen); alle anderen rechnen wie bisher.
+HAD_N = 128
+_H = {}
+
+
+def _hadamard(n, device):
+    if (n, device) not in _H:
+        h = torch.ones(1, 1, dtype=torch.float64)
+        while h.shape[0] < n:
+            h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+        _H[(n, device)] = (h / n ** 0.5).float().to(device)
+    return _H[(n, device)]
+
+
+def had_rot(x2d, n=HAD_N):
+    """x2d [N, K] -> fp32 [N, K], jede Zeile je n Werte mit H_n / sqrt(n) gedreht (K Vielfaches von n)."""
+    N, K = x2d.shape
+    with torch.autocast("cuda", enabled=False):
+        return (x2d.float().reshape(N, K // n, n) @ _hadamard(n, x2d.device)).reshape(N, K)
+
+
+def hadamard_einbauen(modell, praefixe):
+    """Eingebaute int8-Schichten (einbauen) mit in_features % 128 == 0 auf rotierte Gewichte umstellen. Die
+    fp16-Gewichte bleiben unrotiert (Rueckfallweg ohne int8 rechnet wie zuvor). Liefert die Anzahl."""
+    n = 0
+    with torch.no_grad():
+        for name, m in modell.named_modules():
+            if (getattr(m, "_w8_eingebaut", False) and name.startswith(tuple(praefixe))
+                    and m.in_features % HAD_N == 0 and not getattr(m, "_had", False)):
+                m._w8, m._sw = quant_gewicht(had_rot(m.weight.detach().float()))
+                m._had = True
+                n += 1
+    torch.cuda.empty_cache()
+    return n
+
+
 def quant_gewicht(w):
     """w [out, in] -> (int8 [out, in], Skalen [out] fp32), je Ausgangskanal."""
     wf = w.detach().float()
@@ -269,6 +309,8 @@ def _neues_forward(modul):
                 return linear_int8(xs, modul._w8s, modul._sws, modul.bias).reshape(*x.shape[:-1], modul.out_features)
             if x2d.dtype not in (torch.float32, torch.float16):
                 x2d = x2d.float()
+            if getattr(modul, "_had", False):  # Gewichte sind rotiert: Aktivierung ebenso (hadamard_einbauen)
+                x2d = had_rot(x2d).contiguous()
             if x2d.stride(-1) != 1 or x2d.stride(0) % 4 or x2d.data_ptr() % 16:
                 x2d = x2d.contiguous()
             y = linear_int8(x2d, modul._w8, modul._sw, modul.bias)

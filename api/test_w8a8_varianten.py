@@ -44,6 +44,13 @@ VARIANTEN = {  # Name -> (turbo, Modus, fp16-Schritte am Anfang)
     "smooth_fp16_4": ("w8a8", "smooth", 4),
     "smooth_fp16_8": ("w8a8", "smooth", 8),
     "smooth_voll": ("voll", "smooth", 0),
+    # Hadamard-Rotation vor der int8-Quantisierung (09.12.2026, w8a8.had_rot; Gewichte je Schicht beim ersten Aufruf
+    # rotiert und neu quantisiert, auch nach einem LoRA-Merge). Fuer den fairen Vergleich mit FT_GATE_RES=0
+    # FT_SWIGLU=0 FT_LN_MOD=0 starten: die fusionierten FLUX-Kernel kennen die Rotation nicht.
+    "w8a8_u": ("w8a8", None, 0),
+    "had": ("w8a8", "had", 0),
+    "voll_u": ("voll", None, 0),
+    "had_voll": ("voll", "had", 0),
 }
 ALPHA = 0.5
 SCHUTZ_ANTEIL = 0.10  # Anteil der Schichten (nach int8-Fehler), die fp16 bleiben
@@ -71,6 +78,9 @@ def auftraege():
             liste.append((f"v4ext2_{figur}_1024", v, {"prompt": tr.VORLAGE.format(tr.FIGUREN[figur]),
                                                        "negative_prompt": "", "seed": 11, "width": 1024, "height": 1024,
                                                        "steps": schritte, "guidance": 5.0, "lora": tr.ENDSTAND}))
+    nur = [v for v in os.environ.get("FT_NUR", "").split(",") if v]
+    if nur:
+        liste = [a for a in liste if a[1] in nur]
     teil = os.environ.get("FT_TEIL")
     if teil:
         k, n = (int(s) for s in teil.split("/"))
@@ -108,6 +118,13 @@ def umhuellen(name, m):
             return torch.nn.functional.linear(x2d.half(), w, b).reshape(*x.shape[:-1], m.out_features)
         if modus == "a8sim":
             return torch.nn.functional.linear(quant_zeilen(x2d.half()), m.weight.half(), b).reshape(
+                *x.shape[:-1], m.out_features)
+        if modus == "had" and w8a8.AKTIV and m.in_features % w8a8.HAD_N == 0:
+            schl = (m.weight.data_ptr(), m.weight._version)
+            if getattr(m, "_had_schl", None) != schl:  # nach LoRA-Merge neu (Gewicht geaendert)
+                m._w8h, m._swh = w8a8.quant_gewicht(w8a8.had_rot(m.weight.detach().float()))
+                m._had_schl = schl
+            return w8a8.linear_int8(w8a8.had_rot(x2d).contiguous(), m._w8h, m._swh, m.bias).reshape(
                 *x.shape[:-1], m.out_features)
         if modus == "smooth" and w8a8.AKTIV:
             xs = (x2d.float() / m._glatt[None, :]).contiguous()
@@ -170,7 +187,7 @@ def main():
             if getattr(m, "_w8_eingebaut", False):
                 SCHICHTEN[name] = m
                 umhuellen(name, m)
-    schalter = worker.LoraSchalter(modell, torch.float32 if GOLD else torch.float16, device, 2)
+    schalter = worker.LoraSchalter(modell, torch.float32 if GOLD else torch.float16, device, 2, mc["dit"])
     cache = {}
 
     def kodiere(prompt):
