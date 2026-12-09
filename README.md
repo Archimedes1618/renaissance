@@ -86,9 +86,10 @@ hair. The reports show side-by-side comparisons.
   and unconditional pass in parallel), bit-identical to the one-card result. LongCat uses context parallelism
   (Ulysses, from the original code) with the exchange routed through pinned host memory, because ZLUDA has no NCCL
   and direct card-to-card copies are unreliable here: 1.83× per step on two cards.
-- **HTTP API server and GUI** for FLUX.2 image generation with LoRAs, reference images and a job queue, compatible
-  with the Unsloth Studio endpoints used by the APG test scripts ([api/README.md](api/README.md),
-  [gui/README.md](gui/README.md)).
+- **GUI and HTTP API server** for all models: images, videos and talking avatars from one Create tab, a job queue
+  over both cards, and a Models tab that downloads every model from Hugging Face. When something is missing, the
+  GUI says what: a licence not accepted, no login, a full disk. The FLUX.2 endpoints are compatible with the Unsloth
+  Studio API used by the APG test scripts ([api/README.md](api/README.md), [gui/README.md](gui/README.md)).
 - **LoRA training** through a modified [musubi-tuner](https://github.com/kohya-ss/musubi-tuner) with flash attention,
   mixed precision and an optional int8 base.
 
@@ -105,13 +106,16 @@ hair. The reports show side-by-side comparisons.
 
 Setup is manual for now. The step-by-step guide is [WIEDERHERSTELLEN.md](WIEDERHERSTELLEN.md) (German). In short:
 
-1. Clone to `C:\flux-train` (paths are fixed).
+1. Clone the repository. The server and GUI find their folders relative to the clone; some measurement scripts
+   still expect `C:\flux-train`.
 2. Extract Python 3.12.10, the HIP SDK 5.7.1 libraries and ZLUDA into the folders named in the guide.
-3. Create `venv-zluda` from `env\venv-zluda-freeze.txt` and copy three ZLUDA DLLs into PyTorch.
-4. Download the model weights from their Hugging Face pages. Weights are not part of this repository.
-5. Check the setup with `scripts\korrektheit_ops.py` and a 20-step test image via `scripts\gen_timed.ps1`.
-6. Start the API server with `api\start_api.ps1`, or run a model script on a free card with
-   `scripts\auf_karte.ps1 -Karte 1 -Skript <script>`.
+3. Create `venv-zluda` from `env\venv-zluda-freeze.txt` and copy three ZLUDA DLLs into PyTorch. Create `venv-gui`
+   with PySide6 and requests.
+4. Start the GUI (`gui\start_gui.cmd`) and download models in the **Models** tab. Weights are not part of this
+   repository. Gated models need a Hugging Face login and the licence accepted on the model page; the tab explains
+   what is missing.
+5. Start the server in the GUI and create images, videos or avatars in the **Create** tab. You can also run a model
+   script directly on a free card with `scripts\auf_karte.ps1 -Karte 1 -Skript <script>`.
 
 ## Known limitations
 

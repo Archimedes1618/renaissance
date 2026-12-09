@@ -1,48 +1,71 @@
-# Steuer-GUI für den API-Server
+# Renaissance control GUI
 
-Windows-Oberfläche für `C:\flux-train\api` (seit 28.11.2026). Damit muss der Server nicht mehr über die
-Konsole gesteuert werden.
+Windows front end for the API server in `api\`. With it you start and stop the server, create images, videos and
+talking avatars, download models and watch both cards, without a console.
 
-**Start:** `FLUX MI50 Server.lnk` in diesem Ordner, auch zum Anheften an Start/Taskleiste, oder `start_gui.cmd`.
-Immer als normaler Benutzer starten, nie als Administrator.
+**Start:** `start_gui.cmd` in this folder, or a shortcut to `venv-gui\Scripts\pythonw.exe gui\flux_server_gui.py`.
+Always start it as a normal user, never as administrator.
 
-## Funktionen
+## Tabs
 
-- **Starten / Beenden / Neu starten:**
-  - Der Server läuft ohne Konsolenfenster. Seine Konsolenausgabe steht in `api\logs\server_konsole.log`.
-  - Beendet wird sauber über `POST /api/admin/shutdown`. Das geht nur von diesem Rechner, nur mit API-Schlüssel
-    und mit einem Steuer-Token, das die GUI beim Start setzt (`FT_API_CONTROL_TOKEN`). Reagiert der Server nicht,
-    beendet die GUI ihn nach 45 s hart, und die Worker enden mit ihm (Job-Objekt).
-  - Schließt man die GUI, darf der Server weiterlaufen. Beim nächsten Öffnen übernimmt die GUI ihn wieder. PID und
-    Token stehen in `%LOCALAPPDATA%\flux-train-gui\gui.json`.
-  - Ein Server, der in einer Konsole gestartet wurde (`api\start_api.ps1`), wird nur angezeigt. Beenden geht dann
-    in seinem Fenster mit Strg+C.
-- **Karten-Anzeige** je MI50:
-  - Zustand (lädt / wärmt auf / bereit / rechnet) und VRAM.
-  - Schrittfortschritt, Restzeit, LoRA und Größe des laufenden Bildes.
-  - Temperaturen (Rand, Hotspot, HBM), Takt, Last und Leistung über ADL, nur lesend.
-  - Seit 02.12.2026 mitgeschrieben (solange die Sensoranzeige an ist): `api\logs\sensoren_JJJJ-MM-TT.csv`, alle
-    4 s eine Zeile je Karte mit Worker, Zustand und Auftrag, 14 Tage aufbewahrt. Steht eine Karte länger als 1 min
-    über 90 % Last und 40 W, ohne dass ein Worker auf ihr rechnet, kommt ein Eintrag in
-    `api\logs\sensoren_auffaellig.log` (Protokoll „Karten: Last ohne Auftrag“), ebenso wenn sie wieder ruhig ist.
-    Anlass: Am 02.12.2026 hing die Karte auf Bus 13 ohne Prozess bei 100 %, 1720 MHz und 50 W. Nur ein Neustart half.
-- **Einstellungen:** schreiben in `api\config.json`. Vorher wird `config.json.bak` angelegt. API-Schlüssel und
-  andere Felder bleiben erhalten.
-  - Karten: nur MI50 #1, nur #2 oder beide. Eine abgewählte Karte lädt kein Modell.
-  - Präzision (mixed/fp32), Erreichbarkeit (Heimnetz/nur lokal), Port.
-  - Adapterordner, LoRA-Cache, VRAM-Reserve, Standardwerte.
-  - Mit „Speichern und Server neu starten“ gilt alles sofort.
-- **Aufträge:** Jobs mit Abbrechen, Fortsetzen und Entfernen.
-- **Adapter:** alle LoRA-ids mit Suche und „id kopieren“.
-- **Testbild:** Prompt, LoRA, 512/1024 px, Seed, Schritte (Standard 20), optional ein Referenzbild. Das Ergebnis
-  wird pixelgenau angezeigt.
-- **Protokoll:** `server.log`, `worker0.log`, `worker1.log`, `server_konsole.log`, `sensoren_auffaellig.log`.
-- „Adresse kopieren“ und „API-Schlüssel kopieren“ (in die Zwischenablage, der Schlüssel wird nicht angezeigt).
+- **Create:** one form for every model.
+  - **Images:** FLUX.2 klein base 4B and 4B distilled (with LoRAs and a reference image), FLUX.2 klein 9B,
+    FLUX 3 Image Klein. Format, long side, steps, guidance, seed, stage.
+  - **Video:** Wan 2.2 TI2V 5B, with resolution, duration and frame count at 24 fps, and an optional negative prompt.
+  - **Avatar:** LongCat-Video-Avatar 1.6, from one photo and one audio clip (WAV, MP3, FLAC, OGG or M4A). The length
+    follows the audio clip, and you can set an upper limit.
+  - **Running a job:** it goes to the server as a job. Progress shows the phase (prompt, model, denoising, decoding,
+    video sections) and the elapsed time. Images appear in the tab, and videos play there with sound.
+  - **Cancel** ends the running job.
+- **Jobs:** all jobs with cancel, resume and remove. Jobs survive a server restart.
+- **LoRAs:** all LoRA ids from the configured folders, with search and "Copy id".
+- **Models:** the state of every model.
+  - **Status:** Ready, Not downloaded or Downloading, with the download size, the licence and whether the model is
+    gated.
+  - **Download:** fetches the model from Hugging Face into the Hugging Face cache. This also works while the server
+    is stopped. Errors are explained in plain words:
+    - licence not accepted on the model page,
+    - no Hugging Face login,
+    - repository not reachable,
+    - disk full.
+  - **"Log in to Hugging Face …"** opens a terminal with `hf auth login`.
+  - **Existing downloads** in other folders are used through `model_paths` in `api\config.json`.
+- **Settings:** written to `api\config.json`. A `config.json.bak` is kept first, and the API key and unknown fields
+  are preserved. The options are:
+  - which cards to use,
+  - precision, network reachability and port,
+  - LoRA folders, LoRA cache and VRAM reserve,
+  - FLUX.2 defaults.
 
-## Technik
+  "Save and restart server" applies everything at once.
+- **Logs:** `server.log`, `worker0.log`, `worker1.log`, `server_konsole.log` and `sensoren_auffaellig.log`.
 
-- Python-Umgebung: `C:\flux-train\venv-gui` (PySide6 6.12, requests). Getrennt von den Trainings-venvs.
-- `flux_server_gui.py`: Oberfläche, Server-Steuerung, Abfrage-Thread (alle 2 s Status, alle 4 s Sensoren).
-- `sensoren.py`: ADL-Sensoren mit eigenem Kontext, gleiche Werte wie `scripts\gpu_sensoren.py`; `Mitschrift`
-  schreibt die CSV und die Auffälligkeiten.
-- Selbsttest ohne Fenster: `venv-gui\Scripts\python.exe gui\flux_server_gui.py --screenshot bild.png --tab 0`.
+## Server control
+
+- The server runs without a console window. Its console output goes to `api\logs\server_konsole.log`.
+- **Stopping:** the GUI stops the server cleanly through `POST /api/admin/shutdown`.
+  - This only works from this computer, with the API key and with a control token that the GUI sets at start
+    (`FT_API_CONTROL_TOKEN`).
+  - A server that does not respond is ended after 45 s. Its workers end with it (job object).
+- **Closing the GUI:** the server may keep running, and the GUI takes it over again the next time it opens. PID and
+  token are kept in `%LOCALAPPDATA%\flux-train-gui\gui.json`.
+- **Console servers:** a server started in a console (`api\start_api.ps1`) is only shown. Stop it in its own window
+  with Ctrl+C.
+
+## Card display
+
+- State (loading, warming up, ready, working), VRAM, step progress and remaining time of the current job.
+- Temperatures (edge, hotspot, HBM), clock, load and power through AMD ADL, read only.
+- **Sensor log:** while the sensor display is on, the GUI writes `api\logs\sensoren_YYYY-MM-DD.csv`. Every 4 s it adds
+  one line per card, and files are kept for 14 days.
+- **Load without a job:** a card that runs above 90 % load and 40 W for more than a minute without a job gets an
+  entry in `sensoren_auffaellig.log`.
+
+## Technology
+
+- Python environment: `venv-gui` (PySide6 with Qt Multimedia, requests), separate from the compute venvs.
+- `flux_server_gui.py`: window, server control and the polling thread (status every 2 s, sensors every 4 s).
+- `erstellen.py`: the Create and Models tabs. Downloads and model status run through `api\modelle.py` in the
+  venv-zluda Python.
+- `sensoren.py`: ADL sensors with their own context; `Mitschrift` writes the CSV and the notices.
+- Self-test without a window: `venv-gui\Scripts\python.exe gui\flux_server_gui.py --screenshot image.png --tab 0`.

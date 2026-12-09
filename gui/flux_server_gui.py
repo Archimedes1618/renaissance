@@ -1,10 +1,9 @@
-"""Steuer-GUI fuer den flux-train API-Server (FLUX.2 klein auf den MI50).
+"""Renaissance control GUI for the API server (gfx906: Instinct MI50/MI60).
 
-Startet, beendet und startet den Server neu, stellt config.json ein (Karten, Praezision, Erreichbarkeit,
-Adapterordner ...), zeigt je Karte Zustand, Fortschritt und Sensoren, Auftraege, Adapter, Logs und erzeugt Testbilder.
-Start: C:\\flux-train\\gui\\start_gui.cmd  (nicht als Administrator)
+Starts, stops and restarts the server, edits config.json (cards, precision, network, LoRA folders ...), shows
+state, progress and sensors per card, jobs, LoRAs and logs, creates images, videos and avatars (Create tab) and
+downloads models (Models tab). Start: gui\\start_gui.cmd (not as administrator).
 """
-import base64
 import ctypes
 import json
 import os
@@ -23,8 +22,9 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sensoren  # noqa: E402
+import erstellen  # noqa: E402  (Create and Models tabs)
 
-FLUX = r"C:\flux-train"
+FLUX = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repository root
 API_DIR = os.path.join(FLUX, "api")
 CONFIG_PFAD = os.path.join(API_DIR, "config.json")
 LOG_DIR = os.path.join(API_DIR, "logs")
@@ -32,11 +32,7 @@ SERVER_PY = os.path.join(API_DIR, "server.py")
 SERVER_PYTHON = os.path.join(FLUX, "venv-zluda", "Scripts", "python.exe")
 GUI_DIR = os.path.join(os.environ.get("LOCALAPPDATA", FLUX), "flux-train-gui")
 GUI_ZUSTAND = os.path.join(GUI_DIR, "gui.json")
-KARTEN = [(0, 16, "MI50 #1"), (1, 13, "MI50 #2")]  # HIP-Index -> PCI-Bus (fest, siehe api\README.md)
-LAUF_PROMPT = ("A pixel art spritesheet of an old wizard with a long white beard and a purple robe on a solid magenta "
-               "background. The spritesheet is a 3 by 3 grid of three rows of three frames - first row is 3 walking "
-               "frames facing down, second row is 3 walking frames facing right, third row is 3 walking frames back "
-               "view facing up.")
+KARTEN = [(0, 16, "Card 0"), (1, 13, "Card 1")]  # HIP-Index -> PCI-Bus (fest, siehe api\README.md)
 
 # ------------------------------------------------------------------------------------------------ Farben / Stil
 C = {"bg": "#1e1f22", "panel": "#2b2d31", "panel2": "#313338", "rand": "#3f4147", "text": "#e3e5e8",
@@ -251,7 +247,7 @@ class Steuerung(QtCore.QObject):
             try:
                 fn()
             except Exception as e:  # noqa: BLE001
-                self.meldung.emit(f"Fehler: {e}")
+                self.meldung.emit(f"Error: {e}")
             finally:
                 self.beschaeftigt = False
                 self.fertig.emit()
@@ -262,13 +258,13 @@ class Steuerung(QtCore.QObject):
         cfg = self._cfg()
         port = int(cfg.get("port", 8888))
         if ist_admin():
-            self.meldung.emit("Nicht gestartet: Die GUI laeuft als Administrator. Bitte als normaler Benutzer starten.")
+            self.meldung.emit("Not started: the GUI runs as administrator. Please start it as a normal user.")
             return False
         if not cfg.get("gpus"):
-            self.meldung.emit("Nicht gestartet: In den Einstellungen ist keine Karte ausgewaehlt.")
+            self.meldung.emit("Not started: no card is selected in the settings.")
             return False
         if self._health(port):
-            self.meldung.emit(f"Auf Port {port} laeuft bereits ein Server.")
+            self.meldung.emit(f"A server is already running on port {port}.")
             return False
         token = secrets.token_urlsafe(24)
         env = dict(os.environ)
@@ -276,7 +272,7 @@ class Steuerung(QtCore.QObject):
         env.update({"PYTHONUNBUFFERED": "1", "FT_API_CONTROL_TOKEN": token})
         os.makedirs(LOG_DIR, exist_ok=True)
         konsole = open(os.path.join(LOG_DIR, "server_konsole.log"), "a", encoding="utf-8")
-        konsole.write(f"\n===== Start durch die GUI {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+        konsole.write(f"\n===== Started by the GUI {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
         konsole.flush()
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         proc = subprocess.Popen([SERVER_PYTHON, SERVER_PY], cwd=API_DIR, env=env, stdout=konsole,
@@ -285,10 +281,10 @@ class Steuerung(QtCore.QObject):
         self.gz.update(pid=proc.pid, server_pid=None, token=token)
         self._fremd_pid = None
         self.gz.speichern()
-        self.meldung.emit(f"Server gestartet (PID {proc.pid}), Karten werden geladen ...")
+        self.meldung.emit(f"Server started (PID {proc.pid}), loading the cards ...")
         for _ in range(60):  # bis die API antwortet; das Laden der Karten dauert danach noch ~1 min
             if proc.poll() is not None:
-                self.meldung.emit("Server hat sich sofort beendet - siehe Protokoll > Konsole.")
+                self.meldung.emit("The server ended right away - see Logs > Console.")
                 return False
             if self._health(port):
                 return True
@@ -302,11 +298,11 @@ class Steuerung(QtCore.QObject):
         pid = self.gz.get("pid")
         if not self.eigen(h):
             if h:
-                self.meldung.emit("Dieser Server wurde nicht von der GUI gestartet - bitte in seinem Fenster mit "
-                                  "Strg+C beenden.")
+                self.meldung.emit("This server was not started by the GUI - stop it in its own window with "
+                                  "Ctrl+C.")
                 return False
             return True  # laeuft nicht
-        self.meldung.emit("Server wird beendet ...")
+        self.meldung.emit("Stopping the server ...")
         try:
             requests.post(f"http://127.0.0.1:{port}/api/admin/shutdown", timeout=5,
                           headers={"Authorization": f"Bearer {cfg.get('api_key', '')}",
@@ -315,7 +311,7 @@ class Steuerung(QtCore.QObject):
             pass
         spid = h.get("pid") or pid  # der echte Server; der Starter (pid) endet mit ihm
         if not warte_auf_ende(spid, 45):
-            self.meldung.emit("Server reagiert nicht - wird hart beendet (Worker enden mit ihm).")
+            self.meldung.emit("The server does not respond - ending it (the workers end with it).")
             beende_hart(spid)
             warte_auf_ende(spid, 10)
         warte_auf_ende(pid, 10)
@@ -325,7 +321,7 @@ class Steuerung(QtCore.QObject):
             time.sleep(0.5)
         self.gz.update(pid=None, server_pid=None, token=None)
         self.gz.speichern()
-        self.meldung.emit("Server beendet.")
+        self.meldung.emit("Server stopped.")
         return True
 
 
@@ -427,12 +423,12 @@ class KartenWidget(QtWidgets.QFrame):
         titel.setObjectName("kartentitel")
         kopf.addWidget(self.punkt)
         kopf.addWidget(titel)
-        kopf.addWidget(dim(f"PCI-Bus {bus} · HIP {index}"))
+        kopf.addWidget(dim(f"PCI bus {bus} · HIP {index}"))
         kopf.addStretch()
         self.zustand = QtWidgets.QLabel("–")
         kopf.addWidget(self.zustand)
         lay.addLayout(kopf)
-        self.sensor = dim("Sensoren: –")
+        self.sensor = dim("Sensors: –")
         self.vram = dim("VRAM: –")
         lay.addWidget(self.sensor)
         lay.addWidget(self.vram)
@@ -447,31 +443,31 @@ class KartenWidget(QtWidgets.QFrame):
 
     def setze(self, worker, sensor, aktiv):
         if sensor:
-            self.sensor.setText(f"Rand {sensor['rand']} °C · Hotspot {sensor['hotspot']} °C · HBM {sensor['hbm']} °C"
+            self.sensor.setText(f"Edge {sensor['rand']} °C · Hotspot {sensor['hotspot']} °C · HBM {sensor['hbm']} °C"
                                 f"   |   {sensor['takt']} MHz · {sensor['last']} % · {sensor['leistung']} W")
         if not aktiv:
             self.punkt.farbe("dim")
-            self.zustand.setText("nicht ausgewählt")
+            self.zustand.setText("not selected")
             self.vram.setText("VRAM: –")
             self.balken.setValue(0)
             self.balken.setFormat("")
-            self.auftrag.setText("In den Einstellungen abgewählt – lädt kein Modell.")
+            self.auftrag.setText("Deselected in the settings – loads no model.")
             return
         if not worker:
             self.punkt.farbe("dim")
-            self.zustand.setText("aus")
+            self.zustand.setText("off")
             self.vram.setText("VRAM: –")
             self.balken.setValue(0)
             self.balken.setFormat("")
             self.auftrag.setText("")
             return
         st = worker.get("state")
-        text = {"starting": "startet", "loading": "lädt Modelle", "warmup": "wärmt auf", "ready": "bereit",
-                "busy": "rechnet", "stopped": "gestoppt", "disabled": "deaktiviert (zu viele Fehler)"}.get(st, st)
+        text = {"starting": "starting", "loading": "loading models", "warmup": "warming up", "ready": "ready",
+                "busy": "working", "stopped": "stopped", "disabled": "disabled (too many errors)"}.get(st, st)
         self.zustand.setText(text)
         self.punkt.farbe({"ready": "gruen", "busy": "rot_hell", "disabled": "rot"}.get(st, "gelb"))
         vram = worker.get("vram_used_gb")
-        self.vram.setText(f"VRAM nach dem Laden: {vram} GB · Präzision {worker.get('precision', '–')}" if vram
+        self.vram.setText(f"VRAM after loading: {vram} GB · precision {worker.get('precision', '–')}" if vram
                           else "VRAM: –")
         cur = worker.get("current")
         if st == "busy" and cur:
@@ -479,11 +475,11 @@ class KartenWidget(QtWidgets.QFrame):
             schritt = cur.get("step") or 0
             phase = cur.get("phase") or ""
             self.balken.setValue(int(100 * schritt / total) if phase == "denoise" else 0)
-            self.balken.setFormat(f"Schritt {schritt}/{total}" if phase == "denoise" else phase)
-            lora = ", ".join(cur.get("loras") or []) or "ohne LoRA"
-            ref = " · mit Referenz" if cur.get("reference") else ""
+            self.balken.setFormat(f"Step {schritt}/{total}" if phase == "denoise" else phase)
+            lora = ", ".join(cur.get("loras") or []) or "no LoRA"
+            ref = " · with reference" if cur.get("reference") else ""
             self.auftrag.setText(f"{cur.get('width')}×{cur.get('height')} px · Seed {cur.get('seed')}{ref} · "
-                                 f"noch {dauer(cur.get('eta_seconds'))}\n{lora}")
+                                 f"{dauer(cur.get('eta_seconds'))} left\n{lora}")
         else:
             self.balken.setValue(0)
             self.balken.setFormat("")
@@ -506,11 +502,11 @@ class EinstellungenSeite(QtWidgets.QWidget):
         aussen.addWidget(scroll)
         lay = QtWidgets.QVBoxLayout(inhalt)
 
-        g = QtWidgets.QGroupBox("Karten (je Karte ein Worker, ~22 GB Modell im Grafikspeicher)")
+        g = QtWidgets.QGroupBox("Cards (one worker per card)")
         gl = QtWidgets.QHBoxLayout(g)
         self.karten = {}
         for idx, bus, name in KARTEN:
-            cb = QtWidgets.QCheckBox(f"{name}  (PCI-Bus {bus})")
+            cb = QtWidgets.QCheckBox(f"{name}  (PCI bus {bus})")
             self.karten[idx] = cb
             gl.addWidget(cb)
         gl.addStretch()
@@ -519,37 +515,37 @@ class EinstellungenSeite(QtWidgets.QWidget):
         g = QtWidgets.QGroupBox("Server")
         f = QtWidgets.QFormLayout(g)
         self.praezision = QtWidgets.QComboBox()
-        self.praezision.addItem("mixed – fp32-Gewichte, fp16-Rechnung (Standard, schneller)", "mixed")
-        self.praezision.addItem("fp32 – volle Genauigkeit (~30 % langsamer)", "fp32")
-        f.addRow("Präzision", self.praezision)
+        self.praezision.addItem("mixed – fp32 weights, fp16 compute (default, faster)", "mixed")
+        self.praezision.addItem("fp32 – full precision (about 30 % slower)", "fp32")
+        f.addRow("Precision", self.praezision)
         self.host = QtWidgets.QComboBox()
-        self.host.addItem("Heimnetz (0.0.0.0) – auch andere Rechner im Netz", "0.0.0.0")
-        self.host.addItem("Nur dieser Rechner (127.0.0.1)", "127.0.0.1")
-        f.addRow("Erreichbar für", self.host)
+        self.host.addItem("Local network (0.0.0.0) – other computers too", "0.0.0.0")
+        self.host.addItem("This computer only (127.0.0.1)", "127.0.0.1")
+        f.addRow("Reachable from", self.host)
         self.port = QtWidgets.QSpinBox()
         self.port.setRange(1024, 65535)
         f.addRow("Port", self.port)
         self.lora_cache = QtWidgets.QSpinBox()
         self.lora_cache.setRange(1, 4)
-        self.lora_cache.setToolTip("So viele LoRAs bleiben je Karte geladen (Wechsel ohne Nachladen).")
-        f.addRow("LoRAs im Speicher je Karte", self.lora_cache)
+        self.lora_cache.setToolTip("This many LoRAs stay loaded per card (switching without reloading).")
+        f.addRow("LoRAs kept per card", self.lora_cache)
         self.reserve = QtWidgets.QDoubleSpinBox()
         self.reserve.setRange(0.5, 8.0)
         self.reserve.setSingleStep(0.5)
         self.reserve.setSuffix(" GB")
-        self.reserve.setToolTip("Grafikspeicher, den PyTorch nicht nutzt. Zu klein: Treiber lagert in den RAM aus "
-                                "(System wird zäh).")
-        f.addRow("VRAM-Reserve je Karte", self.reserve)
+        self.reserve.setToolTip("GPU memory PyTorch leaves free. Too small: the driver swaps into system RAM "
+                                "(the computer gets sluggish).")
+        f.addRow("VRAM reserve per card", self.reserve)
         lay.addWidget(g)
 
-        g = QtWidgets.QGroupBox("Adapterordner (rekursiv, nur lesend; bei gleicher id gewinnt der obere)")
+        g = QtWidgets.QGroupBox("LoRA folders (recursive, read only; for equal ids the upper folder wins)")
         gl = QtWidgets.QHBoxLayout(g)
         self.ordner = QtWidgets.QListWidget()
         self.ordner.setMinimumHeight(90)
         gl.addWidget(self.ordner, 1)
         knoepfe = QtWidgets.QVBoxLayout()
-        for text, fn in (("Hinzufügen …", self._ordner_dazu), ("Entfernen", self._ordner_weg),
-                         ("Nach oben", lambda: self._ordner_schieben(-1)), ("Nach unten", lambda: self._ordner_schieben(1))):
+        for text, fn in (("Add …", self._ordner_dazu), ("Remove", self._ordner_weg),
+                         ("Move up", lambda: self._ordner_schieben(-1)), ("Move down", lambda: self._ordner_schieben(1))):
             b = knopf(text)
             b.clicked.connect(fn)
             knoepfe.addWidget(b)
@@ -557,11 +553,11 @@ class EinstellungenSeite(QtWidgets.QWidget):
         gl.addLayout(knoepfe)
         lay.addWidget(g)
 
-        g = QtWidgets.QGroupBox("Standardwerte für Aufträge ohne eigene Angabe")
+        g = QtWidgets.QGroupBox("Defaults for FLUX.2 requests without own values")
         f = QtWidgets.QFormLayout(g)
         self.steps = QtWidgets.QSpinBox()
         self.steps.setRange(1, 100)
-        f.addRow("Schritte", self.steps)
+        f.addRow("Steps", self.steps)
         self.guidance = QtWidgets.QDoubleSpinBox()
         self.guidance.setRange(0.0, 20.0)
         self.guidance.setSingleStep(0.5)
@@ -569,14 +565,14 @@ class EinstellungenSeite(QtWidgets.QWidget):
         self.groesse = QtWidgets.QComboBox()
         for s in (512, 768, 1024):
             self.groesse.addItem(f"{s} × {s}", s)
-        f.addRow("Bildgröße", self.groesse)
+        f.addRow("Image size", self.groesse)
         lay.addWidget(g)
 
-        g = QtWidgets.QGroupBox("Diese GUI")
+        g = QtWidgets.QGroupBox("This GUI")
         gl = QtWidgets.QVBoxLayout(g)
-        self.autostart = QtWidgets.QCheckBox("Server beim Öffnen der GUI automatisch starten")
-        self.sensoren_an = QtWidgets.QCheckBox("Temperaturen und Takt der Karten anzeigen (ADL, nur lesend; ab "
-                                               "nächstem GUI-Start)")
+        self.autostart = QtWidgets.QCheckBox("Start the server when the GUI opens")
+        self.sensoren_an = QtWidgets.QCheckBox("Show card temperatures and clocks (ADL, read only; from the "
+                                               "next GUI start)")
         gl.addWidget(self.autostart)
         gl.addWidget(self.sensoren_an)
         lay.addWidget(g)
@@ -585,20 +581,20 @@ class EinstellungenSeite(QtWidgets.QWidget):
         unten = QtWidgets.QHBoxLayout()
         self.hinweis = dim("")
         unten.addWidget(self.hinweis, 1)
-        b = knopf("Verwerfen")
+        b = knopf("Discard")
         b.clicked.connect(self.laden)
         unten.addWidget(b)
-        b = knopf("Speichern")
+        b = knopf("Save")
         b.clicked.connect(lambda: self.speichern(False))
         unten.addWidget(b)
-        self.b_neustart = knopf("Speichern und Server neu starten", primaer=True)
+        self.b_neustart = knopf("Save and restart server", primaer=True)
         self.b_neustart.clicked.connect(lambda: self.speichern(True))
         unten.addWidget(self.b_neustart)
         aussen.addLayout(unten)
         self.laden()
 
     def _ordner_dazu(self):
-        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Adapterordner wählen", "D:\\")
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose LoRA folder", "")
         if d:
             self.ordner.addItem(os.path.normpath(d))
 
@@ -639,11 +635,11 @@ class EinstellungenSeite(QtWidgets.QWidget):
     def speichern(self, neustart):
         gpus = [idx for idx, cb in self.karten.items() if cb.isChecked()]
         if not gpus:
-            QtWidgets.QMessageBox.warning(self, "Einstellungen", "Mindestens eine Karte auswählen.")
+            QtWidgets.QMessageBox.warning(self, "Settings", "Select at least one card.")
             return
         cfg = lies_json(CONFIG_PFAD, None)
         if cfg is None:
-            QtWidgets.QMessageBox.critical(self, "Einstellungen", f"{CONFIG_PFAD} ist nicht lesbar.")
+            QtWidgets.QMessageBox.critical(self, "Settings", f"{CONFIG_PFAD} is not readable.")
             return
         cfg.update({"gpus": gpus, "precision": self.praezision.currentData(), "host": self.host.currentData(),
                     "port": self.port.value(), "lora_cache_per_worker": self.lora_cache.value(),
@@ -656,7 +652,7 @@ class EinstellungenSeite(QtWidgets.QWidget):
         schreibe_json(CONFIG_PFAD, cfg, sicherung=True)  # api_key und unbekannte Schluessel bleiben erhalten
         self.gz.update(autostart=self.autostart.isChecked(), sensoren=self.sensoren_an.isChecked())
         self.gz.speichern()
-        self.hinweis.setText(f"Gespeichert {time.strftime('%H:%M:%S')} (Sicherung: config.json.bak)")
+        self.hinweis.setText(f"Saved {time.strftime('%H:%M:%S')} (backup: config.json.bak)")
         self.gespeichert.emit(neustart)
 
 
@@ -670,7 +666,7 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.steuerung.fertig.connect(lambda: self.abfrager.jetzt.set())
         self.letzte = {}
         self.loras = []
-        self.setWindowTitle("FLUX MI50 Server")
+        self.setWindowTitle("Renaissance")
         self.setWindowIcon(self._icon())
         self.resize(1180, 820)
         if self.gz.get("geometrie"):
@@ -689,7 +685,7 @@ class Hauptfenster(QtWidgets.QMainWindow):
         kl = QtWidgets.QHBoxLayout(kopf)
         kl.setContentsMargins(14, 10, 14, 10)
         tl = QtWidgets.QVBoxLayout()
-        t = QtWidgets.QLabel("FLUX.2 klein · MI50 Server")
+        t = QtWidgets.QLabel("Renaissance · gfx906 server")
         t.setObjectName("titel")
         tl.addWidget(t)
         self.untertitel = dim("–")
@@ -702,19 +698,19 @@ class Hauptfenster(QtWidgets.QMainWindow):
         kl.addWidget(self.punkt)
         kl.addWidget(self.zustand)
         kl.addSpacing(16)
-        self.b_start = knopf("Starten", primaer=True)
-        self.b_stop = knopf("Beenden")
-        self.b_neu = knopf("Neu starten")
+        self.b_start = knopf("Start", primaer=True)
+        self.b_stop = knopf("Stop")
+        self.b_neu = knopf("Restart")
         self.b_start.clicked.connect(self.steuerung.starten)
         self.b_stop.clicked.connect(self._beenden_fragen)
         self.b_neu.clicked.connect(self.steuerung.neustart)
         for b in (self.b_start, self.b_stop, self.b_neu):
             kl.addWidget(b)
         kl.addSpacing(10)
-        b = knopf("Adresse kopieren")
+        b = knopf("Copy address")
         b.clicked.connect(self._adresse_kopieren)
         kl.addWidget(b)
-        b = knopf("API-Schlüssel kopieren", tip="Kopiert den Schlüssel aus config.json in die Zwischenablage.")
+        b = knopf("Copy API key", tip="Copies the key from config.json to the clipboard.")
         b.clicked.connect(self._schluessel_kopieren)
         kl.addWidget(b)
         lay.addWidget(kopf)
@@ -736,13 +732,20 @@ class Hauptfenster(QtWidgets.QMainWindow):
 
         # Reiter
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self._seite_auftraege(), "Aufträge")
-        self.tabs.addTab(self._seite_adapter(), "Adapter")
-        self.tabs.addTab(self._seite_test(), "Testbild")
+        self.tabs.addTab(self._seite_auftraege(), "Jobs")
+        self.tabs.addTab(self._seite_adapter(), "LoRAs")
+        port = lambda: lies_json(CONFIG_PFAD, {}).get("port", 8888)  # noqa: E731
+        laeuft = lambda: bool(self.letzte.get("health"))  # noqa: E731
+        self.modelle_seite = erstellen.ModelsSeite(C, self._api, laeuft)
+        self.create = erstellen.CreateSeite(C, self._api, laeuft, lambda: self.loras, port,
+                                            lambda: self.tabs.setCurrentWidget(self.modelle_seite))
+        self.modelle_seite.katalog_neu.connect(self.create.katalog_setzen)
+        self.tabs.insertTab(0, self.create, "Create")
+        self.tabs.addTab(self.modelle_seite, "Models")
         self.einstellungen = EinstellungenSeite(self.gz)
         self.einstellungen.gespeichert.connect(self._nach_speichern)
-        self.tabs.addTab(self.einstellungen, "Einstellungen")
-        self.tabs.addTab(self._seite_protokoll(), "Protokoll")
+        self.tabs.addTab(self.einstellungen, "Settings")
+        self.tabs.addTab(self._seite_protokoll(), "Logs")
         self.tabs.currentChanged.connect(self._tab_gewechselt)
         lay.addWidget(self.tabs, 1)
 
@@ -756,8 +759,8 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.log_timer.timeout.connect(self._log_laden)
         self.log_timer.start(3000)
         if ist_admin():
-            self._banner("Die GUI läuft mit Administratorrechten. Den Server bitte nicht als Administrator betreiben – "
-                         "GUI als normaler Benutzer starten.")
+            self._banner("The GUI runs with administrator rights. Please do not run the server as administrator – "
+                         "start the GUI as a normal user.")
         if self.gz.get("autostart"):
             QTimer.singleShot(1500, self._autostart)
 
@@ -798,15 +801,15 @@ class Hauptfenster(QtWidgets.QMainWindow):
 
     def _adresse_kopieren(self):
         QtWidgets.QApplication.clipboard().setText(self._adresse())
-        self.melde(f"Adresse kopiert: {self._adresse()}")
+        self.melde(f"Address copied: {self._adresse()}")
 
     def _schluessel_kopieren(self):
         key = lies_json(CONFIG_PFAD, {}).get("api_key")
         if key:
             QtWidgets.QApplication.clipboard().setText(key)
-            self.melde("API-Schlüssel in die Zwischenablage kopiert.")
+            self.melde("API key copied to the clipboard.")
         else:
-            self.melde("Noch kein API-Schlüssel – er entsteht beim ersten Serverstart.")
+            self.melde("No API key yet – it is created at the first server start.")
 
     def _autostart(self):
         if not (self.letzte.get("health")):
@@ -815,20 +818,20 @@ class Hauptfenster(QtWidgets.QMainWindow):
     def _beenden_fragen(self):
         laufend = [w for w in (self.letzte.get("status") or {}).get("workers", []) if w.get("state") == "busy"]
         if laufend:
-            r = QtWidgets.QMessageBox.question(self, "Server beenden",
-                                               "Es werden gerade Bilder gerechnet. Trotzdem beenden?\n"
-                                               "Offene Aufträge werden beim nächsten Start fortgesetzt.")
+            r = QtWidgets.QMessageBox.question(self, "Stop server",
+                                               "Jobs are running right now. Stop anyway?\n"
+                                               "Open jobs continue at the next start.")
             if r != QtWidgets.QMessageBox.Yes:
                 return
         self.steuerung.beenden()
 
     def _nach_speichern(self, neustart):
-        self.melde("Einstellungen gespeichert." + (" Server wird neu gestartet ..." if neustart else
-                                                   " Wirksam nach dem nächsten Serverstart."))
+        self.melde("Settings saved." + (" Restarting the server ..." if neustart else
+                                                   " They apply after the next server start."))
         if neustart:
             h = self.letzte.get("health")
             if h and not self.steuerung.eigen(h):
-                self.melde("Gespeichert. Neustart nicht möglich: Der Server wurde außerhalb der GUI gestartet.")
+                self.melde("Saved. Restart not possible: the server was started outside the GUI.")
             elif h:
                 self.steuerung.neustart()
             else:
@@ -848,15 +851,15 @@ class Hauptfenster(QtWidgets.QMainWindow):
             self.letzte["sensoren_alt"] = d["sensoren"]
 
         if not h:
-            text, farbe = ("Startet …" if busy else "Gestoppt"), ("gelb" if busy else "dim")
+            text, farbe = ("Starting …" if busy else "Stopped"), ("gelb" if busy else "dim")
         elif any(w.get("state") == "busy" for w in workers.values()):
-            text, farbe = "Rechnet", "rot_hell"
+            text, farbe = "Working", "rot_hell"
         elif st.get("loaded"):
-            text, farbe = "Bereit", "gruen"
+            text, farbe = "Ready", "gruen"
         else:
-            text, farbe = "Lädt …", "gelb"
+            text, farbe = "Loading …", "gelb"
         if h and not eigen:
-            text += " (außerhalb der GUI gestartet)"
+            text += " (started outside the GUI)"
         self.zustand.setText(text)
         self.punkt.farbe(farbe)
         self.b_start.setEnabled(not h and not busy and not ist_admin())
@@ -864,16 +867,16 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.b_neu.setEnabled(bool(h) and eigen and not busy)
 
         prae = st.get("precision") if h else None
-        teile = [self._adresse(), f"Präzision {prae or cfg.get('precision', '–')}"]
+        teile = [self._adresse(), f"precision {prae or cfg.get('precision', '–')}"]
         if h:
-            teile.append(f"Warteschlange {st.get('queue_length', 0)}")
+            teile.append(f"queue {st.get('queue_length', 0)}")
         self.untertitel.setText("   ·   ".join(teile))
 
         # Hinweise
         hinweise = []
         if h and not eigen:
-            hinweise.append("Dieser Server wurde in einer Konsole gestartet. Die GUI zeigt ihn an, kann ihn aber nicht "
-                            "beenden: dort mit Strg+C beenden und dann hier mit „Starten“ neu starten.")
+            hinweise.append("This server was started in a console. The GUI shows it but cannot stop it: "
+                            "end it there with Ctrl+C, then start it here with Start.")
         if h and eigen:
             # Die Worker starten nacheinander, waehrend des Ladens fehlen also Karten in "workers". Neuere Server
             # melden die konfigurierten Karten in "gpus"; bei aelteren nur vergleichen, wenn alle bereit sind.
@@ -885,10 +888,10 @@ class Hauptfenster(QtWidgets.QMainWindow):
             else:
                 laufend_gpus = None
             if (prae and prae != cfg.get("precision")) or (laufend_gpus and laufend_gpus != sorted(cfg.get("gpus", []))):
-                hinweise.append("Die gespeicherten Einstellungen weichen vom laufenden Server ab – „Neu starten“, "
-                                "damit sie gelten.")
+                hinweise.append("The saved settings differ from the running server – Restart "
+                                "to apply them.")
         if ist_admin():
-            hinweise.append("Die GUI läuft mit Administratorrechten – bitte als normaler Benutzer starten.")
+            hinweise.append("The GUI runs with administrator rights – please start it as a normal user.")
         self._banner("  ".join(hinweise))
 
         # Statuszeile: melden, sobald alle Karten bereit sind (nach "Server gestartet ... Karten werden geladen")
@@ -899,9 +902,9 @@ class Hauptfenster(QtWidgets.QMainWindow):
             alle_bereit = bool(h) and soll > 0 and len(bereit_namen) >= soll
             vorher = getattr(self, "_alle_bereit", None)
             if alle_bereit and vorher is False:
-                self.melde(f"Server bereit – {', '.join(bereit_namen)} geladen.")
+                self.melde(f"Server ready – {', '.join(bereit_namen)} loaded.")
             elif not h and vorher and not busy:
-                self.melde("Server nicht mehr erreichbar.")
+                self.melde("Server no longer reachable.")
             self._alle_bereit = alle_bereit
 
         for idx, w in self.karten.items():
@@ -917,16 +920,16 @@ class Hauptfenster(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         self.jobtabelle = QtWidgets.QTableWidget(0, 6)
-        self.jobtabelle.setHorizontalHeaderLabels(["Name", "Status", "Fertig", "Fehler", "Gesamt", "Angelegt"])
+        self.jobtabelle.setHorizontalHeaderLabels(["Name", "Status", "Done", "Errors", "Total", "Created"])
         self.jobtabelle.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         self.jobtabelle.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.jobtabelle.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.jobtabelle.verticalHeader().hide()
         lay.addWidget(self.jobtabelle)
         r = QtWidgets.QHBoxLayout()
-        r.addWidget(dim("Aufträge (Jobs) überstehen einen Neustart; offene Bilder werden danach fortgesetzt."))
+        r.addWidget(dim("Jobs survive a restart; open tasks continue afterwards."))
         r.addStretch()
-        for text, aktion in (("Abbrechen", "cancel"), ("Fortsetzen", "resume"), ("Aus Liste entfernen", "delete")):
+        for text, aktion in (("Cancel", "cancel"), ("Resume", "resume"), ("Remove from list", "delete")):
             b = knopf(text)
             b.clicked.connect(lambda _=False, a=aktion: self._job_aktion(a))
             r.addWidget(b)
@@ -938,10 +941,10 @@ class Hauptfenster(QtWidgets.QMainWindow):
         self.jobtabelle.setRowCount(len(jobs))
         for i, j in enumerate(jobs):
             c = j.get("counts", {})
-            werte = [j.get("name") or "(ohne Namen)", {"done": "fertig", "running": "läuft", "queued": "wartet",
-                                                     "error": "mit Fehlern", "cancelled": "abgebrochen"}.get(
+            werte = [j.get("name") or "(no name)", {"done": "done", "running": "running", "queued": "queued",
+                                                     "error": "with errors", "cancelled": "cancelled"}.get(
                 j.get("status"), j.get("status")), str(c.get("done", 0)), str(c.get("error", 0)),
-                     str(j.get("total", 0)), time.strftime("%d.%m. %H:%M", time.localtime(j.get("created", 0)))]
+                     str(j.get("total", 0)), time.strftime("%Y-%m-%d %H:%M", time.localtime(j.get("created", 0)))]
             for k, v in enumerate(werte):
                 it = QtWidgets.QTableWidgetItem(v)
                 it.setData(Qt.UserRole, j.get("job_id"))
@@ -962,10 +965,10 @@ class Hauptfenster(QtWidgets.QMainWindow):
     def _job_aktion(self, aktion):
         jid = self._job_id()
         if not jid:
-            self.melde("Erst einen Auftrag in der Liste auswählen.")
+            self.melde("Select a job in the list first.")
             return
         if aktion == "delete" and QtWidgets.QMessageBox.question(
-                self, "Auftrag entfernen", "Auftrag aus der Liste entfernen? Die Bilder bleiben erhalten.") \
+                self, "Remove job", "Remove the job from the list? Its images and videos stay.") \
                 != QtWidgets.QMessageBox.Yes:
             return
         try:
@@ -973,9 +976,9 @@ class Hauptfenster(QtWidgets.QMainWindow):
                 r = self._api("DELETE", f"/api/jobs/{jid}", timeout=10)
             else:
                 r = self._api("POST", f"/api/jobs/{jid}/{aktion}", timeout=10)
-            self.melde(f"Auftrag: {aktion} → HTTP {r.status_code}")
+            self.melde(f"Job: {aktion} → HTTP {r.status_code}")
         except requests.RequestException as e:
-            self.melde(f"Server nicht erreichbar: {e}")
+            self.melde(f"Server not reachable: {e}")
         self.abfrager.jetzt.set()
 
     # --- Seite Adapter
@@ -984,20 +987,20 @@ class Hauptfenster(QtWidgets.QMainWindow):
         lay = QtWidgets.QVBoxLayout(w)
         r = QtWidgets.QHBoxLayout()
         self.suche = QtWidgets.QLineEdit()
-        self.suche.setPlaceholderText("Suchen (Teil der id) …")
+        self.suche.setPlaceholderText("Search (part of the id) …")
         self.suche.textChanged.connect(self._loras_zeigen)
         r.addWidget(self.suche, 1)
         self.lora_anzahl = dim("")
         r.addWidget(self.lora_anzahl)
-        b = knopf("Neu einlesen")
+        b = knopf("Rescan")
         b.clicked.connect(self._loras_laden)
         r.addWidget(b)
-        b = knopf("id kopieren")
+        b = knopf("Copy id")
         b.clicked.connect(self._lora_kopieren)
         r.addWidget(b)
         lay.addLayout(r)
         self.loratabelle = QtWidgets.QTableWidget(0, 5)
-        self.loratabelle.setHorizontalHeaderLabels(["id", "Format", "Rank", "Größe", "Datei"])
+        self.loratabelle.setHorizontalHeaderLabels(["id", "Format", "Rank", "Size", "File"])
         self.loratabelle.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         self.loratabelle.horizontalHeader().setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
         self.loratabelle.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
@@ -1023,14 +1026,7 @@ class Hauptfenster(QtWidgets.QMainWindow):
     @QtCore.Slot()
     def _loras_fertig(self):
         self._loras_zeigen()
-        aktuell = self.test_lora.currentText()
-        self.test_lora.clear()
-        self.test_lora.addItem("(ohne LoRA)")
-        for l in sorted(self.loras, key=lambda x: x["id"].lower()):
-            self.test_lora.addItem(l["id"])
-        i = self.test_lora.findText(aktuell)
-        if i >= 0:
-            self.test_lora.setCurrentIndex(i)
+        self.create.loras_setzen([l["id"] for l in sorted(self.loras, key=lambda x: x["id"].lower())])
 
     def _loras_zeigen(self):
         such = self.suche.text().lower().strip()
@@ -1043,204 +1039,14 @@ class Hauptfenster(QtWidgets.QMainWindow):
             for k, v in enumerate(werte):
                 self.loratabelle.setItem(i, k, QtWidgets.QTableWidgetItem(v))
         self.loratabelle.setSortingEnabled(True)
-        self.lora_anzahl.setText(f"{len(liste)} von {len(self.loras)} Adaptern")
+        self.lora_anzahl.setText(f"{len(liste)} of {len(self.loras)} LoRAs")
 
     def _lora_kopieren(self):
         r = self.loratabelle.currentRow()
         if r >= 0:
             lid = self.loratabelle.item(r, 0).text()
             QtWidgets.QApplication.clipboard().setText(lid)
-            self.melde(f"id kopiert: {lid}")
-
-    # --- Seite Testbild
-    def _seite_test(self):
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QHBoxLayout(w)
-        links = QtWidgets.QVBoxLayout()
-        f = QtWidgets.QFormLayout()
-        self.test_prompt = QtWidgets.QPlainTextEdit(LAUF_PROMPT)
-        self.test_prompt.setMinimumHeight(110)
-        f.addRow("Prompt", self.test_prompt)
-        self.test_lora = QtWidgets.QComboBox()
-        self.test_lora.addItem("(ohne LoRA)")
-        f.addRow("LoRA", self.test_lora)
-        self.test_format = QtWidgets.QComboBox()
-        for name, (a, b) in (("1:1 quadratisch", (1, 1)), ("4:3 quer", (4, 3)), ("3:4 hoch", (3, 4)),
-                             ("3:2 quer", (3, 2)), ("2:3 hoch", (2, 3)), ("16:9 Breitbild", (16, 9)),
-                             ("9:16 hoch", (9, 16)), ("21:9 Kino", (21, 9))):
-            self.test_format.addItem(name, (a, b))
-        f.addRow("Format", self.test_format)
-        self.test_groesse = QtWidgets.QComboBox()
-        for s in (16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 2048):
-            self.test_groesse.addItem(f"{s} px", s)
-        self.test_groesse.setCurrentIndex(self.test_groesse.findData(512))
-        f.addRow("Lange Seite", self.test_groesse)
-        self.test_masse = QtWidgets.QLabel()
-        f.addRow("Bild", self.test_masse)
-        self.test_format.currentIndexChanged.connect(self._test_masse_zeigen)
-        self.test_groesse.currentIndexChanged.connect(self._test_masse_zeigen)
-        self._test_masse_zeigen()
-        self.test_seed = QtWidgets.QSpinBox()
-        self.test_seed.setRange(0, 2**31 - 1)
-        self.test_seed.setValue(11)
-        f.addRow("Seed", self.test_seed)
-        self.test_steps = QtWidgets.QSpinBox()
-        self.test_steps.setRange(1, 100)
-        self.test_steps.setValue(20)
-        f.addRow("Schritte", self.test_steps)
-        self.test_guidance = QtWidgets.QDoubleSpinBox()
-        self.test_guidance.setRange(0, 20)
-        self.test_guidance.setValue(5.0)
-        f.addRow("Guidance", self.test_guidance)
-        rr = QtWidgets.QHBoxLayout()
-        self.test_ref = QtWidgets.QLineEdit()
-        self.test_ref.setPlaceholderText("optional: Referenzbild (FLUX.2-Edit)")
-        rr.addWidget(self.test_ref, 1)
-        b = knopf("…")
-        b.clicked.connect(self._ref_waehlen)
-        rr.addWidget(b)
-        f.addRow("Referenz", rr)
-        self.test_turbo = QtWidgets.QComboBox()
-        self.test_turbo.addItem("Aus (Standard, für Vergleichsreihen)", None)
-        # benannte Stufen (02.12.2026), nach Qualität geordnet; Zeiten 1024 px, 20 Schritte (MESSWERTE.md 4.5)
-        self.test_turbo.addItem("Turbo HD: v7 ohne Quantisierung (~112 s, am nächsten an Gold, bitgleich zu main)", "hd")
-        self.test_turbo.addItem("Turbo HD fast: wie HD mit LoRA-Merge + Fusionskerneln (~100 s, gleich nah an Gold)",
-                                "hdfast")
-        self.test_turbo.addItem("Turbo Quality: 40 % der Schritte fp16, dann W8A8 (~85 s)", "quality")
-        self.test_turbo.addItem("Turbo Speed: W8A8 (~68 s)", "speed")
-        self.test_turbo.addItem("Turbo Superspeed: W8A8 + int8-Q·Kᵀ (~65 s)", "superspeed")
-        self.test_turbo.insertSeparator(self.test_turbo.count())
-        self.test_turbo.addItem("Einzeln: int8-Q·Kᵀ (~6 % schneller mit Referenz, leichte Abweichung)", True)
-        self.test_turbo.addItem("Einzeln: W8A8 Linear-Schichten (~27 % schneller, deutlichere Abweichung)", "w8a8")
-        self.test_turbo.addItem("Einzeln: voll = W8A8 + int8-Q·Kᵀ (~33 % schneller, Ausreißer möglich)", "voll")
-        f.addRow("Turbo", self.test_turbo)
-        self.test_flash = QtWidgets.QComboBox()
-        self.test_flash.addItem("Automatisch (v6; Turbo-Stufen mit v7)", None)
-        self.test_flash.addItem("v6 (bisheriger Kernel, für Vergleichsreihen)", "v6")
-        self.test_flash.addItem("v7: schnellere Attention (~4–14 % kürzer, Details weichen ab)", "v7")
-        f.addRow("Attention", self.test_flash)
-        self.test_text = QtWidgets.QComboBox()  # text_kurz (05.12.2026, MESSWERTE.md 4.9)
-        self.test_text.addItem("512 Positionen (Standard)", None)
-        self.test_text.addItem("256: ~7 % schneller, anderes Bild (wie anderer Seed)", 256)
-        self.test_text.addItem("128: ~10 % schneller, deutlicher anderes Bild", 128)
-        f.addRow("Text", self.test_text)
-        self.test_refcache = QtWidgets.QComboBox()  # ref_cache (05.12.2026, MESSWERTE.md 4.11), nur mit Referenzbild
-        self.test_refcache.addItem("Referenz jeden Schritt (Standard)", None)
-        self.test_refcache.addItem("Referenz jeden 2. Schritt: ~20 % schneller, kaum sichtbar anders", 2)
-        self.test_refcache.addItem("Referenz jeden 4. Schritt: ~32 % schneller, Hintergrund etwas heller", 4)
-        f.addRow("Referenz-Cache", self.test_refcache)
-        self.test_modell = QtWidgets.QComboBox()
-        self.test_modell.addItem("Base (Standard, mit CFG)", None)
-        self.test_modell.addItem("Distilled klein-4B (ohne CFG, üblich 4–8 Schritte; Wechsel lädt ~30–60 s)", "klein-4b")
-        f.addRow("Modell", self.test_modell)
-        links.addLayout(f)
-        self.b_test = knopf("Bild erzeugen", primaer=True)
-        self.b_test.clicked.connect(self._test_erzeugen)
-        links.addWidget(self.b_test)
-        self.test_info = dim("")
-        self.test_info.setWordWrap(True)
-        links.addWidget(self.test_info)
-        b = knopf("Ausgabeordner öffnen")
-        b.clicked.connect(lambda: os.startfile(lies_json(CONFIG_PFAD, {}).get("output_dir", API_DIR)))
-        links.addWidget(b)
-        links.addStretch()
-        lay.addLayout(links, 2)
-        self.test_bild = QtWidgets.QLabel("Noch kein Bild")
-        self.test_bild.setAlignment(Qt.AlignCenter)
-        self.test_bild.setMinimumSize(420, 420)
-        self.test_bild.setStyleSheet(f"background: {C['bg']}; border: 1px solid {C['rand']}; border-radius: 6px;")
-        lay.addWidget(self.test_bild, 3)
-        return w
-
-    def _ref_waehlen(self):
-        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Referenzbild", "", "Bilder (*.png *.jpg *.jpeg *.webp)")
-        if p:
-            self.test_ref.setText(p)
-
-    def _test_masse(self):
-        """Breite und Hoehe aus Format und langer Seite, kurze Seite auf ein Vielfaches von 16 gerundet."""
-        a, b = self.test_format.currentData()
-        lang = self.test_groesse.currentData()
-        kurz = max(16, round(lang * min(a, b) / max(a, b) / 16) * 16)
-        return (lang, kurz) if a >= b else (kurz, lang)
-
-    def _test_masse_zeigen(self, *_):
-        b, h = self._test_masse()
-        self.test_masse.setText(f"{b} × {h} px")
-
-    def _test_erzeugen(self):
-        if not self.letzte.get("health"):
-            self.test_info.setText("Server läuft nicht.")
-            return
-        breite, hoehe = self._test_masse()
-        body = {"prompt": self.test_prompt.toPlainText().strip(), "seed": self.test_seed.value(), "width": breite,
-                "height": hoehe, "steps": self.test_steps.value(), "guidance": round(self.test_guidance.value(), 2)}
-        if self.test_turbo.currentData() is not None:
-            body["turbo"] = self.test_turbo.currentData()
-        if self.test_flash.currentData() is not None:
-            body["flash"] = self.test_flash.currentData()
-        if self.test_text.currentData() is not None:
-            body["text_kurz"] = self.test_text.currentData()
-        if self.test_refcache.currentData() is not None:
-            body["ref_cache"] = self.test_refcache.currentData()
-        if self.test_modell.currentData() is not None:
-            body["model"] = self.test_modell.currentData()
-        if self.test_lora.currentIndex() > 0:
-            body["loras"] = [{"id": self.test_lora.currentText(), "weight": 1.0}]
-        ref = self.test_ref.text().strip()
-        if ref:
-            try:
-                with open(ref, "rb") as fh:
-                    body["init_image"] = "data:image/png;base64," + base64.b64encode(fh.read()).decode()
-            except OSError as e:
-                self.test_info.setText(f"Referenzbild nicht lesbar: {e}")
-                return
-        self.b_test.setEnabled(False)
-        self.test_info.setText("Wird erzeugt … (512 px ~45 s, 1024 px ~2,5 min, mit Referenz ~5 min, "
-                               "2048 px deutlich länger)")
-        t0 = time.time()
-
-        def lauf():
-            erg = {}
-            try:
-                r = self._api("POST", "/api/inference/images/generate", json=body, timeout=1800)
-                if r.status_code != 200:
-                    erg["fehler"] = f"HTTP {r.status_code}: {r.text[:300]}"
-                else:
-                    b = r.json()["images"][0]
-                    cfg = lies_json(CONFIG_PFAD, {})
-                    erg["png"] = requests.get(f"http://127.0.0.1:{cfg.get('port', 8888)}{b['url']}", timeout=60).content
-                    erg["info"] = f"Fertig nach {dauer(time.time() - t0)} · Seed {b.get('seed')} · {b['url']}"
-            except requests.RequestException as e:
-                erg["fehler"] = str(e)
-            self._test_ergebnis = erg
-            QtCore.QMetaObject.invokeMethod(self, "_test_fertig", Qt.QueuedConnection)
-
-        threading.Thread(target=lauf, daemon=True).start()
-
-    @QtCore.Slot()
-    def _test_fertig(self):
-        erg = getattr(self, "_test_ergebnis", {})
-        self.b_test.setEnabled(True)
-        if "fehler" in erg:
-            self.test_info.setText(f"Fehler: {erg['fehler']}")
-            return
-        pm = QtGui.QPixmap()
-        pm.loadFromData(erg["png"])
-        self._test_pixmap = pm
-        self._test_skalieren()
-        self.test_info.setText(erg["info"])
-
-    def _test_skalieren(self):
-        pm = getattr(self, "_test_pixmap", None)
-        if pm and not pm.isNull():
-            ziel = self.test_bild.size() - QtCore.QSize(8, 8)
-            # Pixel-Art: ohne Glaetten skalieren
-            self.test_bild.setPixmap(pm.scaled(ziel, Qt.KeepAspectRatio, Qt.FastTransformation))
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        self._test_skalieren()
+            self.melde(f"id copied: {lid}")
 
     # --- Seite Protokoll
     def _seite_protokoll(self):
@@ -1248,14 +1054,14 @@ class Hauptfenster(QtWidgets.QMainWindow):
         lay = QtWidgets.QVBoxLayout(w)
         r = QtWidgets.QHBoxLayout()
         self.log_wahl = QtWidgets.QComboBox()
-        for text, datei in (("Server", "server.log"), ("Worker MI50 #1", "worker0.log"), ("Worker MI50 #2", "worker1.log"),
-                            ("Konsole (Startfehler)", "server_konsole.log"),
-                            ("Karten: Last ohne Auftrag", "sensoren_auffaellig.log")):
+        for text, datei in (("Server", "server.log"), ("Worker card 0", "worker0.log"), ("Worker card 1", "worker1.log"),
+                            ("Console (start errors)", "server_konsole.log"),
+                            ("Cards: load without a job", "sensoren_auffaellig.log")):
             self.log_wahl.addItem(text, datei)
         self.log_wahl.currentIndexChanged.connect(self._log_laden)
         r.addWidget(self.log_wahl)
         r.addStretch()
-        b = knopf("Log-Ordner öffnen")
+        b = knopf("Open log folder")
         b.clicked.connect(lambda: os.startfile(LOG_DIR))
         r.addWidget(b)
         lay.addLayout(r)
@@ -1267,13 +1073,15 @@ class Hauptfenster(QtWidgets.QMainWindow):
         return w
 
     def _tab_gewechselt(self, i):
-        if self.tabs.tabText(i) == "Protokoll":
+        if self.tabs.widget(i) in (self.create, self.modelle_seite) and not self.modelle_seite.katalog:
+            self.modelle_seite.aktualisieren()
+        if self.tabs.tabText(i) == "Logs":
             self._log_laden()
-        if self.tabs.tabText(i) == "Einstellungen":
+        if self.tabs.tabText(i) == "Settings":
             self.einstellungen.laden()
 
     def _log_laden(self):
-        if self.tabs.tabText(self.tabs.currentIndex()) != "Protokoll":
+        if self.tabs.tabText(self.tabs.currentIndex()) != "Logs":
             return
         pfad = os.path.join(LOG_DIR, self.log_wahl.currentData())
         try:
@@ -1282,7 +1090,7 @@ class Hauptfenster(QtWidgets.QMainWindow):
                 f.seek(max(0, f.tell() - 120_000))
                 text = f.read().decode("utf-8", "replace")
         except OSError:
-            text = "(noch kein Log)"
+            text = "(no log yet)"
         zeilen = [z for z in text.splitlines() if "it/s]" not in z][-500:]
         sb = self.log_text.verticalScrollBar()
         unten = sb.value() >= sb.maximum() - 4
@@ -1295,12 +1103,12 @@ class Hauptfenster(QtWidgets.QMainWindow):
         h = self.letzte.get("health")
         if h and self.steuerung.eigen(h):
             box = QtWidgets.QMessageBox(self)
-            box.setWindowTitle("GUI schließen")
-            box.setText("Der Server läuft. Soll er weiterlaufen?\n"
-                        "(Beim nächsten Öffnen übernimmt die GUI ihn wieder.)")
-            weiter = box.addButton("Weiterlaufen lassen", QtWidgets.QMessageBox.AcceptRole)
-            stop = box.addButton("Server beenden", QtWidgets.QMessageBox.DestructiveRole)
-            box.addButton("Abbrechen", QtWidgets.QMessageBox.RejectRole)
+            box.setWindowTitle("Close GUI")
+            box.setText("The server is running. Keep it running?\n"
+                        "(The GUI takes it over again the next time it opens.)")
+            weiter = box.addButton("Keep running", QtWidgets.QMessageBox.AcceptRole)
+            stop = box.addButton("Stop server", QtWidgets.QMessageBox.DestructiveRole)
+            box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
             box.exec()
             if box.clickedButton() == stop:
                 self.steuerung._beenden()
@@ -1316,7 +1124,7 @@ class Hauptfenster(QtWidgets.QMainWindow):
 
 def main():
     app = QtWidgets.QApplication(sys.argv)
-    app.setApplicationName("FLUX MI50 Server")
+    app.setApplicationName("Renaissance")
     app.setStyle("Fusion")
     app.setStyleSheet(STIL)
     try:  # eigenes Taskleisten-Symbol statt dem von Python

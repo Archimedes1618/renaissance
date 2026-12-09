@@ -1,0 +1,701 @@
+"""Create and Models tabs of the control GUI (08.12.2026).
+
+Create: one form for every model of the catalogue (api\\modelle.py) - images (FLUX.2 klein 4B/9B, FLUX 3), video
+(Wan 2.2) and talking avatars (LongCat-Video-Avatar 1.6). Jobs go through the API server (POST /api/jobs), progress
+and results come back from /api/jobs/{id}; images are shown, videos play in the tab.
+Models: state of every model, download from Hugging Face with progress (runs without the server), and plain
+messages when something is missing (licence not accepted, no login, disk full ...).
+"""
+import base64
+import json
+import os
+import subprocess
+import threading
+import time
+
+import requests
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import Qt, Signal
+
+WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+API_DIR = os.path.join(WURZEL, "api")
+PYTHON = os.path.join(WURZEL, "venv-zluda", "Scripts", "python.exe")
+HF_CLI = os.path.join(WURZEL, "venv-zluda", "Scripts", "hf.exe")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+STUFEN = [("hd", "HD: closest to full precision"),
+          ("hdfast", "HD fast: same quality, about 10 % faster"),
+          ("quality", "Quality: first 40 % of steps fp16, then int8"),
+          ("speed", "Speed: int8 weights and activations"),
+          ("superspeed", "Superspeed: int8 incl. attention, fastest")]
+FORMATE = [("1:1 square", (1, 1)), ("4:3 landscape", (4, 3)), ("3:4 portrait", (3, 4)), ("3:2 landscape", (3, 2)),
+           ("2:3 portrait", (2, 3)), ("16:9 widescreen", (16, 9)), ("9:16 portrait", (9, 16)), ("21:9 cinema", (21, 9))]
+VIDEO_GROESSEN = [("1280 × 704 (720p landscape)", (1280, 704)), ("704 × 1280 (720p portrait)", (704, 1280)),
+                  ("960 × 544 (landscape, faster)", (960, 544)), ("544 × 960 (portrait, faster)", (544, 960))]
+FLUX2_4B = ("flux2-klein-base-4b", "flux2-klein-4b")
+
+
+def knopf(text, primaer=False, tip=None):
+    b = QtWidgets.QPushButton(text)
+    if primaer:
+        b.setObjectName("primaer")
+    if tip:
+        b.setToolTip(tip)
+    b.setCursor(Qt.PointingHandCursor)
+    return b
+
+
+def gb(n):
+    return f"{n / 1e9:.1f} GB" if n is not None else "–"
+
+
+def katalog_lokal():
+    """Catalogue without the server: api\\modelle.py status in the venv-zluda Python."""
+    r = subprocess.run([PYTHON, os.path.join(API_DIR, "modelle.py"), "status"], capture_output=True, text=True,
+                       encoding="utf-8", timeout=120, creationflags=NO_WINDOW)
+    return json.loads(r.stdout)
+
+
+class _Bote(QtCore.QObject):
+    """Carries results from worker threads into the GUI thread."""
+    signal = Signal(object)
+
+
+def im_hintergrund(arbeit, fertig):
+    bote = _Bote()
+    bote.signal.connect(fertig)
+    bote.setParent(QtWidgets.QApplication.instance())
+
+    def lauf():
+        try:
+            erg = arbeit()
+        except Exception as e:  # noqa: BLE001 - shown in the GUI
+            erg = e
+        bote.signal.emit(erg)
+        bote.deleteLater()
+
+    threading.Thread(target=lauf, daemon=True).start()
+
+
+# ------------------------------------------------------------------------------------------------ Models tab
+class ModelsSeite(QtWidgets.QWidget):
+    katalog_neu = Signal(list)
+
+    def __init__(self, farben, api, server_laeuft):
+        super().__init__()
+        self.C, self.api, self.server_laeuft = farben, api, server_laeuft
+        self.katalog = []
+        self.downloads = {}  # id -> {"proc", "done", "total", "state", "message"}
+        lay = QtWidgets.QVBoxLayout(self)
+        kopf = QtWidgets.QHBoxLayout()
+        t = QtWidgets.QLabel("Models")
+        t.setStyleSheet("font-size: 12pt; font-weight: 600;")
+        kopf.addWidget(t)
+        kopf.addStretch()
+        b = knopf("Refresh")
+        b.clicked.connect(self.aktualisieren)
+        kopf.addWidget(b)
+        lay.addLayout(kopf)
+        self.tabelle = QtWidgets.QTableWidget(0, 6)
+        self.tabelle.setHorizontalHeaderLabels(["Model", "Type", "Download", "Licence", "Status", ""])
+        self.tabelle.verticalHeader().setVisible(False)
+        self.tabelle.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.tabelle.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        h = self.tabelle.horizontalHeader()
+        h.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        for i in (1, 2, 3, 4, 5):
+            h.setSectionResizeMode(i, QtWidgets.QHeaderView.ResizeToContents)
+        lay.addWidget(self.tabelle, 1)
+        self.meldung = QtWidgets.QLabel("")
+        self.meldung.setWordWrap(True)
+        self.meldung.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.meldung.setOpenExternalLinks(True)
+        lay.addWidget(self.meldung)
+        hilfe = QtWidgets.QGroupBox("Hugging Face access")
+        hl = QtWidgets.QVBoxLayout(hilfe)
+        txt = QtWidgets.QLabel(
+            "Downloads go into the Hugging Face cache (or into the folders set as <i>model_paths</i> in "
+            "config.json). Some models are <b>gated</b>: open the model page, log in and accept the licence there. "
+            "Then log in once on this computer with an access token "
+            "(<a href='https://huggingface.co/settings/tokens'>huggingface.co/settings/tokens</a>, type \"Read\").")
+        txt.setWordWrap(True)
+        txt.setOpenExternalLinks(True)
+        hl.addWidget(txt)
+        zeile = QtWidgets.QHBoxLayout()
+        b = knopf("Log in to Hugging Face …", tip="Opens a terminal with 'hf auth login'.")
+        b.clicked.connect(self._login)
+        zeile.addWidget(b)
+        zeile.addStretch()
+        hl.addLayout(zeile)
+        lay.addWidget(hilfe)
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self._zeilen_zeichnen)
+        self.timer.start(1000)
+
+    def _login(self):
+        if not os.path.exists(HF_CLI):
+            self.meldung.setText(f"hf.exe not found in {os.path.dirname(HF_CLI)} (huggingface_hub missing in venv-zluda).")
+            return
+        subprocess.Popen(["cmd.exe", "/k", HF_CLI, "auth", "login"], creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+    def aktualisieren(self):
+        def holen():
+            if self.server_laeuft():
+                try:
+                    r = self.api("GET", "/api/catalog", timeout=60)
+                    if r.status_code == 200:
+                        return r.json()["models"]
+                except requests.RequestException:
+                    pass
+            return katalog_lokal()
+
+        def fertig(erg):
+            if isinstance(erg, Exception):
+                self.meldung.setText(f"Could not read the model list: {erg}")
+                return
+            self.katalog = erg
+            self._zeilen_zeichnen()
+            self.katalog_neu.emit(erg)
+
+        im_hintergrund(holen, fertig)
+
+    def _zeilen_zeichnen(self):
+        if self.tabelle.rowCount() != len(self.katalog):
+            self.tabelle.setRowCount(len(self.katalog))
+        for i, m in enumerate(self.katalog):
+            d = self.downloads.get(m["id"])
+            werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar"}.get(m["task"], m["task"]),
+                     f"~{m['download_gb']:.0f} GB" if m.get("download_gb") else "–",
+                     ", ".join(sorted({q["license"] + (" · gated" if q["gated"] else "") for q in m["sources"]}))]
+            for j, w in enumerate(werte):
+                it = self.tabelle.item(i, j)
+                if it is None or it.text() != w:
+                    it = QtWidgets.QTableWidgetItem(w)
+                    if j == 0:
+                        it.setToolTip(m["description"])
+                    self.tabelle.setItem(i, j, it)
+            if d and d["state"] == "running":
+                status = f"Downloading {gb(d['done'])} / {gb(d['total'])}" if d.get("total") else "Checking …"
+                farbe = self.C["gelb"]
+            elif m["ready"]:
+                status, farbe = "Ready", self.C["gruen"]
+            elif d and d["state"] == "error":
+                status, farbe = "Download failed", self.C["rot_hell"]
+            else:
+                status, farbe = "Not downloaded", self.C["dim"]
+            it = self.tabelle.item(i, 4)
+            if it is None or it.text() != status:
+                it = QtWidgets.QTableWidgetItem(status)
+                self.tabelle.setItem(i, 4, it)
+            it.setForeground(QtGui.QColor(farbe))
+            w = self.tabelle.cellWidget(i, 5)
+            soll = "cancel" if d and d["state"] == "running" else ("page" if m["ready"] else "download")
+            if w is None or w.property("art") != soll:
+                zelle = QtWidgets.QWidget()
+                zl = QtWidgets.QHBoxLayout(zelle)
+                zl.setContentsMargins(2, 1, 2, 1)
+                if soll == "cancel":
+                    b = knopf("Cancel")
+                    b.clicked.connect(lambda _=False, mid=m["id"]: self._abbrechen(mid))
+                elif soll == "download":
+                    b = knopf("Download", primaer=True)
+                    b.clicked.connect(lambda _=False, mid=m["id"]: self.herunterladen(mid))
+                else:
+                    b = knopf("Model page")
+                    url = m["sources"][0]["url"]
+                    b.clicked.connect(lambda _=False, u=url: QtGui.QDesktopServices.openUrl(QtCore.QUrl(u)))
+                zl.addWidget(b)
+                zelle.setProperty("art", soll)
+                self.tabelle.setCellWidget(i, 5, zelle)
+
+    def herunterladen(self, mid):
+        if mid in self.downloads and self.downloads[mid]["state"] == "running":
+            return
+        env = dict(os.environ)
+        env.pop("HF_HUB_OFFLINE", None)
+        proc = subprocess.Popen([PYTHON, os.path.join(API_DIR, "modelle.py"), "download", mid],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                env=env, creationflags=NO_WINDOW)
+        d = {"proc": proc, "done": 0, "total": None, "state": "running", "message": None}
+        self.downloads[mid] = d
+        name = next((m["name"] for m in self.katalog if m["id"] == mid), mid)
+        self.meldung.setText(f"Download of {name} started.")
+
+        def lesen():
+            for z in proc.stdout:
+                try:
+                    ev = json.loads(z)
+                except ValueError:
+                    continue
+                if ev.get("event") in ("start", "progress"):
+                    d.update(done=ev.get("done", d["done"]), total=ev.get("total", d["total"]))
+                elif ev.get("event") == "done":
+                    d.update(state="done", message=ev.get("message"))
+                elif ev.get("event") == "error":
+                    d.update(state="error", message=ev.get("message"), code=ev.get("code"))
+            proc.wait()
+            if d["state"] == "running":
+                d.update(state="cancelled" if d.get("cancel") else "error",
+                         message="Download cancelled." if d.get("cancel") else
+                         f"The download process ended unexpectedly (code {proc.returncode}).")
+            return d
+
+        def fertig(_):
+            if d["state"] == "done":
+                self.meldung.setText(f"{name}: download complete.")
+            else:
+                self.meldung.setText(f"<b>{name}:</b> {d.get('message') or d['state']}")
+            self.aktualisieren()
+
+        im_hintergrund(lesen, fertig)
+
+    def _abbrechen(self, mid):
+        d = self.downloads.get(mid)
+        if d and d["state"] == "running":
+            d["cancel"] = True
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(d["proc"].pid)], capture_output=True,
+                           creationflags=NO_WINDOW)
+
+
+# ------------------------------------------------------------------------------------------------ Create tab
+class CreateSeite(QtWidgets.QWidget):
+    def __init__(self, farben, api, server_laeuft, loras, port, oeffne_modelle):
+        super().__init__()
+        self.C, self.api, self.server_laeuft, self.loras, self.port = farben, api, server_laeuft, loras, port
+        self.oeffne_modelle = oeffne_modelle
+        self.katalog = []
+        self.job = None
+        self.ergebnis_pfad = None
+        lay = QtWidgets.QHBoxLayout(self)
+        links_w = QtWidgets.QWidget()
+        links = QtWidgets.QVBoxLayout(links_w)
+        links.setContentsMargins(0, 0, 0, 0)
+        f = QtWidgets.QFormLayout()
+        self.form = f
+        self.modell = QtWidgets.QComboBox()
+        self.modell.currentIndexChanged.connect(self._modell_gewechselt)
+        f.addRow("Model", self.modell)
+        self.beschreibung = QtWidgets.QLabel("")
+        self.beschreibung.setWordWrap(True)
+        self.beschreibung.setStyleSheet(f"color: {self.C['dim']};")
+        f.addRow("", self.beschreibung)
+        self.prompt = QtWidgets.QPlainTextEdit()
+        self.prompt.setPlaceholderText("Describe the image or video …")
+        self.prompt.setMinimumHeight(90)
+        f.addRow("Prompt", self.prompt)
+        self.negativ = QtWidgets.QLineEdit()
+        self.negativ.setPlaceholderText("optional")
+        f.addRow("Negative prompt", self.negativ)
+        # image size
+        self.format = QtWidgets.QComboBox()
+        for name, ab in FORMATE:
+            self.format.addItem(name, ab)
+        self.groesse = QtWidgets.QComboBox()
+        for s in (512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 2048):
+            self.groesse.addItem(f"{s} px", s)
+        self.groesse.setCurrentIndex(self.groesse.findData(1024))
+        self.masse = QtWidgets.QLabel()
+        self.format.currentIndexChanged.connect(self._masse_zeigen)
+        self.groesse.currentIndexChanged.connect(self._masse_zeigen)
+        f.addRow("Format", self.format)
+        f.addRow("Long side", self.groesse)
+        f.addRow("Image", self.masse)
+        # video
+        self.video_groesse = QtWidgets.QComboBox()
+        for name, wh in VIDEO_GROESSEN:
+            self.video_groesse.addItem(name, wh)
+        f.addRow("Resolution", self.video_groesse)
+        self.dauer = QtWidgets.QDoubleSpinBox()
+        self.dauer.setRange(0.2, 5.0)
+        self.dauer.setSingleStep(0.2)
+        self.dauer.setValue(1.4)
+        self.dauer.setSuffix(" s")
+        self.dauer.valueChanged.connect(self._frames_zeigen)
+        self.frames_info = QtWidgets.QLabel()
+        f.addRow("Duration", self.dauer)
+        f.addRow("Frames", self.frames_info)
+        # avatar
+        self.foto = self._datei_zeile("Photo of the person (PNG/JPG)", "Images (*.png *.jpg *.jpeg *.webp)")
+        f.addRow("Photo", self.foto)
+        self.audio = self._datei_zeile("Audio clip with speech or singing (WAV/MP3/FLAC/OGG/M4A)",
+                                       "Audio (*.wav *.mp3 *.flac *.ogg *.m4a)")
+        f.addRow("Audio", self.audio)
+        self.max_s = QtWidgets.QSpinBox()
+        self.max_s.setRange(0, 600)
+        self.max_s.setSuffix(" s")
+        self.max_s.setSpecialValueText("whole clip")
+        f.addRow("Max. length", self.max_s)
+        # FLUX.2 4B extras
+        self.lora = QtWidgets.QComboBox()
+        f.addRow("LoRA", self.lora)
+        self.referenz = self._datei_zeile("optional: reference image (FLUX.2 edit)", "Images (*.png *.jpg *.jpeg *.webp)")
+        f.addRow("Reference", self.referenz)
+        # common
+        self.stufe = QtWidgets.QComboBox()
+        f.addRow("Stage", self.stufe)
+        self.schritte = QtWidgets.QSpinBox()
+        self.schritte.setRange(1, 100)
+        f.addRow("Steps", self.schritte)
+        self.guidance = QtWidgets.QDoubleSpinBox()
+        self.guidance.setRange(0, 20)
+        self.guidance.setSingleStep(0.5)
+        f.addRow("Guidance", self.guidance)
+        sz = QtWidgets.QHBoxLayout()
+        self.seed = QtWidgets.QSpinBox()
+        self.seed.setRange(0, 2**31 - 1)
+        self.seed.setValue(11)
+        sz.addWidget(self.seed, 1)
+        b = knopf("Random")
+        b.clicked.connect(lambda: self.seed.setValue(int.from_bytes(os.urandom(4), "little") % (2**31)))
+        sz.addWidget(b)
+        f.addRow("Seed", sz)
+        links.addLayout(f)
+        knoepfe = QtWidgets.QHBoxLayout()
+        self.b_los = knopf("Generate", primaer=True)
+        self.b_los.clicked.connect(self._erzeugen)
+        knoepfe.addWidget(self.b_los, 1)
+        self.b_stop = knopf("Cancel")
+        self.b_stop.setEnabled(False)
+        self.b_stop.clicked.connect(self._abbrechen)
+        knoepfe.addWidget(self.b_stop)
+        links.addLayout(knoepfe)
+        self.fortschritt = QtWidgets.QProgressBar()
+        self.fortschritt.setRange(0, 1)
+        self.fortschritt.setValue(0)
+        self.fortschritt.setTextVisible(True)
+        links.addWidget(self.fortschritt)
+        self.info = QtWidgets.QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        links.addWidget(self.info)
+        b = knopf("Open output folder")
+        b.clicked.connect(self._ordner)
+        links.addWidget(b)
+        links.addStretch()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        links_w.setMinimumWidth(440)
+        scroll.setMinimumWidth(460)
+        scroll.setWidget(links_w)
+        lay.addWidget(scroll, 2)
+        # result area: image or video
+        rechts = QtWidgets.QVBoxLayout()
+        self.stapel = QtWidgets.QStackedWidget()
+        self.bild = QtWidgets.QLabel("No result yet")
+        self.bild.setAlignment(Qt.AlignCenter)
+        self.bild.setMinimumSize(420, 420)
+        self.bild.setStyleSheet(f"background: {self.C['bg']}; border: 1px solid {self.C['rand']}; border-radius: 6px;")
+        self.stapel.addWidget(self.bild)
+        self.player = None
+        self.video_widget = None
+        try:
+            from PySide6 import QtMultimedia, QtMultimediaWidgets
+            self.video_widget = QtMultimediaWidgets.QVideoWidget()
+            self.player = QtMultimedia.QMediaPlayer(self)
+            self.audio_out = QtMultimedia.QAudioOutput(self)
+            self.player.setAudioOutput(self.audio_out)
+            self.player.setVideoOutput(self.video_widget)
+            self.player.setLoops(QtMultimedia.QMediaPlayer.Infinite)
+            self.stapel.addWidget(self.video_widget)
+        except Exception:  # noqa: BLE001 - without Qt Multimedia the video opens in the system player
+            self.player = None
+        rechts.addWidget(self.stapel, 1)
+        vz = QtWidgets.QHBoxLayout()
+        self.b_play = knopf("Play / pause")
+        self.b_play.clicked.connect(self._play)
+        self.b_extern = knopf("Open file")
+        self.b_extern.clicked.connect(self._extern)
+        vz.addWidget(self.b_play)
+        vz.addWidget(self.b_extern)
+        vz.addStretch()
+        rechts.addLayout(vz)
+        lay.addLayout(rechts, 3)
+        self.pixmap = None
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self._abfragen)
+        self._masse_zeigen()
+        self._frames_zeigen()
+        self._sichtbarkeit(None)
+
+    # --- form helpers
+    def _datei_zeile(self, platzhalter, filter_):
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        e = QtWidgets.QLineEdit()
+        e.setPlaceholderText(platzhalter)
+        h.addWidget(e, 1)
+        b = knopf("…")
+        b.clicked.connect(lambda: self._waehlen(e, filter_))
+        h.addWidget(b)
+        w.feld = e
+        return w
+
+    def _waehlen(self, feld, filter_):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Choose file", "", filter_)
+        if p:
+            feld.setText(p)
+
+    def _masse(self):
+        a, b = self.format.currentData()
+        lang = self.groesse.currentData()
+        kurz = max(16, round(lang * min(a, b) / max(a, b) / 16) * 16)
+        return (lang, kurz) if a >= b else (kurz, lang)
+
+    def _masse_zeigen(self, *_):
+        b, h = self._masse()
+        self.masse.setText(f"{b} × {h} px")
+
+    def _frames(self):
+        return int(round(self.dauer.value() * 24 / 4)) * 4 + 1
+
+    def _frames_zeigen(self, *_):
+        self.frames_info.setText(f"{self._frames()} frames at 24 fps")
+
+    def _zeile(self, feld, sichtbar):
+        self.form.setRowVisible(feld, sichtbar)
+
+    def _sichtbarkeit(self, m):
+        art = m["task"] if m else "image"
+        fl4 = bool(m) and m["id"] in FLUX2_4B
+        for feld in (self.format, self.groesse, self.masse):
+            self._zeile(feld, art == "image")
+        for feld in (self.video_groesse, self.dauer, self.frames_info):
+            self._zeile(feld, art == "video")
+        for feld in (self.foto, self.audio, self.max_s):
+            self._zeile(feld, art == "avatar")
+        self._zeile(self.negativ, art == "video" or (m is not None and m["id"] == "flux2-klein-base-4b"))
+        self._zeile(self.lora, fl4)
+        self._zeile(self.referenz, fl4)
+        self._zeile(self.schritte, art != "avatar")
+        self._zeile(self.guidance, art != "avatar" and (m is None or m["default_guidance"] != 1.0))
+
+    def katalog_setzen(self, katalog):
+        aktuell = self.modell.currentData()
+        self.katalog = katalog
+        self.modell.blockSignals(True)
+        self.modell.clear()
+        for m in katalog:
+            self.modell.addItem(m["name"] + ("" if m["ready"] else "  (not downloaded)"), m["id"])
+        i = self.modell.findData(aktuell) if aktuell else 0
+        self.modell.setCurrentIndex(max(0, i))
+        self.modell.blockSignals(False)
+        self._modell_gewechselt()
+
+    def loras_setzen(self, namen):
+        aktuell = self.lora.currentText()
+        self.lora.clear()
+        self.lora.addItem("(no LoRA)")
+        for n in namen:
+            self.lora.addItem(n)
+        i = self.lora.findText(aktuell)
+        if i >= 0:
+            self.lora.setCurrentIndex(i)
+
+    def _m(self):
+        mid = self.modell.currentData()
+        return next((m for m in self.katalog if m["id"] == mid), None)
+
+    def _modell_gewechselt(self, *_):
+        m = self._m()
+        self._sichtbarkeit(m)
+        if not m:
+            return
+        hinweis = "" if m["ready"] else "  <b>Not downloaded yet</b> – see the Models tab."
+        self.beschreibung.setText(m["description"] + hinweis)
+        self.schritte.setValue(m["default_steps"])
+        self.guidance.setValue(m["default_guidance"])
+        self.stufe.clear()
+        erlaubt = [s for s in STUFEN if m["task"] != "avatar" or s[0] in ("speed", "superspeed")]
+        for wert, text in erlaubt:
+            self.stufe.addItem(text, wert)
+        standard = "superspeed" if m["task"] == "avatar" else ("hd" if m["id"] in FLUX2_4B else "speed")
+        self.stufe.setCurrentIndex(max(0, self.stufe.findData(standard)))
+
+    # --- run
+    def _b64(self, pfad, art):
+        with open(pfad, "rb") as fh:
+            roh = fh.read()
+        return f"data:{art};base64," + base64.b64encode(roh).decode()
+
+    def _erzeugen(self):
+        m = self._m()
+        if not m:
+            self.info.setText("The model list is empty – is the server running?")
+            return
+        if not self.server_laeuft():
+            self.info.setText("The server is not running. Start it at the top of the window.")
+            return
+        if not m["ready"]:
+            self.info.setText(f"{m['name']} is not downloaded yet.")
+            self.oeffne_modelle()
+            return
+        body = {"prompt": self.prompt.toPlainText().strip(), "seed": self.seed.value(), "turbo": self.stufe.currentData()}
+        if m["id"] in FLUX2_4B:
+            body["model"] = "klein-4b" if m["id"] == "flux2-klein-4b" else "klein-base-4b"
+        else:
+            body["model"] = m["id"]
+        try:
+            if m["task"] == "image":
+                body["width"], body["height"] = self._masse()
+                body.update(steps=self.schritte.value(), guidance=round(self.guidance.value(), 2))
+                if m["id"] in FLUX2_4B:
+                    if self.lora.currentIndex() > 0:
+                        body["loras"] = [{"id": self.lora.currentText(), "weight": 1.0}]
+                    if self.referenz.feld.text().strip():
+                        body["init_image"] = self._b64(self.referenz.feld.text().strip(), "image/png")
+                    if self.negativ.text().strip() and m["id"] == "flux2-klein-base-4b":
+                        body["negative_prompt"] = self.negativ.text().strip()
+            elif m["task"] == "video":
+                body["width"], body["height"] = self.video_groesse.currentData()
+                body.update(frames=self._frames(), steps=self.schritte.value(), guidance=round(self.guidance.value(), 2))
+                if self.negativ.text().strip():
+                    body["negative_prompt"] = self.negativ.text().strip()
+            else:
+                if not self.foto.feld.text().strip() or not self.audio.feld.text().strip():
+                    self.info.setText("The avatar needs a photo and an audio clip.")
+                    return
+                body["init_image"] = self._b64(self.foto.feld.text().strip(), "image/png")
+                body["audio"] = self._b64(self.audio.feld.text().strip(), "audio/mpeg")
+                if self.max_s.value():
+                    body["max_seconds"] = self.max_s.value()
+        except OSError as e:
+            self.info.setText(f"File not readable: {e}")
+            return
+        if not body["prompt"] and m["task"] != "avatar":
+            self.info.setText("Please enter a prompt.")
+            return
+        self.b_los.setEnabled(False)
+        self.info.setText("Sending …")
+
+        def senden():
+            r = self.api("POST", "/api/jobs", json={"items": [body], "name": f"GUI {m['name']}",
+                                                    "skip_existing": False}, timeout=120)
+            if r.status_code != 200:
+                try:
+                    return RuntimeError(r.json().get("detail", r.text))
+                except ValueError:
+                    return RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+            return r.json()
+
+        def fertig(erg):
+            if isinstance(erg, Exception):
+                self.b_los.setEnabled(True)
+                self.info.setText(f"<b>Not started:</b> {erg}")
+                return
+            self.job = {"id": erg["job_id"], "start": time.time(), "kind": m["task"]}
+            self.b_stop.setEnabled(True)
+            self.fortschritt.setRange(0, 0)
+            self.info.setText("Queued …")
+            self.timer.start(2000)
+
+        im_hintergrund(senden, fertig)
+
+    def _abbrechen(self):
+        if not self.job:
+            return
+        jid = self.job["id"]
+        im_hintergrund(lambda: self.api("POST", f"/api/jobs/{jid}/cancel", timeout=30), lambda _: None)
+        self.info.setText("Cancelling …")
+
+    def _abfragen(self):
+        if not self.job or getattr(self, "_fragt", False):
+            return
+        self._fragt = True
+        jid = self.job["id"]
+
+        def holen():
+            return self.api("GET", f"/api/jobs/{jid}", timeout=30).json()
+
+        def fertig(erg):
+            self._fragt = False
+            if isinstance(erg, Exception) or not self.job:
+                return
+            t = (erg.get("tasks") or [{}])[0]
+            lauf = time.time() - self.job["start"]
+            p = t.get("progress") or {}
+            phase = {"text": "encoding the prompt", "audio": "reading the audio", "load": "loading the model",
+                     "model": "loading the model", "prepare": "preparing", "denoise": "denoising",
+                     "decode": "decoding", "section": "video sections", "queued": "waiting for a card"}.get(
+                p.get("phase"), p.get("phase") or "")
+            if t.get("status") in ("queued", "running"):
+                if p.get("total"):
+                    self.fortschritt.setRange(0, int(p["total"]))
+                    self.fortschritt.setValue(int(p.get("step") or 0))
+                self.info.setText(f"{'Running' if t.get('status') == 'running' else 'Queued'} · {phase} "
+                                  f"{p.get('step', '')}/{p.get('total', '')} · {int(lauf // 60)} min {int(lauf % 60):02d} s")
+                return
+            self.timer.stop()
+            self.b_los.setEnabled(True)
+            self.b_stop.setEnabled(False)
+            self.fortschritt.setRange(0, 1)
+            self.fortschritt.setValue(1 if t.get("status") == "done" else 0)
+            if t.get("status") != "done":
+                self.info.setText(f"<b>{t.get('status', 'error').capitalize()}:</b> {t.get('error') or ''}")
+                self.job = None
+                return
+            self._zeigen(t["image"], lauf)
+            self.job = None
+
+        im_hintergrund(holen, fertig)
+
+    def _url(self, pfad):
+        return f"http://127.0.0.1:{self.port()}{pfad}"
+
+    def _zeigen(self, b, lauf):
+        meta = b.get("metadata") or {}
+        text = f"Done after {int(lauf // 60)} min {int(lauf % 60):02d} s · seed {b.get('seed')}"
+        if meta.get("video_seconds") or meta.get("frames"):
+            text += f" · {meta.get('frames')} frames"
+        self.info.setText(text)
+        self.ergebnis_url = self._url(b["url"])
+        if b.get("kind", "image") == "image":
+            def laden():
+                return requests.get(self.ergebnis_url, timeout=60).content
+
+            def fertig(daten):
+                if isinstance(daten, Exception):
+                    self.info.setText(f"Result not loadable: {daten}")
+                    return
+                pm = QtGui.QPixmap()
+                pm.loadFromData(daten)
+                self.pixmap = pm
+                self.stapel.setCurrentWidget(self.bild)
+                self._skalieren()
+
+            im_hintergrund(laden, fertig)
+        elif self.player is not None:
+            self.stapel.setCurrentWidget(self.video_widget)
+            self.player.setSource(QtCore.QUrl(self.ergebnis_url))
+            self.player.play()
+        else:
+            self._extern()
+
+    def _skalieren(self):
+        if self.pixmap and not self.pixmap.isNull():
+            ziel = self.bild.size() - QtCore.QSize(8, 8)
+            self.bild.setPixmap(self.pixmap.scaled(ziel, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._skalieren()
+
+    def _play(self):
+        if self.player is None:
+            return
+        from PySide6 import QtMultimedia
+        if self.player.playbackState() == QtMultimedia.QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _extern(self):
+        url = getattr(self, "ergebnis_url", None)
+        if url:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+
+    def _ordner(self):
+        from flux_server_gui import CONFIG_PFAD, lies_json  # noqa: PLC0415 - avoids an import cycle at start
+        os.startfile(lies_json(CONFIG_PFAD, {}).get("output_dir", API_DIR))

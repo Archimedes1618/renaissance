@@ -32,8 +32,10 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lora_formate  # noqa: E402
+import modelle  # noqa: E402  (model catalogue, downloads; since 08.12.2026)
 
 API_DIR = os.path.dirname(os.path.abspath(__file__))
+WURZEL = os.path.dirname(API_DIR)  # repository root (was fixed to C:\flux-train before)
 CONFIG_PFAD = os.environ.get("FT_API_CONFIG", os.path.join(API_DIR, "config.json"))
 LOG_DIR = os.path.join(API_DIR, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -51,7 +53,7 @@ STANDARD_CONFIG = {
     "api_key": None,
     "gpus": [0, 1],
     "precision": "mixed",
-    "lora_dirs": [r"C:\adaptercheckpoint"],
+    "lora_dirs": [],
     "upload_dir": os.path.join(API_DIR, "loras"),
     "output_dir": os.path.join(API_DIR, "outputs"),
     "lora_cache_per_worker": 2,
@@ -59,15 +61,11 @@ STANDARD_CONFIG = {
     "max_upload_gb": 4,
     # Negativ-Prompt "" wie diffusers Flux2KleinPipeline (seit 29.11.2026; vorher " ", siehe api\README.md)
     "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": "", "vae": "fp16"},
+    # FLUX.2 klein 4B: files come from the model catalogue (api\modelle.py: Hugging Face cache or model_paths);
+    # an older config may still name "dit", "vae", "text_encoder" here - those win if the files exist.
     "model": {
         "repo_id": "black-forest-labs/FLUX.2-klein-base-4B",
         "model_version": "klein-base-4b",
-        "dit": r"C:\flux-train\models\flux-2-klein-base-4b.safetensors",
-        "vae": r"C:\flux-train\models\flux2-ae-bfl.safetensors",
-        "text_encoder": r"C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\text_encoder\model-00001-of-00002.safetensors",
-        # Alternative DiTs (seit 01.12.2026): je Auftrag "model": "klein-4b" (distilled). Der Worker laedt sie bei
-        # Bedarf STATT des Standard-DiT (nie beide zugleich); Text-Encoder und VAE bleiben.
-        "alternativen": {"klein-4b": r"C:\vegaflux-studio2\models\black-forest-labs_FLUX.2-klein-4B\flux-2-klein-4b.safetensors"},
     },
 }
 
@@ -106,11 +104,22 @@ TURBO_STUFEN_ALIAS = {"hd": "hd", "hdfast": "hdfast", "hdneutral": "hdfast", "hd
                       "speed": "speed", "superspeed": "superspeed", "super": "superspeed"}
 # DiT-Varianten: Version -> Datei (Standard aus model.dit, Alternativen aus model.alternativen, nur vorhandene Dateien)
 REPO_FUER = {"klein-base-4b": "black-forest-labs/FLUX.2-klein-base-4B", "klein-4b": "black-forest-labs/FLUX.2-klein-4B"}
-MODELLE = {CFG["model"]["model_version"]: CFG["model"]["dit"]}
-for _v, _pfad in {**STANDARD_CONFIG["model"]["alternativen"], **CFG["model"].get("alternativen", {})}.items():
-    if _v not in MODELLE and _v in REPO_FUER and os.path.exists(_pfad):
-        MODELLE[_v] = _pfad
-MODELL_ALIAS = {"base": "klein-base-4b", "distilled": "klein-4b", **{r.lower(): v for v, r in REPO_FUER.items()}}
+
+
+def flux2_modelle():
+    """DiT versions of FLUX.2 klein 4B that are available now: {version: file}. Re-read after downloads."""
+    try:
+        f = modelle.flux2_pfade(CFG, konvertieren=False)
+    except modelle.ModellFehlt:
+        return {}
+    aus = {f["model_version"]: f["dit"]}
+    aus.update({v: p for v, p in f["alternativen"].items() if v in REPO_FUER and v not in aus})
+    return aus
+
+
+MODELLE = flux2_modelle()
+MODELL_ALIAS = {"base": "klein-base-4b", "distilled": "klein-4b", **{r.lower(): v for v, r in REPO_FUER.items()},
+                **modelle.FLUX2_FAMILIE}
 
 
 # --------------------------------------------------------------------------------------------- LoRA-Verzeichnis
@@ -228,14 +237,22 @@ WORKER = {}  # wid -> {state, info, last_seen, task, proc, ...}
 
 
 def bild_url(bid):
-    return f"/api/inference/images/files/{bid}.png"
+    b = Z.bilder.get(bid) or {}
+    endung = os.path.splitext(b.get("path", ""))[1].lower() or ".png"
+    if endung == ".png":
+        return f"/api/inference/images/files/{bid}.png"
+    return f"/api/files/{bid}{endung}"
 
 
 def bild_antwort(bid):
     b = Z.bilder[bid]
     m = b.get("meta", {})
-    return {"id": bid, "url": bild_url(bid), "seed": m.get("seed"), "prompt": m.get("prompt"),
-            "width": m.get("width"), "height": m.get("height"), "duration_s": m.get("duration_s"), "metadata": m}
+    a = {"id": bid, "url": bild_url(bid), "seed": m.get("seed"), "prompt": m.get("prompt"),
+         "width": m.get("width"), "height": m.get("height"), "duration_s": m.get("duration_s"), "metadata": m,
+         "kind": m.get("kind", "image")}
+    if m.get("preview"):
+        a["preview_url"] = f"/api/files/{bid}.jpg"
+    return a
 
 
 # --------------------------------------------------------------------------------------------- Auftraege anlegen
@@ -270,6 +287,122 @@ def _ref_speichern(daten):
     return pfad, sha
 
 
+def _audio_speichern(daten):
+    """Audio as data-URL or Base64 -> file in refs/ (name = SHA256). Returns (path, sha)."""
+    if not isinstance(daten, str) or not daten:
+        raise HTTPException(400, "audio must be a Base64 string or a data: URL")
+    if daten.startswith("data:"):
+        daten = daten.split(",", 1)[1] if "," in daten else ""
+    try:
+        roh = base64.b64decode(daten, validate=False)
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "audio: Base64 not readable") from None
+    if len(roh) > 200 * 2**20:
+        raise HTTPException(413, "audio larger than 200 MB")
+    kopf = roh[:12]
+    if kopf[:4] == b"RIFF" and kopf[8:12] == b"WAVE":
+        endung = "wav"
+    elif kopf[:3] == b"ID3" or kopf[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        endung = "mp3"
+    elif kopf[:4] == b"fLaC":
+        endung = "flac"
+    elif kopf[:4] == b"OggS":
+        endung = "ogg"
+    elif kopf[4:8] == b"ftyp":
+        endung = "m4a"
+    else:
+        raise HTTPException(400, "audio: unknown format (WAV, MP3, FLAC, OGG or M4A expected)")
+    sha = hashlib.sha256(roh).hexdigest()
+    pfad = os.path.join(REF_DIR, f"{sha}.{endung}")
+    if not os.path.exists(pfad):
+        with open(pfad, "wb") as f:
+            f.write(roh)
+    return pfad, sha
+
+
+# Stages per model family: LongCat does not fit on one card with fp16 weights (hd/hdfast/quality)
+MEDIA_STUFEN = {"image": TURBO_STUFEN, "video": TURBO_STUFEN, "avatar": ("speed", "superspeed")}
+MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed"}
+
+
+def baue_media_tasks(body, job_id, mid):
+    """Jobs for the models of api\\pipelines.py (FLUX.2 klein 9B, FLUX 3, Wan 2.2, LongCat avatar): one task per seed."""
+    kat = modelle.MODELLE[mid]
+    art = kat["aufgabe"]
+    if not modelle.bereit(mid, CFG):
+        raise HTTPException(409, f"Model '{kat['name']}' is not downloaded yet. Download it in the GUI (Models tab) "
+                                 f"or with POST /api/catalog/{mid}/download.")
+    prompt = body.get("prompt")
+    if art == "avatar" and not (isinstance(prompt, str) and prompt.strip()):
+        prompt = "A person is talking naturally, looking at the camera."
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise HTTPException(400, "prompt missing")
+    seeds = _als_liste(body.get("seeds")) or _als_liste(body.get("seed")) or [secrets.randbelow(2**32)]
+    if len(seeds) > 16:
+        raise HTTPException(400, "at most 16 seeds per request for this model")
+
+    def zahl(name, typ, standard, lo, hi):
+        wert = body.get(name)
+        wert = standard if wert in (None, "") else wert
+        try:
+            wert = typ(wert)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"{name} invalid") from None
+        if not lo <= wert <= hi:
+            raise HTTPException(400, f"{name} must be between {lo} and {hi}")
+        return wert
+
+    stufe = str(body.get("turbo") or body.get("stage") or MEDIA_STANDARD_STUFE[art]).strip().lower()
+    stufe = TURBO_STUFEN_ALIAS.get(stufe.replace("turbo", "").replace(" ", "").replace("_", ""), stufe)
+    if stufe not in MEDIA_STUFEN[art]:
+        raise HTTPException(400, f"stage for {kat['name']}: one of {', '.join(MEDIA_STUFEN[art])}")
+    params = {"model": mid, "kind": art, "prompt": prompt.strip(), "turbo": stufe,
+              "negative_prompt": str(body.get("negative_prompt") or ""),
+              "steps": zahl("steps", int, kat["schritte"], 1, 100),
+              "guidance": zahl("guidance", float, kat["guidance"], 0.0, 30.0)}
+    refs, audio = [], None
+    if art == "image":
+        params["width"], params["height"] = zahl("width", int, 1024, 256, 2048), zahl("height", int, 1024, 256, 2048)
+        if params["width"] % 16 or params["height"] % 16:
+            raise HTTPException(400, "width and height must be multiples of 16")
+    elif art == "video":
+        params["width"], params["height"] = zahl("width", int, 1280, 256, 1280), zahl("height", int, 704, 256, 1280)
+        if params["width"] % 32 or params["height"] % 32:
+            raise HTTPException(400, "width and height must be multiples of 32 for Wan")
+        if body.get("duration") not in (None, "") and body.get("frames") in (None, ""):
+            dauer = zahl("duration", float, 1.4, 0.2, 5.1)
+            frames = int(round(dauer * 24 / 4)) * 4 + 1
+        else:
+            frames = zahl("frames", int, 33, 5, 121)
+        if (frames - 1) % 4:
+            raise HTTPException(400, "frames must be 4*k+1 (e.g. 33, 81, 121)")
+        params["frames"] = frames
+    else:  # avatar
+        bilder = (_als_liste(body.get("init_image")) or []) + (_als_liste(body.get("reference_images")) or [])
+        if len(bilder) != 1:
+            raise HTTPException(400, "avatar needs exactly one photo (init_image)")
+        refs.append(_ref_speichern(bilder[0]))
+        if not body.get("audio"):
+            raise HTTPException(400, "avatar needs an audio clip (audio: Base64 or data: URL of WAV/MP3/FLAC/OGG/M4A)")
+        audio = _audio_speichern(body["audio"])
+        params["max_seconds"] = zahl("max_seconds", float, 0, 0, 600)
+        params["steps"] = 8  # distilled: 8 steps per section, fixed
+    params["ref_sha256"] = [sh for _, sh in refs]
+    if audio:
+        params["audio_sha256"] = audio[1]
+    tasks = []
+    for seed in seeds:
+        p = {**params, "seed": int(seed)}
+        key = hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
+        tasks.append({
+            "task_id": uuid.uuid4().hex, "job_id": job_id, "params": p, "key": key, "lora_resolved": [],
+            "ref_paths": [pf for pf, _ in refs], "audio_path": audio[0] if audio else None,
+            "status": "queued", "worker": None, "progress": None, "image_id": None, "error": None,
+            "attempts": 0, "created": time.time(), "started": None, "finished": None,
+        })
+    return tasks
+
+
 def _als_liste(wert):
     if wert is None:
         return None
@@ -280,6 +413,9 @@ def baue_tasks(body, job_id):
     """Studio-Generate-Body -> Liste von Task-Dicts (ein Bild je Prompt/Seed-Paar)."""
     if not isinstance(body, dict):
         raise HTTPException(400, "JSON-Objekt erwartet")
+    mid = str(body.get("model") or "").strip()
+    if mid in modelle.MODELLE and mid not in modelle.FLUX2_FAMILIE:
+        return baue_media_tasks(body, job_id, mid)
     if body.get("strength") is not None or body.get("mask") is not None or str(body.get("workflow", "")).lower() in ("img2img", "inpaint"):
         raise HTTPException(400, "img2img/strength/mask wird nicht unterstuetzt - init_image wirkt als Referenz (FLUX.2-Edit)")
     d = CFG["defaults"]
@@ -384,7 +520,12 @@ def baue_tasks(body, job_id):
     modell = CFG["model"]["model_version"] if modell in (None, "") else str(modell).strip()
     modell = MODELL_ALIAS.get(modell.lower(), modell)
     if modell not in MODELLE:
-        raise HTTPException(400, f"model: einer von {', '.join(MODELLE)}")
+        MODELLE.update(flux2_modelle())  # perhaps downloaded since the start
+    if modell not in MODELLE:
+        if not MODELLE:
+            raise HTTPException(409, "FLUX.2 klein 4B is not downloaded yet. Download it in the GUI (Models tab) or "
+                                     "with POST /api/catalog/flux2-klein-base-4b/download.")
+        raise HTTPException(400, f"model: one of {', '.join(list(MODELLE) + [m for m in modelle.MODELLE if m not in modelle.FLUX2_FAMILIE])}")
     if turbo in TURBO_STUFEN and not (CFG["precision"] == "mixed" and CFG.get("w8a8", True)) and turbo not in ("hd", "hdfast"):
         raise HTTPException(400, f"turbo {turbo!r} braucht precision \"mixed\" mit W8A8")
     flash = body.get("flash")
@@ -428,7 +569,7 @@ def baue_tasks(body, job_id):
         if ref_cache and refs:
             params["ref_cache"] = ref_cache  # Referenz-Token jeden 2./4. Schritt voll (nur mit Referenzbild)
         schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
-                       "precision": CFG["precision"], "model": CFG["model"]["dit"]}
+                       "precision": CFG["precision"], "model": MODELLE.get(modell)}
         key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
         tasks.append({
             "task_id": uuid.uuid4().hex, "job_id": job_id, "params": params, "key": key,
@@ -519,15 +660,16 @@ JOB_HANDLE = _job_objekt()
 
 
 def _worker_env(gpu):
-    hip = r"C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7" + "\\"
+    hip = os.path.join(WURZEL, "hip57", "Program Files 64", "AMD", "ROCm", "5.7") + "\\"
     env = dict(os.environ)
     env.update({
         "HIP_PATH": hip, "HIP_PATH_57": hip,
-        "PATH": hip + r"bin;C:\flux-train\zluda;C:\flux-train\venv-zluda\Scripts;" + os.environ.get("PATH", ""),
+        "PATH": hip + "bin;" + os.path.join(WURZEL, "zluda") + ";" + os.path.join(WURZEL, "venv-zluda", "Scripts")
+                + ";" + os.environ.get("PATH", ""),
         "ROCBLAS_TENSILE_LIBPATH": hip + r"bin\rocblas\library",
         "FT_ZLUDA": "1", "ZLUDA_COMGR_LOG_LEVEL": "1", "DISABLE_ADDMM_CUDA_LT": "1",
         "FT_FLASH": "1", "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1",
-        "FT_QWEN3_TOKENIZER": CFG["model"].get("tokenizer", r"C:\flux-train\models\qwen3-4b-tokenizer"),
+        "FT_QWEN3_TOKENIZER": CFG["model"].get("tokenizer", os.path.join(WURZEL, "models", "qwen3-4b-tokenizer")),
         "HIP_VISIBLE_DEVICES": str(gpu), "FT_API_INTERNAL_TOKEN": INTERNAL_TOKEN,
     })
     env.pop("CUDA_VISIBLE_DEVICES", None)
@@ -539,7 +681,8 @@ def _worker_env(gpu):
     # DPP-Reduktion) ist 1,53x schneller als La Ruotas Standard bei gleichem Fehler gegen fp32 (scripts\flash_gfx906.py,
     # 29.11.2026). Nur fuer den Server; das Training nutzt weiter "alt". Zurueck mit "flash_avanti128": "alt".
     env["FT_FLASH_AVANTI128"] = str(CFG.get("flash_avanti128", "v6"))
-    env["FT_DIT_ALTERNATIVEN"] = json.dumps({v: p for v, p in MODELLE.items() if v != CFG["model"]["model_version"]})
+    env["FT_DIT_ALTERNATIVEN"] = json.dumps({v: p for v, p in flux2_modelle().items()
+                                             if v != CFG["model"]["model_version"]})
     if CFG["precision"] == "mixed":
         env["FT_AUTOCAST"] = "fp16"
     else:
@@ -551,11 +694,11 @@ def starte_worker(wid):
     gpu = CFG["gpus"][wid]
     logdatei = open(os.path.join(LOG_DIR, f"worker{wid}.log"), "a", encoding="utf-8", buffering=1)
     logdatei.write(f"\n===== Start {time.strftime('%Y-%m-%d %H:%M:%S')} (GPU-Index {gpu}) =====\n")
-    cmd = [r"C:\flux-train\zluda\zluda.exe", "--", r"C:\flux-train\venv-zluda\Scripts\python.exe",
+    cmd = [os.path.join(WURZEL, "zluda", "zluda.exe"), "--", os.path.join(WURZEL, "venv-zluda", "Scripts", "python.exe"),
            os.path.join(API_DIR, "worker.py"), "--wid", str(wid),
            "--server", f"http://127.0.0.1:{CFG['port']}", "--config", CONFIG_PFAD]
     proc = subprocess.Popen(cmd, env=_worker_env(gpu), stdout=logdatei, stderr=subprocess.STDOUT,
-                            cwd=r"C:\flux-train\musubi-tuner", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                            cwd=os.path.join(WURZEL, "musubi-tuner"), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if JOB_HANDLE:
         h = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, proc.pid)
         ctypes.windll.kernel32.AssignProcessToJobObject(JOB_HANDLE, h)
@@ -667,7 +810,7 @@ app = FastAPI(title="flux-train API (FLUX.2 klein auf MI50)", lifespan=lifespan)
 
 
 # --------------------------------------------------------------------------------------------- Authentifizierung
-OFFEN = ("/api/health", "/api/inference/images/files/", "/", "/favicon.ico")
+OFFEN = ("/api/health", "/api/inference/images/files/", "/api/files/", "/", "/favicon.ico")
 
 
 @app.middleware("http")
@@ -699,6 +842,9 @@ async def i_register(req: Request):
 
 def _waehle_task(cache, dit=None, aktiv=None):
     queued = [Z.tasks[t] for t in Z.reihenfolge if Z.tasks[t]["status"] == "queued"]
+    gross_laeuft = any(t["status"] == "running" and t["params"].get("kind") for t in Z.tasks.values())
+    if gross_laeuft:  # models of api\pipelines.py load through the 32 GB of RAM: one at a time
+        queued = [t for t in queued if not t["params"].get("kind")]
     if not queued:
         return None
     standard = CFG["model"]["model_version"]
@@ -738,19 +884,23 @@ async def i_next(req: Request):
                     continue
                 bid = uuid.uuid4().hex
                 tag = time.strftime("%Y-%m-%d")
-                out = os.path.join(CFG["output_dir"], tag, f"{bid}.png")
+                art = t["params"].get("kind", "image")
+                out = os.path.join(CFG["output_dir"], tag, f"{bid}{'.mp4' if art in ('video', 'avatar') else '.png'}")
                 t.update(status="running", worker=wid, started=time.time(), image_id=None, pending_image=bid,
                          pending_path=out, progress={"step": 0, "total": t["params"]["steps"], "phase": "queued"})
                 w.update(state="busy", task=t["task_id"])
                 Z.speichere()
                 p = t["params"]
                 meta = {**p, "loras": [{"id": l["id"], "weight": l["weight"], "format": l["format"]} for l in t["lora_resolved"]],
-                        "model": REPO_FUER.get(p.get("model"), CFG["model"]["repo_id"]), "model_version": p.get("model"),
+                        "model": REPO_FUER.get(p.get("model")) or (modelle.QUELLEN[modelle.MODELLE[p["model"]]["quellen"][0]]["repo"]
+                                 if p.get("model") in modelle.MODELLE else CFG["model"]["repo_id"]),
+                        "model_version": p.get("model"), "kind": p.get("kind", "image"),
                         "precision": CFG["precision"], "server": "flux-train-api",
                         "image_id": bid, "task_id": t["task_id"], "job_id": t["job_id"],
                         "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
                 return {"task": {"task_id": t["task_id"], **p, "loras": t["lora_resolved"],
-                                 "ref_images": t["ref_paths"], "out_path": out, "meta": meta}}
+                                 "ref_images": t["ref_paths"], "audio_path": t.get("audio_path"), "out_path": out,
+                                 "meta": meta}}
         rest = ende - time.time()
         if rest <= 0:
             return {"task": None}
@@ -1005,6 +1155,104 @@ async def bild_datei(name: str):
     if not b or not os.path.exists(b["path"]):
         raise HTTPException(404, "Bild nicht gefunden")
     return FileResponse(b["path"], media_type="image/png")
+
+
+DOWNLOADS = {}  # model id -> {state, done, total, code, message, proc}
+
+
+def _download_lesen(mid, proc):
+    d = DOWNLOADS[mid]
+    for z in proc.stdout:
+        try:
+            ev = json.loads(z)
+        except ValueError:
+            continue
+        if ev.get("event") == "start":
+            d.update(total=ev.get("total"), need=ev.get("need"), folder=ev.get("folder"))
+        elif ev.get("event") == "progress":
+            d.update(done=ev.get("done"), total=ev.get("total"))
+        elif ev.get("event") == "done":
+            d.update(state="done", message=ev.get("message"))
+        elif ev.get("event") == "error":
+            d.update(state="error", code=ev.get("code"), message=ev.get("message"))
+    proc.wait()
+    if d["state"] == "running":
+        d.update(state="cancelled" if d.get("cancel") else "error", code="error",
+                 message="Download cancelled." if d.get("cancel") else f"Download process ended (code {proc.returncode}).")
+    MODELLE.update(flux2_modelle())
+    log.info("Download %s: %s %s", mid, d["state"], d.get("message") or "")
+
+
+def _download_antwort(mid):
+    d = DOWNLOADS.get(mid)
+    return {k: v for k, v in d.items() if k != "proc"} if d else None
+
+
+@app.get("/api/catalog")
+async def katalog_liste():
+    """All models of api\\modelle.py with download state, size, licence and whether they can run now."""
+    kat = await asyncio.to_thread(modelle.katalog, CFG)
+    for m in kat:
+        m["download"] = _download_antwort(m["id"])
+    return {"models": kat}
+
+
+@app.post("/api/catalog/{mid}/download")
+async def katalog_download(mid: str):
+    if mid not in modelle.MODELLE:
+        raise HTTPException(404, f"unknown model {mid!r}")
+    d = DOWNLOADS.get(mid)
+    if d and d["state"] == "running":
+        return _download_antwort(mid)
+    env = dict(os.environ)
+    env.pop("HF_HUB_OFFLINE", None)
+    env["FT_API_CONFIG"] = CONFIG_PFAD
+    fehler_log = open(os.path.join(LOG_DIR, f"download_{mid}.log"), "a", encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, os.path.join(API_DIR, "modelle.py"), "download", mid],
+                            stdout=subprocess.PIPE, stderr=fehler_log, text=True, encoding="utf-8", env=env,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    DOWNLOADS[mid] = {"state": "running", "done": 0, "total": None, "code": None, "message": None, "proc": proc,
+                      "started": time.time()}
+    threading.Thread(target=_download_lesen, args=(mid, proc), daemon=True).start()
+    log.info("Download %s gestartet (PID %d)", mid, proc.pid)
+    return _download_antwort(mid)
+
+
+@app.get("/api/catalog/{mid}/download")
+async def katalog_download_status(mid: str):
+    if mid not in modelle.MODELLE:
+        raise HTTPException(404, f"unknown model {mid!r}")
+    return _download_antwort(mid) or {"state": "idle"}
+
+
+@app.post("/api/catalog/{mid}/download/cancel")
+async def katalog_download_abbrechen(mid: str):
+    d = DOWNLOADS.get(mid)
+    if not d or d["state"] != "running":
+        return _download_antwort(mid) or {"state": "idle"}
+    d["cancel"] = True
+    subprocess.run(["taskkill", "/T", "/F", "/PID", str(d["proc"].pid)], capture_output=True)
+    return _download_antwort(mid)
+
+
+MEDIENTYP = {".png": "image/png", ".jpg": "image/jpeg", ".mp4": "video/mp4"}
+
+
+@app.get("/api/files/{name}")
+async def medien_datei(name: str):
+    """Result files of all models: {id}.png, {id}.mp4 and the preview {id}.jpg of videos."""
+    bid, endung = os.path.splitext(name)
+    b = Z.bilder.get(bid)
+    if not b:
+        raise HTTPException(404, "file not found")
+    pfad = b["path"]
+    if endung.lower() == ".jpg" and (b.get("meta") or {}).get("preview"):
+        pfad = b["meta"]["preview"]
+    elif endung.lower() != os.path.splitext(pfad)[1].lower():
+        raise HTTPException(404, "file not found")
+    if not os.path.exists(pfad):
+        raise HTTPException(404, "file not found")
+    return FileResponse(pfad, media_type=MEDIENTYP.get(endung.lower(), "application/octet-stream"))
 
 
 @app.get("/api/images/{bid}")

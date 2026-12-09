@@ -1,0 +1,568 @@
+r"""Pipelines for the models beyond FLUX.2 klein 4B (08.12.2026): FLUX.2 klein 9B, FLUX 3 Image Klein, Wan 2.2
+TI2V 5B and LongCat-Video-Avatar 1.6.
+
+The API worker (api\worker.py) runs these jobs in a separate process on its own card, in service mode:
+    python pipelines.py --dienst          one JSON job per line on stdin, "ende" to stop
+    python pipelines.py <task.json>       a single job (tests)
+The process stays alive between jobs of the same model. The image models keep transformer and VAE on the card and
+cache encoded prompts, so only the first job pays for loading. Wan and LongCat load phase by phase (text encoder ->
+free -> transformer -> free -> VAE), as the measurement runners did (api\test_wan.py, test_avatar.py), because
+their parts do not fit on one card together. Every job reports on stdout as JSON lines (tagged with task_id):
+    {"event": "progress", "step": i, "total": n, "phase": "text"|"load"|"denoise"|"decode"|"section"}
+    {"event": "done", "meta": {...}}
+    {"event": "error", "message": "..."}
+A separate process keeps the worker free of fragmentation and crashes; cancelling ends the process.
+"""
+import gc
+import json
+import math
+import os
+import sys
+import time
+import traceback
+
+API = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(API), "scripts")
+# all stages here are "mixed": fp32 residual, fp16 autocast (the int8 layers only run under fp16 autocast)
+os.environ.setdefault("FT_AUTOCAST", "fp16")
+sys.path.insert(0, API)
+sys.path.insert(0, SCRIPTS)
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from PIL import Image  # noqa: E402
+
+import modelle  # noqa: E402
+
+STUFEN_INT8 = {"quality", "speed", "superspeed"}
+
+
+_AKTUELL = {}  # task id of the job running now (service mode tags every event with it)
+
+
+def melde(**kw):
+    if _AKTUELL.get("id"):
+        kw.setdefault("task_id", _AKTUELL["id"])
+    print(json.dumps(kw, ensure_ascii=False, default=str), flush=True)
+
+
+def fortschritt(step, total, phase):
+    melde(event="progress", step=int(step), total=int(total), phase=phase)
+
+
+_KARTE = {}
+
+
+def karte(reserve_gb=2.0):
+    """Sets up the card once per process (memory limit, device check, rocBLAS without atomics)."""
+    if _KARTE.get("reserve") == reserve_gb:
+        return _KARTE["device"]
+    import flash_gfx906
+    import worker
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    gesamt = torch.cuda.get_device_properties(device).total_memory
+    torch.cuda.set_per_process_memory_fraction((gesamt - reserve_gb * 2**30) / gesamt, device)
+    if not _KARTE:
+        flash_gfx906.pruefe_geraet(device)
+        worker.rocblas_ohne_atomics()
+    _KARTE.update(reserve=reserve_gb, device=device)
+    return device
+
+
+def frei():
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def png_speichern(pixel, ziel, meta):
+    from PIL import PngImagePlugin
+
+    arr = ((pixel.clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8).permute(1, 2, 0).numpy()
+    info = PngImagePlugin.PngInfo()
+    info.add_text("parameters", json.dumps(meta, ensure_ascii=False, default=str))
+    os.makedirs(os.path.dirname(ziel), exist_ok=True)
+    Image.fromarray(arr).save(ziel, pnginfo=info)
+
+
+class Melder:
+    """Stands in for the API server inside worker.erzeuge(): forwards progress to stdout, never cancels
+    (the worker ends this process to cancel)."""
+    wid = 0
+
+    def post(self, pfad, daten=None, **_):
+        if pfad == "progress" and daten:
+            fortschritt(daten.get("step", 0), daten.get("total", 0), daten.get("phase") or "denoise")
+        return {}
+
+
+# --- resident image models (FLUX.2 klein 9B, FLUX 3) ------------------------------------------------------------
+# In service mode (--dienst) the process stays alive between jobs of the same model. Transformer and VAE then stay
+# on the card, encoded prompts are cached; the text encoder only comes onto the card for a new prompt. That is
+# where the speed-ups reach the user: the first job loads, every further job only computes.
+ZUSTAND = {}  # model id -> resident state (dict)
+TEXT_CACHE = 32  # encoded prompts kept per model
+
+
+def _satz(stufe):
+    """Weight set of the transformer: fp16 (hd, hdfast), int8 (speed, superspeed) or both (quality)."""
+    return "int8" if stufe in ("speed", "superspeed") else ("beide" if stufe == "quality" else "fp16")
+
+
+def _ram_frei_gb():
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 2**30
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+class TextWeiche:
+    """Encodes prompts with a text encoder that is only on the card while it is needed. Between prompts it is
+    parked in system RAM when that is small enough (moving it back takes seconds), otherwise loaded from disk again."""
+
+    def __init__(self, laden, park_max_gb):
+        self.laden, self.park_max_gb = laden, park_max_gb
+        self.te, self.ort, self.cache = None, None, {}
+
+    def kodiere(self, prompts, device, platz_schaffen):
+        fehlend = [p for p in prompts if p not in self.cache]
+        if fehlend:
+            for stark in (False, True):
+                try:
+                    platz_schaffen(stark)
+                    if self.te is None:
+                        self.te = self.laden(device)
+                    elif self.ort == "cpu":
+                        self._modul().to(device)
+                    self.ort = "gpu"
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if stark:
+                        raise
+                    self.te, self.ort = None, None
+                    frei()
+            with torch.no_grad():
+                for p in fehlend:
+                    self.cache[p] = self._kodiere(p)
+            while len(self.cache) > TEXT_CACHE:
+                self.cache.pop(next(iter(self.cache)))
+            self._weg()
+        return [self.cache[p] for p in prompts]
+
+    def _modul(self):
+        return getattr(self.te, "model", self.te)
+
+    def _kodiere(self, p):
+        raise NotImplementedError
+
+    def _weg(self):
+        groesse = sum(t.numel() * t.element_size() for t in self._modul().parameters()) / 2**30
+        if groesse <= self.park_max_gb and _ram_frei_gb() - groesse > 8:
+            self._modul().to("cpu")
+            self.ort = "cpu"
+        else:
+            self.te, self.ort = None, None
+        frei()
+
+
+class Text9B(TextWeiche):
+    def _kodiere(self, p):
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            return self.te([p]).cpu()
+
+
+class Text3(TextWeiche):
+    def _kodiere(self, p):
+        return self.te(p)
+
+
+def flux2_9b(t):
+    import worker  # first: puts musubi-tuner and scripts on sys.path
+    from musubi_tuner.flux_2 import flux2_utils
+    import vae_schnell
+    import w8a8
+
+    ordner = modelle.pfade("flux2-klein-9b")["flux2-klein-9b"]
+    os.environ["FT_QWEN3_8B_TOKENIZER"] = os.path.join(ordner, "tokenizer")
+    stufe = t.get("turbo") or "speed"
+    device = karte()
+    info = flux2_utils.FLUX2_MODEL_INFO["klein-9b"]
+    z = ZUSTAND.setdefault("flux2-klein-9b", {})
+    if "text" not in z:
+        z["text"] = Text9B(lambda dev: flux2_utils.load_text_embedder(
+            info, os.path.join(ordner, "text_encoder", "model-00001-of-00004.safetensors"), dtype=torch.bfloat16,
+            device=dev, disable_mmap=True).eval(), park_max_gb=0)  # 16 GB: not parked, loaded again per new prompt
+
+    def dit_weg(stark=False):  # the 8B text encoder (16 GB) and the fp16 transformer do not fit together
+        if z.get("modell") is not None and (stark or z.get("satz") != "int8"):
+            z["modell"] = z["schalter"] = None
+            frei()
+
+    fortschritt(0, t["steps"], "text")
+    negativ = t.get("negative_prompt") or ""
+    ctx = dict(zip([t["prompt"], negativ], z["text"].kodiere([t["prompt"], negativ], device, dit_weg)))
+    if z.get("modell") is None or z.get("satz") != _satz(stufe):
+        z["modell"] = z["schalter"] = None
+        frei()
+        fortschritt(0, t["steps"], "load")
+        modell = flux2_utils.load_flow_model(device, info, os.path.join(ordner, "flux-2-klein-9b.safetensors"),
+                                             "torch", False, device, torch.bfloat16)
+        modell.to(device).eval().requires_grad_(False)
+        with torch.no_grad():
+            for name, mod in modell.named_modules():
+                block_lin = isinstance(mod, torch.nn.Linear) and name.startswith(("double_blocks.", "single_blocks."))
+                for pn, p in mod.named_parameters(recurse=False):
+                    p.data = p.data.half() if block_lin and pn == "weight" else p.data.float()
+                for bn, b in mod.named_buffers(recurse=False):
+                    if b.is_floating_point():
+                        setattr(mod, bn, b.float())
+        frei()
+        satz = _satz(stufe)
+        if satz in ("int8", "beide"):
+            w8a8.einbauen(modell, danach_fp16=True)
+        if satz == "int8":
+            for mod in modell.modules():
+                if getattr(mod, "_w8_eingebaut", False):
+                    mod.weight.data = torch.empty(0, dtype=torch.float16, device=device)
+        frei()
+        z.update(modell=modell, satz=satz, schalter=worker.LoraSchalter(modell, torch.float16, device, 1, "klein-9b"))
+    if z.get("ae") is None:
+        # same VAE as FLUX.2 klein 4B; from the 9B download if it contains vae\, otherwise the one of the 4B model
+        vae_diff = os.path.join(ordner, "vae", "diffusion_pytorch_model.safetensors")
+        vae_pfad = modelle.flux2_vae_bfl(vae_diff) if os.path.exists(vae_diff) else modelle.flux2_pfade()["vae"]
+        z["ae"] = vae_schnell.Vae(flux2_utils.load_ae(vae_pfad, dtype=torch.float32, device=device,
+                                                      disable_mmap=True).eval())
+    auftrag = {**t, "loras": [], "ref_images": [], "flash": "v7", "vae": t.get("vae") or "fp16", "turbo": stufe}
+    erg = worker.erzeuge_mit_reserve(auftrag, Melder(), z["schalter"], lambda p: ctx[p], z["ae"], z["modell"], info,
+                                     device, "mixed")
+    return erg.get("meta", {})
+
+
+def flux3_klein(t):
+    import worker  # first: puts musubi-tuner and scripts on sys.path
+    import flux3_klein as f3
+    import flash_gfx906
+    import vae_schnell
+    import w8a8
+    from musubi_tuner.flux_2 import flux2_utils
+
+    ordner = modelle.pfade("flux3-image-klein")["flux3-image-klein"]
+    stufe = t.get("turbo") or "speed"
+    schritte, breite, hoehe = t["steps"], t["width"], t["height"]
+    device = karte()
+    t_start = time.time()
+    z = ZUSTAND.setdefault("flux3-image-klein", {})
+    if "text" not in z:
+        z["text"] = Text3(lambda dev: f3.TextEncoder3(os.path.join(ordner, "text_encoder"), dev), park_max_gb=10)
+
+    def dit_weg(stark=False):
+        if z.get("modell") is not None and (stark or z.get("satz") != "int8"):
+            z["modell"] = None
+            frei()
+
+    fortschritt(0, schritte, "text")
+    tok, _ = z["text"].kodiere([t["prompt"]], device, dit_weg)[0]
+    if z.get("modell") is None or z.get("satz") != _satz(stufe):
+        z["modell"] = None
+        frei()
+        fortschritt(0, schritte, "load")
+        modell = f3.laden(os.path.join(ordner, "model.safetensors"), device, torch.float32)
+        satz = _satz(stufe)
+        if satz in ("int8", "beide"):
+            w8a8.einbauen(modell, danach_fp16=True, praefixe=f3.BLOCK_PRAEFIXE)
+            if satz == "int8":
+                for m in modell.modules():
+                    if getattr(m, "_w8_eingebaut", False):
+                        m.weight.data = torch.empty(0, dtype=torch.float16, device=device)
+        else:
+            for name, m in modell.named_modules():
+                if isinstance(m, torch.nn.Linear) and name.startswith(f3.BLOCK_PRAEFIXE):
+                    m.weight.data = m.weight.data.half()
+        f3.fp16_sicher(modell)
+        frei()
+        z.update(modell=modell, satz=satz)
+    if z.get("ae") is None:
+        z["ae"] = vae_schnell.Vae(flux2_utils.load_ae(os.path.join(ordner, "ae.safetensors"), dtype=torch.float32,
+                                                      device=device, disable_mmap=True).eval())
+    modell, ae = z["modell"], z["ae"]
+    basis, _, n16 = worker.turbo_stufe(stufe, schritte)
+    an_turbo, an_w8 = basis is True or basis == "voll", basis in ("w8a8", "voll")
+    flash_gfx906.TURBO, w8a8.AKTIV, w8a8.GLATT = (False, False, False) if n16 else (an_turbo, an_w8, False)
+    flash_gfx906.waehle("v7")
+    worker.qk_rope_setzen(stufe != "hd")
+    worker.ln_mod_setzen(stufe != "hd")
+    vae_schnell.setze("fp16")
+    h, w = hoehe // 16, breite // 16
+    ctx = tok.to(device, torch.float32)[None]
+    ctx_ids = f3.text_ids(tok.shape[0], device)[None]
+    x = f3.rauschen(h, w, int(t["seed"])).to(device)
+    x_ids = f3.bild_ids(h, w, device)[None]
+    plan = f3.zeitplan(schritte)
+    t0 = time.time()
+    try:
+        with torch.no_grad(), flux2_utils._ft_autocast(x):
+            for i in range(schritte):
+                if n16 and i == n16:
+                    flash_gfx906.TURBO, w8a8.AKTIV = an_turbo, an_w8
+                v = modell(x[None], x_ids, ctx, ctx_ids, plan[i].item(), t_ref=plan[i + 1].item())
+                x = x + (plan[i + 1] - plan[i]).item() * v[0].float()
+                fortschritt(i + 1, schritte, "denoise")
+    finally:
+        flash_gfx906.TURBO, w8a8.AKTIV = False, False
+    t_entr = time.time() - t0
+    del ctx, v
+    frei()
+    fortschritt(schritte, schritte, "decode")
+    latent = f3.zu_latent(x, h, w)
+    a = ae.fuer("fp16")
+    with torch.no_grad():
+        pixel = a.decode(latent.to(device, a.dtype))[0].float().cpu()
+    meta = {**t.get("meta", {}), "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
+    png_speichern(pixel, t["out_path"], meta)
+    return meta
+
+
+# --- Wan 2.2 TI2V 5B ----------------------------------------------------------------------------------------------
+WAN_NEG = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，"
+           "残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，"
+           "三条腿，背景人很多，倒着走")
+WAN_STUFEN = {"hd": ("v7", False, False, 0.0), "hdfast": ("v7", False, False, 0.0), "quality": ("v7", False, True, 0.4),
+              "speed": ("v7", False, True, 0.0), "superspeed": ("v7", True, True, 0.0)}
+
+
+def wan22(t):
+    import flash_gfx906
+    import w8a8
+    import wan_dit as wd
+    from test_wan import video_schreiben
+
+    ordner = modelle.pfade("wan22-ti2v-5b")["wan22-ti2v-5b"]
+    stufe = t.get("turbo") or "speed"
+    flash, turbo, an_w8, anteil = WAN_STUFEN[stufe]
+    schritte, cfg, frames = t["steps"], float(t["guidance"]), int(t["frames"])
+    breite, hoehe = t["width"], t["height"]
+    device = karte(4.0)
+    wd.GOLD = False
+    t_start = time.time()
+    fortschritt(0, schritte, "text")
+    t5m, kodiere = wd.t5_laden(os.path.join(ordner, "models_t5_umt5-xxl-enc-bf16.pth"),
+                               os.path.join(ordner, "google", "umt5-xxl"), device)
+    ctx = kodiere(t["prompt"])
+    neg = kodiere(t.get("negative_prompt") or WAN_NEG) if cfg != 1.0 else None
+    del t5m, kodiere
+    frei()
+    fortschritt(0, schritte, "load")
+    modell = wd.dit_laden(ordner, device, torch.float32)
+    w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
+    frei()
+    n16 = min(schritte - 1, max(1, round(schritte * anteil))) if anteil and schritte > 1 else 0
+    flash_gfx906.waehle(flash)
+    wd.FUSION = True
+    flash_gfx906.TURBO, w8a8.AKTIV, w8a8.GLATT = (False, False, False) if n16 else (turbo, an_w8, False)
+    lf, lh, lw = (frames - 1) // 4 + 1, hoehe // 16, breite // 16
+    g = torch.Generator(device="cpu").manual_seed(int(t["seed"]))
+    x = torch.randn(48, lf, lh, lw, generator=g).to(device)
+    sig = wd.zeitplan(schritte)
+    t0 = time.time()
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+        c_emb = modell.text(ctx)
+        u_emb = modell.text(neg) if neg is not None else None
+        for i in range(schritte):
+            if n16 and i == n16:
+                flash_gfx906.TURBO, w8a8.AKTIV = turbo, an_w8
+            tt = sig[i].item() * 1000
+            vc = modell(x, tt, c_emb)
+            vu = modell(x, tt, u_emb) if u_emb is not None else vc
+            x = x + (sig[i + 1] - sig[i]).item() * (vu + cfg * (vc - vu))
+            fortschritt(i + 1, schritte, "denoise")
+    t_entr = time.time() - t0
+    flash_gfx906.TURBO, w8a8.AKTIV = False, False
+    lat = x.cpu()
+    del modell, x
+    frei()
+    fortschritt(schritte, schritte, "decode")
+    vae = wd.vae_laden(os.path.join(ordner, "Wan2.2_VAE.pth"), device, torch.float16)
+    with torch.no_grad():
+        vid = vae.decode([lat.to(device)])[0]
+    arr = ((vid.float().clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8).permute(1, 2, 3, 0).cpu().numpy()
+    if not np.isfinite(arr).all():
+        raise RuntimeError("The video contains invalid values (NaN/Inf).")
+    os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
+    if not video_schreiben(t["out_path"], arr, fps=24):
+        raise RuntimeError("Could not write the MP4 file (PyAV has neither libx264 nor mpeg4).")
+    vorschau = os.path.splitext(t["out_path"])[0] + ".jpg"
+    Image.fromarray(arr[len(arr) // 2]).save(vorschau, quality=90)
+    return {**t.get("meta", {}), "frames": int(arr.shape[0]), "fps": 24, "width": int(arr.shape[2]),
+            "height": int(arr.shape[1]), "preview": vorschau,
+            "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
+
+
+# --- LongCat-Video-Avatar 1.6 -------------------------------------------------------------------------------------
+LC_FRAMES, LC_COND, LC_FPS, LC_SCHRITTE = 93, 13, 25, 8
+
+
+def longcat_avatar(t):
+    import flash_gfx906
+    import w8a8
+    import longcat_avatar as la
+    from transformers import AutoTokenizer, UMT5EncoderModel
+    from diffusers.utils import load_image
+    from longcat_video.pipeline_longcat_video_avatar import LongCatVideoAvatarPipeline
+    from longcat_video.modules.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
+    from longcat_video.modules.autoencoder_kl_wan import AutoencoderKLWan
+    from longcat_video.audio_process import get_audio_encoder, get_audio_feature_extractor
+
+    p = modelle.pfade("longcat-avatar-1.6")
+    av, lc = p["longcat-avatar-1.6"], p["longcat-video-base"]
+    stufe = "superspeed" if (t.get("turbo") or "superspeed") == "superspeed" else "speed"
+    bild, audio = t["ref_images"][0], t["audio_path"]
+    device = karte(2.5)
+    t_start = time.time()
+    sprache, sr = la.audio_laden(audio)
+    n_seg = int(t.get("sections") or 0)
+    if n_seg <= 0:
+        n_seg = max(1, math.ceil((len(sprache) / sr - LC_FRAMES / LC_FPS) / ((LC_FRAMES - LC_COND) / LC_FPS)) + 1)
+    max_s = float(t.get("max_seconds") or 0)
+    if max_s > 0:
+        n_seg = min(n_seg, max(1, math.ceil((max_s - LC_FRAMES / LC_FPS) / ((LC_FRAMES - LC_COND) / LC_FPS)) + 1))
+    dauer = LC_FRAMES / LC_FPS + (n_seg - 1) * (LC_FRAMES - LC_COND) / LC_FPS
+    soll = int(math.ceil((dauer + 1.0) * sr))
+    sprache = np.pad(sprache[:soll], (0, max(0, soll - len(sprache))))
+    gesamt = n_seg + 3  # text, audio, load, then one step per section
+    fortschritt(0, gesamt, "text")
+    vae = AutoencoderKLWan.from_pretrained(lc, subfolder="vae", torch_dtype=torch.float16).to(device)
+    vae.enable_tiling()
+    tok = AutoTokenizer.from_pretrained(lc, subfolder="tokenizer")
+    sched = FlowMatchEulerDiscreteScheduler.from_pretrained(av, subfolder="scheduler")
+    import transformers.modeling_utils as tmu
+    tmu.caching_allocator_warmup = lambda *a, **k: None
+    te = UMT5EncoderModel.from_pretrained(lc, subfolder="text_encoder", torch_dtype=torch.float32,
+                                          device_map={"": device}).eval()
+    pipe = LongCatVideoAvatarPipeline(tokenizer=tok, text_encoder=te, vae=vae, scheduler=sched, dit=None,
+                                      model_type="avatar-v1.5")
+    pipe.device = device
+    with torch.no_grad():
+        pe, maske = pipe._get_t5_prompt_embeds(prompt=t["prompt"], max_sequence_length=512, device=device,
+                                               dtype=torch.float32)
+    pipe.text_encoder = la.TextEncoderErsatz()
+    pe, maske = pe.cpu(), maske.cpu()
+    del te
+    frei()
+    fortschritt(1, gesamt, "audio")
+    wpfad = os.path.join(av, "whisper-large-v3")
+    pipe.audio_encoder = get_audio_encoder(wpfad, "avatar-v1.5").to(device=device, dtype=torch.float32)
+    pipe.audio_feature_extractor = get_audio_feature_extractor(wpfad, "avatar-v1.5")
+    with torch.no_grad():
+        voll = pipe.get_audio_embedding(sprache, fps=LC_FPS, device=device, sample_rate=sr, model_type="avatar-v1.5",
+                                        use_loudness_norm=False).float().cpu()
+    pipe.audio_encoder = None
+    frei()
+    fortschritt(2, gesamt, "load")
+    dit, _ = la.dit_laden(os.path.join(av, "base_model"), device)
+    la.fp32_ausgaenge(dit)
+    la.speicher_sparen(dit)
+    la.loras_laden(dit, av, mix_steps=4, mix_alpha=1.0)
+    pipe.dit = dit
+    la.kodierung_festhalten(pipe, pe, maske)
+    flash_gfx906.waehle("v7")
+    flash_gfx906.TURBO, w8a8.AKTIV = stufe == "superspeed", True
+    gen = torch.Generator(device=device).manual_seed(int(t["seed"]))
+    idx = torch.arange(5) - 2
+
+    def audio_abschnitt(start):
+        mitte = torch.arange(start, start + LC_FRAMES).unsqueeze(1) + idx.unsqueeze(0)
+        return voll[mitte.clamp(0, voll.shape[0] - 1)][None].to(device)
+
+    frames = []
+    t0 = time.time()
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+        out, latent = pipe.generate_ai2v(image=load_image(bild), prompt=t["prompt"], resolution="480p",
+                                         num_frames=LC_FRAMES, num_inference_steps=LC_SCHRITTE,
+                                         text_guidance_scale=1.0, audio_guidance_scale=1.0, output_type="both",
+                                         generator=gen, audio_emb=audio_abschnitt(0), use_distill=True)
+        arr = (out[0] * 255).astype(np.uint8)
+        frames.append(arr)
+        fortschritt(3, gesamt, "section")
+        video = [Image.fromarray(a) for a in arr]
+        ref = latent[:, :, :1].clone()
+        start = 0
+        for s in range(1, n_seg):
+            start += LC_FRAMES - LC_COND
+            out, latent = pipe.generate_avc(video=video, video_latent=latent, prompt=t["prompt"], height=arr.shape[1],
+                                            width=arr.shape[2], num_frames=LC_FRAMES, num_cond_frames=LC_COND,
+                                            num_inference_steps=LC_SCHRITTE, text_guidance_scale=1.0,
+                                            audio_guidance_scale=1.0, generator=gen, output_type="both",
+                                            use_kv_cache=False, offload_kv_cache=False, enhance_hf=False,
+                                            audio_emb=audio_abschnitt(start), ref_latent=ref, ref_img_index=10,
+                                            mask_frame_range=0, use_distill=True)
+            arr = (out[0] * 255).astype(np.uint8)
+            frames.append(arr[LC_COND:])
+            video = [Image.fromarray(a) for a in arr]
+            fortschritt(3 + s, gesamt, "section")
+    flash_gfx906.TURBO, w8a8.AKTIV = False, False
+    t_entr = time.time() - t0
+    alle = np.concatenate(frames, 0)
+    os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
+    la.video_mit_ton(t["out_path"], alle, audio, fps=LC_FPS)
+    vorschau = os.path.splitext(t["out_path"])[0] + ".jpg"
+    Image.fromarray(alle[0]).save(vorschau, quality=90)
+    return {**t.get("meta", {}), "frames": int(len(alle)), "fps": LC_FPS, "sections": n_seg,
+            "video_seconds": round(len(alle) / LC_FPS, 2), "width": int(alle.shape[2]), "height": int(alle.shape[1]),
+            "preview": vorschau, "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
+
+
+PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "wan22-ti2v-5b": wan22,
+             "longcat-avatar-1.6": longcat_avatar}
+
+
+def ein_auftrag(t):
+    """Runs one job and reports done/error; returns True on success."""
+    _AKTUELL["id"] = t.get("task_id")
+    try:
+        meta = PIPELINES[t["model"]](t)
+        melde(event="done", meta=meta)
+        return True
+    except modelle.ModellFehlt as e:
+        melde(event="error", message=str(e))
+    except torch.cuda.OutOfMemoryError as e:
+        ZUSTAND.pop(t.get("model"), None)  # start clean on the next job
+        melde(event="error", message="Out of GPU memory: " + str(e).splitlines()[0][:200]
+              + ". Try a smaller size, fewer frames or the speed/superspeed stage.")
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc(file=sys.stderr)
+        melde(event="error", message=f"{type(e).__name__}: {e}")
+    finally:
+        frei()
+        _AKTUELL.pop("id", None)
+    return False
+
+
+def dienst():
+    """Service mode: one JSON job per line on stdin, results as JSON lines on stdout; models stay loaded."""
+    melde(event="ready")
+    for zeile in sys.stdin:
+        zeile = zeile.strip().lstrip("\ufeff")
+        if not zeile:
+            continue
+        if zeile == "ende":
+            break
+        try:
+            t = json.loads(zeile)
+        except ValueError:
+            melde(event="error", message="unreadable job line")
+            continue
+        ein_auftrag(t)
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "--dienst":
+        return dienst()
+    with open(argv[1], encoding="utf-8") as f:
+        return 0 if ein_auftrag(json.load(f)) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -35,6 +35,7 @@ import vae_schnell  # VAE: fp16-Decoder, Shift-Faltung, Attention in Bloecken (M
 import flash_gfx906  # Turbo-Schalter je Auftrag (flash_gfx906.TURBO)
 import w8a8  # Turbo "voll": Linear-Schichten in int8 (w8a8.AKTIV)
 import lora_formate
+import modelle  # Modellkatalog und Pfade (seit 08.12.2026)
 import qk_rope  # QK-Norm + RoPE als ein Kernel (Plan Ansatz 7)
 import gate_res  # Dequant + Gate + Residual als ein Kernel (Plan Ansatz 7)
 import ln_mod  # LayerNorm + Modulation + int8-Quant als ein Kernel (Plan Ansatz 7)
@@ -401,7 +402,6 @@ def main():
         cfg = json.load(f)
     srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
     praezision = cfg.get("precision", "mixed")
-    m = cfg["model"]
     global QUALITY_FP16_ANTEIL, LORA_HOOK, QK_ROPE_AN, LN_MOD_AN
     QUALITY_FP16_ANTEIL = float(cfg.get("quality_fp16_share", QUALITY_FP16_ANTEIL))
     LORA_HOOK = cfg.get("lora_hook", LORA_HOOK)
@@ -441,19 +441,21 @@ def main():
         f"Flash-Kernel D=128: {os.environ.get('FT_FLASH_AVANTI128', 'alt')} (je Auftrag umschaltbar: flash)")
     srv.post("register", {"state": "loading", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
 
-    info = flux2_utils.FLUX2_MODEL_INFO[m["model_version"]]
-    t0 = time.time()
-    text_embedder = flux2_utils.load_text_embedder(info, m["text_encoder"], dtype=torch.bfloat16, device=device, disable_mmap=True)
-    text_embedder.eval()
-    ae = flux2_utils.load_ae(m["vae"], dtype=torch.float32, device=device, disable_mmap=True)
-    ae.eval()
-    ae = vae_schnell.Vae(ae)  # fp32 + fp16-Decoder, Shift-Faltung, Attention in Bloecken (api\vae_schnell.py)
     dit_dtype = torch.float32  # mixed und fp32: Gewichte fp32 (mixed rechnet die Matmuls per Autocast in fp16)
     lora_dtype = torch.float16 if praezision == "mixed" else torch.float32
     # DiT-Varianten (seit 01.12.2026): Standard aus der Config, Alternativen (z. B. distilled "klein-4b") vom Server
     # in FT_DIT_ALTERNATIVEN. Eine Alternative wird bei Bedarf STATT des geladenen DiT geladen (nie beide zugleich);
     # Text-Encoder und VAE sind bei FLUX.2-klein-4B base und distilled gleich und bleiben.
-    dit_pfade = {m["model_version"]: m["dit"], **json.loads(os.environ.get("FT_DIT_ALTERNATIVEN", "{}"))}
+    # Seit 08.12.2026: Pfade aus api\modelle.py (Config-Block "model" oder Modellkatalog); fehlt FLUX.2 4B, startet
+    # der Worker trotzdem und rechnet die anderen Modelle (api\pipelines.py).
+    try:
+        m = modelle.flux2_pfade(cfg)
+        flux2_fehlt = None
+    except modelle.ModellFehlt as e:
+        m, flux2_fehlt = {"model_version": "klein-base-4b", "alternativen": {}}, str(e)
+        log(f"FLUX.2 klein 4B nicht vorhanden - nur andere Modelle: {e}")
+    dit_pfade = {**({m["model_version"]: m["dit"]} if "dit" in m else {}), **m["alternativen"],
+                 **json.loads(os.environ.get("FT_DIT_ALTERNATIVEN", "{}"))}
 
     def lade_dit(version):
         info_v = flux2_utils.FLUX2_MODEL_INFO[version]
@@ -490,10 +492,36 @@ def main():
         return modell_v, info_v, LoraSchalter(modell_v, lora_dtype, device, int(cfg.get("lora_cache_per_worker", 2)),
                                               dit_pfade[version])
 
-    dit_version = m["model_version"]
-    modell, info, schalter = lade_dit(dit_version)
-    belegt = torch.cuda.memory_allocated(device) / 2**30
-    log(f"Modelle geladen in {time.time() - t0:.0f} s, belegt {belegt:.1f} GB")
+    F = {}  # FLUX.2-Ressourcen auf der Karte; leer, solange ein anderes Modell die Karte hat (api\pipelines.py)
+
+    def flux2_laden(version):
+        if flux2_fehlt:
+            raise modelle.ModellFehlt("flux2-klein-base-4b", "flux2-klein-base-4b")
+        t0 = time.time()
+        info0 = flux2_utils.FLUX2_MODEL_INFO[m["model_version"]]
+        te = flux2_utils.load_text_embedder(info0, m["text_encoder"], dtype=torch.bfloat16, device=device,
+                                            disable_mmap=True)
+        te.eval()
+        ae0 = flux2_utils.load_ae(m["vae"], dtype=torch.float32, device=device, disable_mmap=True)
+        ae0.eval()
+        F["te"], F["ae"] = te, vae_schnell.Vae(ae0)  # fp32 + fp16-Decoder, Shift-Faltung, Attention in Bloecken
+        try:
+            F["modell"], F["info"], F["schalter"] = lade_dit(version)
+        except BaseException:
+            del te, ae0
+            flux2_freigeben()  # never leave a half-loaded FLUX.2 behind
+            raise
+        F["version"] = version
+        log(f"FLUX.2 geladen ({version}) in {time.time() - t0:.0f} s, belegt "
+            f"{torch.cuda.memory_allocated(device) / 2**30:.1f} GB")
+
+    def flux2_freigeben():
+        if F:
+            F.clear()
+            kodiere.__dict__.pop("text_embedder", None)  # the emergency path holds the text encoder (~8 GB)
+            gc.collect()
+            torch.cuda.empty_cache()
+            log(f"FLUX.2 freigegeben, belegt {torch.cuda.memory_allocated(device) / 2**30:.1f} GB")
 
     text_cache = OrderedDict()
 
@@ -502,35 +530,40 @@ def main():
             text_cache.move_to_end(prompt)
             return text_cache[prompt]
         with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-            v = text_embedder([prompt]).cpu()
+            v = F["te"]([prompt]).cpu()
         text_cache[prompt] = v
         while len(text_cache) > 32:
             text_cache.popitem(last=False)
         return v
 
-    kodiere.text_embedder = text_embedder  # fuer den Notfallweg beim Dekodieren (Auslagern bei Speichermangel)
-
-    # Aufwaermen: ein Mini-Bild (256 px, 2 Schritte, mit Referenzbild) vor "ready". Fehlen Kernel im ZLUDA-Cache,
-    # werden sie jetzt uebersetzt (kann beim ersten Mal >10 min dauern) und nicht mitten in einem Auftrag.
-    srv.post("register", {"state": "warmup", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
-    t0 = time.time()
-    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-    ref = os.path.join(log_dir, f"warmup_ref_{a.wid}.png")
-    Image.new("RGB", (256, 256), (255, 0, 255)).save(ref)
-    probe = {"task_id": "warmup", "prompt": "warmup", "negative_prompt": "", "seed": 0, "width": 256, "height": 256,
-             "steps": 2, "guidance": 5.0, "loras": [], "ref_images": [ref],
-             "out_path": os.path.join(log_dir, f"warmup_{a.wid}.png"), "meta": {}}
-    erzeuge(probe, srv, schalter, kodiere, ae, modell, info, device, praezision, melden=False)
-    log(f"Aufgewaermt in {time.time() - t0:.0f} s")
+    belegt = 0.0
+    if not flux2_fehlt:
+        flux2_laden(m["model_version"])
+        kodiere.text_embedder = F["te"]  # fuer den Notfallweg beim Dekodieren (Auslagern bei Speichermangel)
+        belegt = torch.cuda.memory_allocated(device) / 2**30
+        # Aufwaermen: ein Mini-Bild (256 px, 2 Schritte, mit Referenzbild) vor "ready". Fehlen Kernel im ZLUDA-Cache,
+        # werden sie jetzt uebersetzt (kann beim ersten Mal >10 min dauern) und nicht mitten in einem Auftrag.
+        srv.post("register", {"state": "warmup", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
+        t0 = time.time()
+        log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        ref = os.path.join(log_dir, f"warmup_ref_{a.wid}.png")
+        Image.new("RGB", (256, 256), (255, 0, 255)).save(ref)
+        probe = {"task_id": "warmup", "prompt": "warmup", "negative_prompt": "", "seed": 0, "width": 256, "height": 256,
+                 "steps": 2, "guidance": 5.0, "loras": [], "ref_images": [ref],
+                 "out_path": os.path.join(log_dir, f"warmup_{a.wid}.png"), "meta": {}}
+        erzeuge(probe, srv, F["schalter"], kodiere, F["ae"], F["modell"], F["info"], device, praezision, melden=False)
+        log(f"Aufgewaermt in {time.time() - t0:.0f} s")
 
     srv.post("register", {"state": "ready", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid(),
-                                                      "vram_used_gb": round(belegt, 1), "precision": praezision}})
+                                                      "vram_used_gb": round(belegt, 1), "precision": praezision,
+                                                      "flux2_missing": flux2_fehlt}})
 
     weg_seit = None
     while True:
+        geladen = F.get("version") or PP.get("model")
         try:
-            antw = srv.post("next", {"lora_cache": schalter.cache_sigs(), "dit": dit_version,
-                                     "lora_aktiv": schalter.gemergte_sigs()}, timeout=60)
+            antw = srv.post("next", {"lora_cache": F["schalter"].cache_sigs() if F else [], "dit": geladen,
+                                     "lora_aktiv": F["schalter"].gemergte_sigs() if F else None}, timeout=60)
             weg_seit = None
         except requests.RequestException as e:
             weg_seit = weg_seit or time.time()
@@ -542,30 +575,45 @@ def main():
             continue
         if antw.get("shutdown"):
             log("Beenden auf Anweisung des Servers")
+            pipeline_stoppen()
             return
         auftrag = antw.get("task")
         if not auftrag:
             continue
         tid = auftrag["task_id"]
         wunsch = auftrag.get("model") or m["model_version"]
-        if wunsch != dit_version:
-            if wunsch not in dit_pfade:
-                srv.post("failed", {"task_id": tid, "error": f"Modell {wunsch!r} ist im Worker nicht eingerichtet"})
-                continue
-            # DiT tauschen: erst das alte freigeben (LoRA-Hooks und int8-Gewichte haengen am Modell), dann laden
-            t1 = time.time()
-            log(f"Wechsle DiT {dit_version} -> {wunsch} ({dit_pfade[wunsch]})")
-            srv.post("progress", {"task_id": tid, "step": 0, "total": auftrag.get("steps", 0), "phase": "model"}, timeout=10)
-            modell = schalter = None
-            gc.collect()
-            torch.cuda.empty_cache()
-            modell, info, schalter = lade_dit(wunsch)
-            dit_version = wunsch
-            log(f"DiT gewechselt auf {wunsch} in {time.time() - t1:.0f} s, belegt "
-                f"{torch.cuda.memory_allocated(device) / 2**30:.1f} GB")
-        auftrag["dit_version"] = dit_version
         try:
-            ergebnis = erzeuge_mit_reserve(auftrag, srv, schalter, kodiere, ae, modell, info, device, praezision)
+            if wunsch in PIPELINE_MODELLE:
+                # anderes Modell: Karte ganz frei machen, eigener Prozess (api\pipelines.py), FLUX.2 spaeter neu laden
+                flux2_freigeben()
+                ergebnis = pipeline_lauf(auftrag, srv)
+                srv.post("done", {"task_id": tid, **ergebnis})
+                continue
+            if wunsch not in dit_pfade:
+                raise RuntimeError(f"Modell {wunsch!r} ist im Worker nicht eingerichtet" if not flux2_fehlt
+                                   else flux2_fehlt)
+            pipeline_stoppen()  # FLUX.2 job: an open pipeline process gives the card back first
+            if not F:
+                srv.post("progress", {"task_id": tid, "step": 0, "total": auftrag.get("steps", 0), "phase": "model"},
+                         timeout=10)
+                flux2_laden(wunsch)
+                kodiere.text_embedder = F["te"]
+            elif wunsch != F["version"]:
+                # DiT tauschen: erst das alte freigeben (LoRA-Hooks und int8-Gewichte haengen am Modell), dann laden
+                t1 = time.time()
+                log(f"Wechsle DiT {F['version']} -> {wunsch} ({dit_pfade[wunsch]})")
+                srv.post("progress", {"task_id": tid, "step": 0, "total": auftrag.get("steps", 0), "phase": "model"},
+                         timeout=10)
+                F["modell"] = F["schalter"] = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                F["modell"], F["info"], F["schalter"] = lade_dit(wunsch)
+                F["version"] = wunsch
+                log(f"DiT gewechselt auf {wunsch} in {time.time() - t1:.0f} s, belegt "
+                    f"{torch.cuda.memory_allocated(device) / 2**30:.1f} GB")
+            auftrag["dit_version"] = F["version"]
+            ergebnis = erzeuge_mit_reserve(auftrag, srv, F["schalter"], kodiere, F["ae"], F["modell"], F["info"],
+                                           device, praezision)
             srv.post("done", {"task_id": tid, **ergebnis})
         except Abbruch:
             log(f"Auftrag {tid} abgebrochen")
@@ -573,12 +621,107 @@ def main():
         except Exception as e:  # noqa: BLE001 - Fehler an den Server melden, Worker laeuft weiter
             tb = traceback.format_exc()
             log(f"Fehler bei {tid}:\n{tb}")
-            srv.post("failed", {"task_id": tid, "error": f"{type(e).__name__}: {e}"})
+            srv.post("failed", {"task_id": tid, "error": str(e) if isinstance(e, modelle.ModellFehlt)
+                                else f"{type(e).__name__}: {e}"})
             if isinstance(e, torch.cuda.OutOfMemoryError):
                 torch.cuda.empty_cache()
             if "HIP" in str(e) or "CUDA error" in str(e):
                 log("GPU-Fehler - Worker beendet sich, der Server startet ihn neu")
                 sys.exit(3)
+
+
+PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "wan22-ti2v-5b", "longcat-avatar-1.6")
+PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
+
+
+def pipeline_stoppen():
+    """Ends the pipeline process (frees the card for FLUX.2 or another model)."""
+    import subprocess
+
+    proc = PP.get("proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.stdin.write("ende\n")
+            proc.stdin.flush()
+            proc.wait(30)
+        except Exception:  # noqa: BLE001
+            pass
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        log(f"Pipeline-Prozess {PP.get('model')} beendet")
+    PP.clear()
+
+
+def _pipeline_starten(mid):
+    import queue
+    import subprocess
+    import threading
+
+    zluda = os.path.join(_WURZEL, "zluda", "zluda.exe")
+    cmd = ([zluda, "--"] if os.environ.get("FT_ZLUDA") and os.path.exists(zluda) else []) + \
+          [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipelines.py"), "--dienst"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
+                            encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    zeilen = queue.Queue()
+
+    def lesen():
+        for z in proc.stdout:
+            zeilen.put(z)
+        zeilen.put(None)
+
+    threading.Thread(target=lesen, daemon=True).start()
+    PP.update(model=mid, proc=proc, zeilen=zeilen)
+    log(f"Pipeline-Prozess fuer {mid} gestartet (PID {proc.pid}); er bleibt fuer weitere Auftraege geladen")
+
+
+def pipeline_lauf(auftrag, srv):
+    """Runs a job of another model in the pipeline process of this card (api\\pipelines.py --dienst). The process
+    stays alive for further jobs of the same model, so their models stay loaded. Progress goes to the server at least
+    every 30 s (long video sections must not look like a hang); cancelling ends the process."""
+    import queue
+    import subprocess
+
+    tid, mid = auftrag["task_id"], auftrag["model"]
+    if PP.get("model") != mid or PP["proc"].poll() is not None:
+        pipeline_stoppen()
+        _pipeline_starten(mid)
+    proc, zeilen = PP["proc"], PP["zeilen"]
+    try:
+        proc.stdin.write(json.dumps(auftrag, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+    except OSError as e:
+        PP.clear()
+        raise RuntimeError(f"The model process is not reachable ({e}).") from e
+    letzte = {"step": 0, "total": auftrag.get("steps", 0), "phase": "prepare"}
+    while True:
+        try:
+            z = zeilen.get(timeout=30)
+        except queue.Empty:
+            z = ""
+        if z is None:
+            code = proc.wait()
+            PP.clear()
+            raise RuntimeError(f"The model process ended without a result (exit code {code}); see the worker log.")
+        ev = None
+        if z.strip().startswith("{"):
+            try:
+                ev = json.loads(z)
+            except ValueError:
+                ev = None
+        elif z.strip():
+            log("pipeline:", z.rstrip())
+        if ev and ev.get("task_id") == tid:
+            if ev.get("event") == "progress":
+                letzte = {k: ev[k] for k in ("step", "total", "phase")}
+            elif ev.get("event") == "done":
+                return {"meta": ev.get("meta", {})}
+            elif ev.get("event") == "error":
+                raise RuntimeError(ev.get("message", "error"))
+        antw = srv.post("progress", {"task_id": tid, **letzte}, timeout=10) or {}
+        if antw.get("cancel"):
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            PP.clear()
+            raise Abbruch()
 
 
 def negativ_prompt(t):

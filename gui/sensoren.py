@@ -132,15 +132,15 @@ class Mitschrift:
                 seit = self.leer_seit.setdefault(bus, jetzt)
                 if jetzt - seit >= self.DAUER_S and bus not in self.gemeldet:
                     self.gemeldet[bus] = jetzt
-                    self._melden(f"Bus {bus}: {last} % Last, {leistung} W, {v.get('takt')} MHz seit "
-                                 f"{jetzt - seit:.0f} s ohne Auftrag ({zustand}). Haengt sie nach Serverende weiter, "
-                                 f"hilft nur Geraet deaktivieren/aktivieren oder Neustart.")
+                    self._melden(f"Bus {bus}: {last} % load, {leistung} W, {v.get('takt')} MHz for "
+                                 f"{jetzt - seit:.0f} s without a job ({zustand}). If it stays busy after the server "
+                                 f"stops, only disabling/enabling the device or a reboot helps.")
             else:
                 self.leer_seit.pop(bus, None)
                 if bus in self.gemeldet:
                     dauer = (jetzt - self.gemeldet.pop(bus)) / 60 + self.DAUER_S / 60
-                    self._melden(f"Bus {bus}: wieder ruhig nach ~{dauer:.0f} min ({last} %, {leistung} W, "
-                                 f"{zustand}{', Auftrag ' + str(auftrag) if auftrag else ''})")
+                    self._melden(f"Bus {bus}: quiet again after ~{dauer:.0f} min ({last} %, {leistung} W, "
+                                 f"{zustand}{', job ' + str(auftrag) if auftrag else ''})")
         with open(pfad, "a", encoding="utf-8") as f:
             if neu:
                 f.write(self.SPALTEN + "\n")

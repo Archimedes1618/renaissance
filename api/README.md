@@ -302,6 +302,65 @@ Body von `generate`:
 Jobs überleben einen Neustart des Servers (offene Bilder werden neu eingereiht). Ein erneut abgeschickter
 Job mit denselben Einträgen überspringt fertige Bilder (`skip_existing` ist bei Jobs Standard).
 
+### More models: images, video, avatar (since 08.12.2026)
+
+Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\modelle.py`. These jobs go through
+`POST /api/jobs` (they take minutes to hours, so there is no synchronous call). `model` selects the model:
+
+| `model` | Kind | Parameters (besides `prompt`, `seed`/`seeds`, `turbo` = stage) |
+|---|---|---|
+| `klein-base-4b`, `klein-4b` (also `flux2-klein-base-4b`, `flux2-klein-4b`) | image | everything listed above |
+| `flux2-klein-9b` | image | `width`, `height` (multiples of 16, up to 2048), `steps` (8), `guidance` (1.0) |
+| `flux3-image-klein` | image | `width`, `height`, `steps` (16) |
+| `wan22-ti2v-5b` | video (MP4, 24 fps) | `width`, `height` (multiples of 32, default 1280×704), `frames` (4k+1, 5–121) or `duration` (s), `steps` (50), `guidance` (5.0), `negative_prompt` |
+| `longcat-avatar-1.6` | avatar (MP4 with sound, 25 fps) | `init_image` (one photo), `audio` (Base64/data URL of WAV, MP3, FLAC, OGG or M4A), `max_seconds` (0 = whole clip) |
+
+- **Stages** (`turbo`): `hd`, `hdfast`, `quality`, `speed`, `superspeed`.
+  - Images and video: default `speed`.
+  - Avatar: only `speed` and `superspeed` (default), because the fp16 weights do not fit on one card.
+- **Running:** the worker frees its card for these models and hands the job to a pipeline process on that card
+  (`api\pipelines.py --dienst`).
+  - **The process stays alive for further jobs of the same model.** For the image models, transformer and VAE stay on
+    the card and encoded prompts are cached, so only the first job loads. Measured on one MI60, 1024 px, superspeed:
+    - FLUX 3 Klein: first job 95 s, further jobs 24–28 s.
+    - FLUX.2 klein 9B: first job 185 s, further jobs 24 s.
+  - **Wan and LongCat** still load in phases per job, because their parts do not fit on one card together; the
+    process stays warm.
+  - **Switching back:** a FLUX.2 job, or a job for another model, ends the pipeline process first. FLUX.2 is then
+    loaded again.
+  - The server prefers jobs for the model that is already loaded on a card.
+  - Only one job of these large models runs at a time, because loading them goes through the 32 GB of RAM.
+- **Results:** `image.url` in `/api/jobs/<id>`. Videos are served as `/api/files/<id>.mp4`, with a preview image at
+  `preview_url` (`/api/files/<id>.jpg`).
+- **Missing model:** a model that is not downloaded yet returns HTTP 409 with a hint.
+
+| Method | Path | Note |
+|---|---|---|
+| GET | `/api/catalog` | all models: ready yes/no, sources, licence, gated, download size, download state |
+| POST | `/api/catalog/<model>/download` | starts the download from Hugging Face (separate process) |
+| GET | `/api/catalog/<model>/download` | `{state: running/done/error/cancelled, done, total, code, message}` |
+| POST | `/api/catalog/<model>/download/cancel` | cancels the download |
+
+**Download error codes:**
+
+| Code | Meaning |
+|---|---|
+| `license` | licence not accepted on the model page |
+| `auth` | no Hugging Face login (`hf auth login`) |
+| `not_found` | repository not found, or no access to it |
+| `disk` | not enough free space |
+| `network` | no connection to huggingface.co |
+| `offline` | `HF_HUB_OFFLINE` is set |
+
+**Where models are found:**
+- **Hugging Face cache:** the default; another folder can be set with `hf_cache_dir` in `config.json`.
+- **Existing folders:** through `model_paths`, for example
+  `{"wan22-ti2v-5b": "D:\\models\\wan22-ti2v-5b", "longcat-avatar-1.6": "D:\\models\\longcat-avatar-16", ...}`.
+  The keys are the source ids in `api\modelle.py`.
+- **FLUX.2 klein 4B:** an older `model` block with existing `dit`, `vae` and `text_encoder` still takes precedence.
+- **Command line, without the server:**
+  `venv-zluda\Scripts\python.exe api\modelle.py status` and `... download <model>`.
+
 ## Beispiele
 
 PowerShell:

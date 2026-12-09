@@ -27,7 +27,8 @@ if NATIV:
     HIPRTC = sorted(glob.glob(os.path.join(_bin, "hiprtc07*.dll")))
     HIPRTC = [p for p in HIPRTC if "builtins" not in p][-1]
 else:
-    HIPRTC = r"C:\flux-train\hip57\Program Files 64\AMD\ROCm\5.7\bin\hiprtc0507.dll"
+    HIPRTC = os.path.join(os.path.dirname(_HIER), "hip57", "Program Files 64", "AMD", "ROCm", "5.7", "bin",
+                          "hiprtc0507.dll")
 _fa._percorsi_hiprtc = lambda: [HIPRTC]
 
 if not NATIV:
@@ -36,9 +37,36 @@ if not NATIV:
     _ERSATZ = ('extern "C" __device__ __attribute__((const)) float __ocml_native_exp2_f32(float);\n'
                "#define __builtin_amdgcn_exp2f(x) __ocml_native_exp2_f32(x)\n")
     _compila_orig = _fa.compila
+    # Disk cache for compiled code objects (since 08.12.2026): every process otherwise compiles all kernels with
+    # hipRTC again (~0.5-2 s each, tens of seconds per model process). Key = compiler file + full source + options,
+    # so the cached code object is exactly what hipRTC would produce. FT_HIPRTC_CACHE=0 switches it off.
+    _CACHE = os.path.join(os.path.dirname(_HIER), "cache", "hiprtc")
 
     def _compila_57(sorgente, head_dim, extra=()):
-        return _compila_orig(_ERSATZ + sorgente, head_dim, extra)
+        quelle = _ERSATZ + sorgente
+        if os.environ.get("FT_HIPRTC_CACHE", "1") == "0":
+            return _compila_orig(quelle, head_dim, extra)
+        import hashlib
+        st = os.stat(HIPRTC)
+        schluessel = hashlib.sha256("\0".join([HIPRTC, str(st.st_size), str(int(st.st_mtime)), quelle,
+                                                str(head_dim), *map(str, extra)]).encode()).hexdigest()
+        pfad = os.path.join(_CACHE, schluessel + ".co")
+        try:
+            with open(pfad, "rb") as f:
+                daten = f.read()
+            if daten:
+                return ctypes.create_string_buffer(daten, len(daten))
+        except OSError:
+            pass
+        codice = _compila_orig(quelle, head_dim, extra)
+        try:
+            os.makedirs(_CACHE, exist_ok=True)
+            with open(pfad + ".tmp", "wb") as f:
+                f.write(codice.raw)
+            os.replace(pfad + ".tmp", pfad)
+        except OSError:
+            pass
+        return codice
 
     _fa.compila = _compila_57
 
