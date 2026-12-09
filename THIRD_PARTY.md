@@ -40,6 +40,7 @@ the model structure noted below), all measurement, test and evaluation scripts, 
 | `scripts\flash_gfx906.py` and all `scripts\flash_*.py` | La Ruota `fa_gfx906.py` (above). Kernels v5, v6, v7 and Turbo are produced by patching La Ruota's kernel source (`SORGENTE_AVANTI_256`) at load time; Turbo follows its structure. | BSD-3-Clause, notice kept at the top of each file | Tiling, LDS layout, V pipeline, prefetch, int8 Q·Kᵀ (Turbo), PyTorch binding, ZLUDA/hipRTC 5.7 integration |
 | `scripts\wan_dit.py` | Re-implementation of `wan/modules/model.py` from Wan-Video/Wan2.2 with the same parameter names as the checkpoint | Apache-2.0 | Attention over our kernels, fp32 RoPE, per-pass timestep modulation, W8A8 |
 | `scripts\flux3_klein.py` | Re-implementation of the FLUX 3 Image Klein DiT from [black-forest-labs/flux-3-image-klein](https://github.com/black-forest-labs/flux-3-image-klein) (read only, no code copied), built from musubi-tuner's FLUX.2 blocks | Apache-2.0 | Mapping onto FLUX.2 single-stream blocks, all kernels |
+| `scripts\flung_probe.py`, `flung_kernel.py`, `flung_bench.py` | Load and patch the reference code of [black-forest-labs/flung-8b](https://huggingface.co/black-forest-labs/flung-8b) (`modeling_flung.py`, `generation_flung.py`, downloaded with the model, not included here). The fused block and the fp32-residual block follow the structure of its `FlungBlock.forward`; the sampler stays BFL's. | CC BY-NC 4.0 (non-commercial, like the model) | fp32 residual stream, W8A8, kernels (QK-RMSNorm+RoPE for head_dim 64, LayerNorm+modulation+int8 and SwiGLU+int8 for width 3584), modulation tables, top-k nucleus, benchmark |
 
 ### Test images
 
@@ -62,7 +63,8 @@ These are needed at run time but are **not** distributed with this repository. T
 | AMD HIP SDK 5.7.1 (rocBLAS, hipRTC) | [AMD](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html) | AMD license terms; rocBLAS MIT |
 | PyTorch, diffusers, transformers, safetensors and other Python packages | PyPI / download.pytorch.org, versions in `env\venv-zluda-freeze.txt` | their respective licenses |
 | PySide6 (control GUI) | PyPI | LGPL-3.0 |
-| Model weights: FLUX.2 klein 4B/9B, FLUX 3 Image Klein, Wan2.2-TI2V-5B, LongCat-Video and LongCat-Video-Avatar 1.6, Qwen3-4B text encoder | Hugging Face model pages of Black Forest Labs, Wan-AI, meituan-longcat and Qwen | see each model card; Black Forest Labs models have their own license terms that differ between models |
+| Model weights: FLUX.2 klein 4B/9B, FLUX 3 Image Klein, FLUNG 8B, Wan2.2-TI2V-5B, LongCat-Video and LongCat-Video-Avatar 1.6, Qwen3-4B text encoder | Hugging Face model pages of Black Forest Labs, Wan-AI, meituan-longcat and Qwen | see each model card; Black Forest Labs models have their own license terms that differ between models |
+| GSM8K test and HumanEval (benchmark data for `scripts\flung_bench.py`, fetched into `output\bench_daten`) | [openai/gsm8k](https://huggingface.co/datasets/openai/gsm8k), [openai/openai_humaneval](https://huggingface.co/datasets/openai/openai_humaneval) | MIT |
 
 ## Credits
 
