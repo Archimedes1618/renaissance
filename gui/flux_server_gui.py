@@ -23,6 +23,7 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sensoren  # noqa: E402
 import erstellen  # noqa: E402  (Create and Models tabs)
+import chat  # noqa: E402  (Chat tab, FLUNG 8B)
 
 FLUX = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repository root
 API_DIR = os.path.join(FLUX, "api")
@@ -515,6 +516,10 @@ class KartenWidget(QtWidgets.QFrame):
             phase = cur.get("phase") or ""
             self.balken.setValue(int(100 * schritt / total) if phase == "denoise" else 0)
             self.balken.setFormat(f"Step {schritt}/{total}" if phase == "denoise" else phase)
+            if cur.get("kind") == "text":  # chat answer (FLUNG): step = tokens written so far
+                self.balken.setFormat(f"Chat · {schritt} tokens" if phase == "text" else (phase or "chat"))
+                self.auftrag.setText(f"Chat ({cur.get('model') or 'FLUNG'}): {(cur.get('prompt') or '')[:60]}")
+                return
             lora = ", ".join(cur.get("loras") or []) or "no LoRA"
             ref = " · with reference" if cur.get("reference") else ""
             self.auftrag.setText(f"{cur.get('width')}×{cur.get('height')} px · Seed {cur.get('seed')}{ref} · "
@@ -805,6 +810,9 @@ class Hauptfenster(QtWidgets.QMainWindow):
                                             lambda: len(lies_json(CONFIG_PFAD, {}).get("gpus") or [0]))
         self.modelle_seite.katalog_neu.connect(self.create.katalog_setzen)
         self.tabs.insertTab(0, self.create, "Create")
+        self.chat = chat.ChatSeite(C, self._api, laeuft, lambda: self.tabs.setCurrentWidget(self.modelle_seite))
+        self.modelle_seite.katalog_neu.connect(self.chat.katalog_setzen)
+        self.tabs.insertTab(1, self.chat, "Chat")
         self.tabs.addTab(self.modelle_seite, "Models")
         self.einstellungen = EinstellungenSeite(self.gz)
         self.einstellungen.gespeichert.connect(self._nach_speichern)
@@ -1137,7 +1145,7 @@ class Hauptfenster(QtWidgets.QMainWindow):
         return w
 
     def _tab_gewechselt(self, i):
-        if self.tabs.widget(i) in (self.create, self.modelle_seite) and not self.modelle_seite.katalog:
+        if self.tabs.widget(i) in (self.create, self.chat, self.modelle_seite) and not self.modelle_seite.katalog:
             self.modelle_seite.aktualisieren()
         if self.tabs.tabText(i) == "Logs":
             self._log_laden()

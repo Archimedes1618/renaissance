@@ -1028,10 +1028,15 @@ async def i_partial(req: Request):
     WORKER.get(d["wid"], {})["last_seen"] = time.time()
     if not t:
         return {"cancel": True}
-    t["progress"] = {"step": d.get("tokens") or 0, "total": t["params"].get("max_tokens", 0), "phase": "text"}
     c = CHAT.get(t["task_id"])
-    if c:
-        c["queue"].put_nowait({"typ": "text", "text": d.get("text", "")})
+    if "vorschau" in d:
+        if c:
+            c["queue"].put_nowait({"typ": "vorschau", "text": d["vorschau"], "step": d.get("step"),
+                                   "total": d.get("total")})
+    else:
+        t["progress"] = {"step": d.get("tokens") or 0, "total": t["params"].get("max_tokens", 0), "phase": "text"}
+        if c:
+            c["queue"].put_nowait({"typ": "text", "text": d.get("text", "")})
     return {"cancel": t.get("cancel_requested", False) or t["status"] == "cancelled"}
 
 
@@ -1199,7 +1204,8 @@ def _aufgabe_kurz(task_id):
     return {"task_id": task_id, "job_id": t.get("job_id"), "step": p.get("step", 0), "total": p.get("total", 0),
             "phase": p.get("phase"), "eta_seconds": _eta(t), "width": prm.get("width"), "height": prm.get("height"),
             "seed": prm.get("seed"), "loras": [l["id"] for l in t.get("lora_resolved") or []],
-            "reference": bool(t.get("ref_paths")), "prompt": (prm.get("prompt") or "")[:120]}
+            "reference": bool(t.get("ref_paths")), "prompt": (prm.get("prompt") or "")[:120],
+            "kind": prm.get("kind") or "image", "model": prm.get("model")}
 
 
 def _eta(t):
@@ -1576,7 +1582,8 @@ async def v1_modelle():
 @app.post("/v1/chat/completions")
 async def v1_chat(req: Request):
     """OpenAI-compatible chat (FLUNG 8B). Extra fields: "steps" (64 default, 32 faster) or "stage"
-    ("quality" = 64, "speed" = 32). Streaming sends one chunk per finished 128-token block."""
+    ("quality" = 64, "speed" = 32); "preview": true adds chunks with "renaissance_preview" (the block being denoised,
+    about 6 per second) to the stream. Streaming sends one content chunk per finished 128-token block."""
     try:
         body = await req.json()
     except ValueError:
@@ -1623,7 +1630,7 @@ async def v1_chat(req: Request):
     tid = uuid.uuid4().hex
     t = {"task_id": tid, "job_id": "chat", "key": tid, "lora_resolved": [], "ref_paths": [], "audio_path": None,
          "params": {"model": mid, "kind": "text", "messages": nachrichten, "steps": schritte, "max_tokens": max_tokens,
-                    "temperature": temperatur, "top_p": top_p, "seed": seed,
+                    "temperature": temperatur, "top_p": top_p, "seed": seed, "vorschau": bool(body.get("preview")) and stream,
                     "prompt": nachrichten[-1]["content"][:120]},
          "status": "queued", "worker": None, "progress": None, "image_id": None, "error": None, "attempts": 0,
          "created": time.time(), "started": None, "finished": None}
@@ -1676,6 +1683,9 @@ async def v1_chat(req: Request):
                         continue
                     if ev["typ"] == "text":
                         yield stueck({"content": ev["text"]})
+                    elif ev["typ"] == "vorschau":  # Renaissance extension ("preview": true): block being denoised
+                        yield stueck({}, renaissance_preview={"text": ev["text"], "step": ev.get("step"),
+                                                              "total": ev.get("total")})
                     elif ev["typ"] == "fertig":
                         m = ev["meta"]
                         yield stueck({}, m.get("finish_reason", "stop"), renaissance=renaissance(m))
@@ -1702,6 +1712,8 @@ async def v1_chat(req: Request):
     try:
         while True:
             ev = await q.get()
+            if ev["typ"] == "vorschau":
+                continue
             if ev["typ"] == "fertig":
                 m = ev["meta"]
                 return {"id": cid, "object": "chat.completion", "created": erstellt, "model": mid,

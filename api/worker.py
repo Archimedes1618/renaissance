@@ -796,9 +796,12 @@ def _pipeline_lauf(auftrag, srv, partner):
         if ev and ev.get("task_id") == tid:
             if ev.get("event") == "progress":
                 letzte = {k: ev[k] for k in ("step", "total", "phase")}
-            elif ev.get("event") == "partial":  # streaming text of a chat answer (one 128-token block)
-                antw = srv.post("partial", {"task_id": tid, "text": ev.get("text", ""),
-                                            "tokens": ev.get("tokens")}, timeout=10) or {}
+            elif ev.get("event") in ("partial", "vorschau"):  # chat: finished block / denoising preview
+                if ev["event"] == "partial":
+                    daten = {"text": ev.get("text", ""), "tokens": ev.get("tokens")}
+                else:
+                    daten = {"vorschau": ev.get("text", ""), "step": ev.get("step"), "total": ev.get("total")}
+                antw = srv.post("partial", {"task_id": tid, **daten}, timeout=10) or {}
                 if antw.get("cancel") and text and abbruch_seit is None:
                     proc.stdin.write(f"abbruch {tid}\n")
                     proc.stdin.flush()

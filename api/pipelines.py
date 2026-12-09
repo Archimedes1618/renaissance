@@ -677,9 +677,12 @@ def flung_text(t):
 
     fortschritt(0, 1, "text")
     try:
+        vorschau = (lambda text, i, n: melde(event="vorschau", text=text, step=i, total=n)) if t.get("vorschau") \
+            else None
         r = z.antworte(t["messages"], schritte=schritte, max_tokens=int(t.get("max_tokens") or 2048),
                        seed=t.get("seed"), temperature=float(t.get("temperature") or 0.3),
-                       top_p=float(t.get("top_p") or 0.9), bei_text=bei_text, abbrechen=lambda: tid in ABBRUCH)
+                       top_p=float(t.get("top_p") or 0.9), bei_text=bei_text, abbrechen=lambda: tid in ABBRUCH,
+                       bei_vorschau=vorschau)
     except flung.Abbruch:
         raise RuntimeError("cancelled") from None
     finally:

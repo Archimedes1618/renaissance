@@ -229,10 +229,12 @@ class Flung:
         return self.modell.render(self.tok, nachrichten)
 
     def antworte(self, nachrichten, schritte=64, max_tokens=2048, seed=None, temperature=0.3, top_p=0.9,
-                 bei_text=None, abbrechen=None):
+                 bei_text=None, abbrechen=None, bei_vorschau=None, vorschau_s=0.15):
         """nachrichten: [{"role": "system"|"user"|"assistant", "content": str}], die letzte vom user.
         bei_text(neu, bisher, n_tokens) nach jedem fertigen 128-Token-Block (Streaming); abbrechen() wird vor jedem
-        Entrausch-Schritt gefragt (True -> Abbruch). Liefert text, n_tokens, prompt_tokens, finish_reason, ..."""
+        Entrausch-Schritt gefragt (True -> Abbruch). bei_vorschau(text, schritt, schritte): Zwischenstand des Blocks,
+        der gerade entrauscht wird (Argmax je Schritt), hoechstens alle vorschau_s Sekunden.
+        Liefert text, n_tokens, prompt_tokens, finish_reason, ..."""
         gen = self.gen
         prompt = self.prompt_ids(nachrichten)
         budget = self.max_kontext - prompt.numel()
@@ -245,8 +247,10 @@ class Flung:
             return alle[:alle.index(self.ende_id)] if self.ende_id in alle else alle
 
         orig_sb, orig_ce = gen.sample_block, gen.clean_estimate
+        stand = {"schritt": 0, "zuletzt": 0.0}
 
         def sample_block(*a, **k):
+            stand["schritt"] = 0
             ids, n = orig_sb(*a, **k)
             bloecke.append(ids[0])
             if bei_text:
@@ -257,10 +261,16 @@ class Flung:
                     bisher[0] = text
             return ids, n
 
-        def clean_estimate(*a, **k):
+        def clean_estimate(model, logits, *a, **k):
             if abbrechen is not None and abbrechen():
                 raise Abbruch()
-            return orig_ce(*a, **k)
+            stand["schritt"] += 1
+            if bei_vorschau is not None and time.time() - stand["zuletzt"] >= vorschau_s:
+                ids = logits[0].argmax(dim=-1).tolist()
+                ids = ids[:ids.index(self.ende_id)] if self.ende_id in ids else ids
+                bei_vorschau(self.tok.decode(ids, skip_special_tokens=True), stand["schritt"], int(schritte))
+                stand["zuletzt"] = time.time()
+            return orig_ce(model, logits, *a, **k)
 
         gen.sample_block, gen.clean_estimate = sample_block, clean_estimate
         t0 = time.time()

@@ -393,6 +393,9 @@ API work unchanged (base URL `http://<host>:8888/v1`, API key = `api_key` from `
 - **Extra fields:** `steps` (64 by default; 32 is about 1.3x faster at the same GSM8K accuracy) or `stage`
   (`quality` = 64, `speed` = 32). The answer carries `renaissance` with steps, seed, tok/s and forwards per block.
 - **Streaming** sends one chunk per finished 128-token block, followed by `finish_reason` and `[DONE]`.
+- **Denoising preview** (Renaissance extension, used by the GUI's Chat tab): with `"preview": true` the stream also
+  carries chunks with an empty delta and `renaissance_preview` = `{text, step, total}`, the block that is being
+  denoised, about six times a second. OpenAI clients ignore the extra field.
 - **Running:** the model loads once into a pipeline process (about 45 s, 17.6 GB on the card) and stays there for
   further chats; a chat goes to the card that has it loaded. Images, video or avatar jobs on that card end the
   process (the next chat loads it again).

@@ -21,6 +21,10 @@ Always start it as a normal user, never as administrator.
   - **Running a job:** it goes to the server as a job. Progress shows the phase (prompt, model, denoising, decoding,
     video sections) and the elapsed time. Images appear in the tab, and videos play there with sound.
   - **Cancel** ends the running job.
+- **Chat:** FLUNG 8B, Black Forest Labs' language flow model, through the server's OpenAI-compatible endpoint.
+  Answers stream in blocks of 128 tokens. "Show denoising" shows the next block while FLUNG denoises it, step by
+  step. Stage Quality (64 steps) or Speed (32 steps), a token limit, an optional system prompt, Stop and New chat.
+  The first answer after a server start loads the model (about 45 s).
 - **Jobs:** all jobs with cancel, resume and remove. Jobs survive a server restart.
 - **LoRAs:** all LoRA ids from the configured folders, with search and "Copy id".
 - **Models:** the state of every model.
