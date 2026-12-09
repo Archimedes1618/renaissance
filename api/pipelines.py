@@ -116,6 +116,10 @@ ZUSTAND = {}  # model id -> resident state (dict)
 TEXT_CACHE = 32  # encoded prompts kept per model
 
 
+# Hadamard-Rotation vor der int8-Quantisierung (scripts\w8a8.py; Config "hadamard", der Worker setzt FT_HADAMARD)
+HADAMARD = os.environ.get("FT_HADAMARD", "1") == "1"
+
+
 def _satz(stufe):
     """Weight set of the transformer: fp16 (hd, hdfast), int8 (speed, superspeed) or both (quality)."""
     return "int8" if stufe in ("speed", "superspeed") else ("beide" if stufe == "quality" else "fp16")
@@ -232,7 +236,7 @@ def flux2_9b(t):
         frei()
         satz = _satz(stufe)
         if satz in ("int8", "beide"):
-            w8a8.einbauen(modell, danach_fp16=True)
+            w8a8.einbauen(modell, danach_fp16=True, had=HADAMARD)
         if satz == "int8":
             for mod in modell.modules():
                 if getattr(mod, "_w8_eingebaut", False):
@@ -282,7 +286,7 @@ def flux3_klein(t):
         modell = f3.laden(os.path.join(ordner, "model.safetensors"), device, torch.float32)
         satz = _satz(stufe)
         if satz in ("int8", "beide"):
-            w8a8.einbauen(modell, danach_fp16=True, praefixe=f3.BLOCK_PRAEFIXE)
+            w8a8.einbauen(modell, danach_fp16=True, praefixe=f3.BLOCK_PRAEFIXE, had=HADAMARD)
             if satz == "int8":
                 for m in modell.modules():
                     if getattr(m, "_w8_eingebaut", False):
@@ -405,7 +409,7 @@ def wan22(t):
         frei()
     fortschritt(0, schritte, "load")
     modell = wd.dit_laden(ordner, device, torch.float32)
-    w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
+    w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",), had=HADAMARD)
     frei()
     n16 = min(schritte - 1, max(1, round(schritte * anteil))) if anteil and schritte > 1 else 0
     flash_gfx906.waehle(flash)
@@ -486,7 +490,7 @@ def wan22_partner(t):
     device = karte(4.0)
     wd.GOLD = False
     modell = wd.dit_laden(ordner, device, torch.float32)
-    w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
+    w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",), had=HADAMARD)
     frei()
     flash_gfx906.waehle(flash)
     wd.FUSION = True

@@ -50,6 +50,7 @@ DIR = os.environ.get("FT_WAN_DIR", r"D:\models\wan22-ti2v-5b")
 PORT = int(os.environ.get("FT_WAN_PORT") or 0)  # 0: CFG auf einer Karte
 ROLLE = os.environ.get("FT_WAN_ROLLE", "")
 AUS = os.environ.get("FT_AUS") or os.path.join(API, "test_output", "wan")
+HAD = os.environ.get("FT_HADAMARD", "1") == "1"  # Hadamard-Rotation vor int8 (Standard wie im Server)
 NEG = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，"
        "残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，"
        "三条腿，背景人很多，倒着走")  # Wan sample_neg_prompt (shared_config.py)
@@ -135,7 +136,7 @@ def main():
     # 2. DiT
     t0 = time.time()
     modell = wd.dit_laden(DIR, device, torch.float32)
-    n8 = 0 if GOLD else w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
+    n8 = 0 if GOLD else w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",), had=HAD)
     torch.cuda.empty_cache()
     print(f"DiT geladen ({time.time() - t0:.1f} s): {n8} Schichten int8+fp16; belegt "
           f"{torch.cuda.memory_allocated(device) / 2**30:.1f} GB", flush=True)
@@ -283,7 +284,7 @@ def helfer_main():
     device = karte_einrichten()
     t0 = time.time()
     modell = wd.dit_laden(DIR, device, torch.float32)
-    n8 = 0 if GOLD else w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",))
+    n8 = 0 if GOLD else w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",), had=HAD)
     torch.cuda.empty_cache()
     print(f"Helfer: DiT geladen ({time.time() - t0:.1f} s, {n8} Schichten int8+fp16), warte auf 127.0.0.1:{PORT}",
           flush=True)

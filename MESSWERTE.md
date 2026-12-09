@@ -740,6 +740,26 @@ FLUX-Kernel aus, Rotation in PyTorch; „Server“ = fusionierte Kernel an (ohne
 Zum Vergleich (02.12.2026): SmoothQuant 27,9 dB, „8 Schritte fp16, dann W8A8“ 30,3 dB bei +26 % Zeit. Seit
 09.12.2026 Standard (Config `hadamard`); SmoothQuant entfällt dann.
 
+**Die anderen int8-Modelle** (gleicher Tag, Karte 0 ohne / Karte 1 mit Rotation, heutiger Code, Referenzen aus
+den Messungen vom 06./07.12.; `api\test_flux3.py`, `api\test_klein9b.py`, `api\test_wan.py`, `FT_HADAMARD=0/1`):
+
+| Modell, Bild | Stufe | ohne Rotation | mit Rotation | Entrauschen ohne → mit |
+|---|---|---|---|---|
+| FLUX 3 Klein, Fischer 1024 (zu Gold) | speed | 25,3 / 29,1 dB | **29,4 / 34,0 dB** | 25,1 → 25,5 s |
+| | superspeed | 25,5 / 28,7 dB | **30,7 / 36,0 dB** | 23,5 → 23,9 s |
+| FLUX 3 Klein, Zauberer 1024 (zu Gold) | speed | 28,7 / 38,8 dB | 28,5 / **40,9** dB | 25,2 → 25,6 s |
+| | superspeed | 27,4 / 38,2 dB | **29,1 / 41,1 dB** | 23,6 → 24,0 s |
+| FLUX.2 klein 9B, Zauberer 1024 (zu hd, Gold passt nicht) | speed | 24,9 / 30,6 dB | **34,7 / 46,1 dB** | 24,0 → 24,3 s |
+| | superspeed | 29,3 / 39,4 dB | **33,4 / 44,3 dB** | 22,9 → 23,2 s |
+| Wan 2.2 5B, Katzen 33 Frames 50 Schritte (zu Gold) | speed | 16,8 / 20,5 dB | 16,1 / 19,0 dB | 393 → 399 s |
+| | superspeed | 16,9 / 20,0 dB | 18,5 / 21,7 dB | 352 → 358 s |
+
+Beim Wan-Video läuft die Bewegung aller int8-Stufen nach 50 Schritten mit CFG 5 von Gold weg (Komposition gleich);
+der Pixelabstand misst dort vor allem diese Abweichung. Darum zusätzlich der Fehler je Schicht in einem Durchlauf
+(Gold-Latent verrauscht auf s = 0,9 / 0,5 / 0,15, int8 gegen fp16-GEMM auf derselben Aktivierung, Mittel über die
+30 Blöcke): **ohne Rotation 1,8–1,9 %, mit 0,89 %**. Am stärksten bei `cross_attn.q` (8,3–9,1 % → 1,3–1,5 %) und
+`ffn.2` (2,3 % → 1,0–1,2 %); `self_attn.o`/`cross_attn.o` unverändert (~1,1–1,4 %).
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).

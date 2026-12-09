@@ -13,6 +13,9 @@ Kernel (eine Zeile je Workgroup, wo eine Zeilenreduktion noetig ist):
 Dazu q/k/v als ein int8-GEMM (Gewichte einmal verkettet; die Einzelgewichte werden Sichten darauf) und die
 Cross-Attention-k/v gegen den Text einmal je Text-Tensor statt je Durchlauf.
 
+Rotierte int8-Gewichte (w8a8 _had, Hadamard je 128 Eingaenge): ln_ab und gelu_quant rotieren ihre Zeile vor der
+Quantisierung im Register (w8a8.FWHT128), die Ausgangs-GEMMs ueber w8a8.gemm_int8(..., had).
+
 Rundungspunkte wie im PyTorch-Weg (fp16 nach jeder Linear-Schicht, Rest fp32, ohne FMA); nicht bitgleich wegen
 anderer Summationsreihenfolge (Mittelwert/Varianz/RMS) und tanhf/rsqrtf.
 
@@ -42,6 +45,7 @@ typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 typedef float f4 __attribute__((ext_vector_type(4)));
 typedef int i4 __attribute__((ext_vector_type(4)));
 typedef long long i64;
+/*FWHT128*/
 
 __device__ inline unsigned int pack4(float a, float b, float c, float d, float inv) {
     int q0 = (int)__builtin_rintf(a * inv), q1 = (int)__builtin_rintf(b * inv);
@@ -89,7 +93,7 @@ __device__ inline float gelu_tanh(float x) {  /* wie PyTorch GeluCUDAKernelImpl 
 /* LayerNorm + y*A + B; C Vielfaches von 1024, hoechstens 12288. modus 0: int8 X8 + SX; 1: fp16 O */
 extern "C" __global__ __launch_bounds__(256)
 void ln_ab(const float* __restrict__ X, int C, float eps, const float* __restrict__ A, const float* __restrict__ B,
-           int modus, unsigned int* __restrict__ X8, float* __restrict__ SX, f16* __restrict__ O) {
+           int modus, unsigned int* __restrict__ X8, float* __restrict__ SX, f16* __restrict__ O, int had) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const float* x = X + row * C;
@@ -121,9 +125,10 @@ void ln_ab(const float* __restrict__ X, int C, float eps, const float* __restric
                 if (A) z = z * A[k + e];
                 if (B) z = z + B[k + e];
                 v[e] = z;
-                m = fmaxf(m, fabsf(z));
             }
             w[j].x = v[0]; w[j].y = v[1]; w[j].z = v[2]; w[j].w = v[3];
+            if (had) w[j] = fwht128(w[j]);  /* nj gleich fuer alle Threads: alle Lanes aktiv */
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(w[j].x), fabsf(w[j].y)), fmaxf(fabsf(w[j].z), fabsf(w[j].w))));
         }
     if (modus == 1) {
         #pragma unroll
@@ -219,7 +224,7 @@ void res_f16(const f16* __restrict__ Y, const float* __restrict__ G, int M, i64 
 /* Zeile: fp16(Y32 * SX * SW + B) -> GELU -> fp16 -> int8 X8 + SXo; K Vielfaches von 1024, hoechstens 16384 */
 extern "C" __global__ __launch_bounds__(256)
 void gelu_quant(const int* __restrict__ Y32, const float* __restrict__ SX, const float* __restrict__ SW,
-                const float* __restrict__ B, int K, unsigned int* __restrict__ X8, float* __restrict__ SXo) {
+                const float* __restrict__ B, int K, unsigned int* __restrict__ X8, float* __restrict__ SXo, int had) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const int nj = K / 1024;
@@ -237,9 +242,10 @@ void gelu_quant(const int* __restrict__ Y32, const float* __restrict__ SX, const
             for (int e = 0; e < 4; ++e) {
                 a[e] += B[k + e];
                 a[e] = (float)(f16)gelu_tanh((float)(f16)a[e]);
-                m = fmaxf(m, fabsf(a[e]));
             }
             w[j].x = a[0]; w[j].y = a[1]; w[j].z = a[2]; w[j].w = a[3];
+            if (had) w[j] = fwht128(w[j]);
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(w[j].x), fabsf(w[j].y)), fmaxf(fabsf(w[j].z), fabsf(w[j].w))));
         }
     m = blockmax(m, red);
     const float inv = m > 0.0f ? 127.0f / m : 0.0f;
@@ -249,7 +255,7 @@ void gelu_quant(const int* __restrict__ Y32, const float* __restrict__ SX, const
         if (j < nj) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
     if (threadIdx.x == 0) SXo[row] = m / 127.0f;
 }
-"""
+""".replace("/*FWHT128*/", w8a8.FWHT128)
 
 _lock = threading.Lock()
 _k = {}
@@ -284,18 +290,18 @@ def _lancia(nome, bloecke, args):
         raise RuntimeError(f"{nome}: rc={rc}")
 
 
-def ln_ab(x2, eps, a, b, int8):
-    """x2 [N, C] fp32 dicht -> int8 (x8, sx) oder fp16 [N, C]."""
+def ln_ab(x2, eps, a, b, int8, had=False):
+    """x2 [N, C] fp32 dicht -> int8 (x8, sx) oder fp16 [N, C]. had: int8-Zeile vorher Hadamard-rotiert."""
     n, C = x2.shape
     if int8:
         x8 = torch.empty(n, C, device=x2.device, dtype=torch.int8)
         sx = torch.empty(n, device=x2.device, dtype=torch.float32)
         _lancia("ln_ab", n, [_p(x2), ctypes.c_int(C), ctypes.c_float(eps), _p(a), _p(b), ctypes.c_int(0), _p(x8),
-                             _p(sx), vp(0)])
+                             _p(sx), vp(0), ctypes.c_int(1 if had else 0)])
         return x8, sx
     o = torch.empty(n, C, device=x2.device, dtype=torch.float16)
     _lancia("ln_ab", n, [_p(x2), ctypes.c_int(C), ctypes.c_float(eps), _p(a), _p(b), ctypes.c_int(1), vp(0), vp(0),
-                         _p(o)])
+                         _p(o), ctypes.c_int(0)])
     return o
 
 
@@ -322,11 +328,12 @@ def res_f16(x2, y, gate):
                                                    _p(x2)])
 
 
-def gelu_quant(y32, sx, sw, bias):
+def gelu_quant(y32, sx, sw, bias, had=False):
     n, K = y32.shape
     x8 = torch.empty(n, K, device=y32.device, dtype=torch.int8)
     sxo = torch.empty(n, device=y32.device, dtype=torch.float32)
-    _lancia("gelu_quant", n, [_p(y32), _p(sx), _p(sw), _p(bias), ctypes.c_int(K), _p(x8), _p(sxo)])
+    _lancia("gelu_quant", n, [_p(y32), _p(sx), _p(sw), _p(bias), ctypes.c_int(K), _p(x8), _p(sxo),
+                              ctypes.c_int(1 if had else 0)])
     return x8, sxo
 
 
@@ -341,7 +348,7 @@ def _dequant(y32, sx, sw, bias):
 
 def _int8(m):
     """(w8, sw, bias fp32), wenn die Linear-Schicht jetzt in int8 rechnen wuerde (w8a8.AKTIV, ohne SmoothQuant)."""
-    if not (w8a8.AKTIV and hasattr(m, "_w8") and not (w8a8.GLATT and hasattr(m, "_w8s"))
+    if not (w8a8.AKTIV and hasattr(m, "_w8") and not w8a8._glatt(m)
             and not (m._forward_hooks or m._forward_pre_hooks)):
         return None
     if not hasattr(m, "_bias32"):
@@ -403,10 +410,14 @@ def block(blk, x, e, cos, sin, ctx):
         ev.append(1 + ev[1])  # ev[6] = a1, ev[7] = a4, wie (1 + e[1]) im PyTorch-Weg, fp32
         ev.append(1 + ev[4])
     eps = blk.eps
-    i8 = _int8(sa.q) is not None and _int8(sa.k) is not None and _int8(sa.v) is not None
+    i8 = (_int8(sa.q) is not None and _int8(sa.k) is not None and _int8(sa.v) is not None
+          and getattr(sa.q, "_had", False) == getattr(sa.k, "_had", False) == getattr(sa.v, "_had", False))
 
-    def ln_mod(ka, kb, int8):
-        r = [ln_ab(x2[r0:r1], eps, ev[ka], ev[kb], int8) for r0, r1, ev in teile]
+    def had(m):
+        return getattr(m, "_had", False)
+
+    def ln_mod(ka, kb, int8, rot=False):
+        r = [ln_ab(x2[r0:r1], eps, ev[ka], ev[kb], int8, rot) for r0, r1, ev in teile]
         if len(r) == 1:
             return r[0]
         if int8:
@@ -416,7 +427,7 @@ def block(blk, x, e, cos, sin, ctx):
     # Self-Attention
     if i8:
         w8, sw, b = _qkv8(sa)
-        h8, hs = ln_mod(6, 0, True)
+        h8, hs = ln_mod(6, 0, True, had(sa.q))
         qkv = _dequant(w8a8.gemm_i8(h8, w8), hs, sw, b)  # [L, 3C] fp16
         q, k, v = qkv[:, :C], qkv[:, C:2 * C], qkv[:, 2 * C:]
     else:
@@ -436,7 +447,7 @@ def block(blk, x, e, cos, sin, ctx):
         blk.norm3._b32 = blk.norm3.bias.detach().float().contiguous()
     lq = _int8(ca.q)
     if lq is not None:
-        h8, hs = ln_ab(x2, blk.norm3.eps, blk.norm3._w32, blk.norm3._b32, True)
+        h8, hs = ln_ab(x2, blk.norm3.eps, blk.norm3._w32, blk.norm3._b32, True, had(ca.q))
         q = _dequant(w8a8.gemm_i8(h8, lq[0]), hs, lq[1], lq[2])
     else:
         q = _linear(ca.q, ln_ab(x2, blk.norm3.eps, blk.norm3._w32, blk.norm3._b32, False))
@@ -449,8 +460,8 @@ def block(blk, x, e, cos, sin, ctx):
     f0, f2 = blk.ffn[0], blk.ffn[2]
     l0, l2 = _int8(f0), _int8(f2)
     if l0 is not None and l2 is not None and f0.out_features % 1024 == 0 and f0.out_features <= 16384:
-        h8, hs = ln_mod(7, 3, True)
-        g8, gs = gelu_quant(w8a8.gemm_i8(h8, l0[0]), hs, l0[1], l0[2])
+        h8, hs = ln_mod(7, 3, True, had(f0))
+        g8, gs = gelu_quant(w8a8.gemm_i8(h8, l0[0]), hs, l0[1], l0[2], had(f2))
         y32 = w8a8.gemm_i8(g8, l2[0])
         for r0, r1, ev in teile:
             res_i8(x2[r0:r1], y32[r0:r1], gs[r0:r1], l2[1], l2[2], ev[5])
@@ -466,7 +477,7 @@ def _ausgang(m, eingang, x2, gate):
     l8 = _int8(m)
     if l8 is not None:
         e2 = eingang if eingang.is_contiguous() else eingang.contiguous()
-        y32, sx = w8a8.gemm_int8(e2, l8[0])
+        y32, sx = w8a8.gemm_int8(e2, l8[0], getattr(m, "_had", False))
         res_i8(x2, y32, sx, l8[1], l8[2], gate)
     else:
         res_f16(x2, _linear(m, eingang), gate)

@@ -190,7 +190,7 @@ def fp16_sicher(modell: Flux3Klein) -> int:
             x2 = x.reshape(-1, x.shape[-1])
             if w8a8.AKTIV and hasattr(mod, "_w8"):
                 y32, sx = w8a8.gemm_int8(x2.contiguous() if x2.dtype in (torch.float16, torch.float32)
-                                         else x2.float().contiguous(), mod._w8)
+                                         else x2.float().contiguous(), mod._w8, getattr(mod, "_had", False))
                 y = y32.float() * sx[:, None] * mod._sw[None, :]
             else:
                 y = gemm_f16_f32(x2.to(torch.float16).contiguous(), mod.weight.to(torch.float16))

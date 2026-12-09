@@ -32,6 +32,7 @@ import test_referenz as tr  # noqa: E402  (importiert worker, w8a8, vae_schnell,
 from test_referenz import worker, w8a8, vae_schnell, flash_gfx906, flux2_utils  # noqa: E402
 
 AUS = os.environ.get("FT_AUS") or os.path.join(API, "test_output", "klein9b")
+HAD = os.environ.get("FT_HADAMARD", "1") == "1"  # Hadamard-Rotation vor int8 (Standard wie im Server)
 
 
 def main():
@@ -100,7 +101,7 @@ def main():
     assert set(stufen) <= erlaubt, f"Stufen {stufen} passen nicht zum Gewichtssatz {satz}"
     n8 = 0
     if satz in ("int8", "beide"):
-        n8 = w8a8.einbauen(modell, danach_fp16=True)
+        n8 = w8a8.einbauen(modell, danach_fp16=True, had=HAD)
     if satz == "int8":  # der int8-Weg liest nur _w8/_sw; ein Zugriff auf weight faellt mit leerem Tensor sofort auf
         for name, mod in modell.named_modules():
             if getattr(mod, "_w8_eingebaut", False):

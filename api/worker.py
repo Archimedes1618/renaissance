@@ -134,6 +134,7 @@ def ln_mod_setzen(an):
 
 
 LN_MOD_AN = os.environ.get("FT_LN_MOD", "1") == "1"  # Config-Stand; je Auftrag aus fuer STUFEN_EXAKT
+HADAMARD_AN = True  # Config "hadamard": int8-Gewichte und -Aktivierungen Hadamard-rotiert (scripts\w8a8.py)
 ln_mod_setzen(LN_MOD_AN)
 
 
@@ -403,6 +404,9 @@ def main():
     srv = Server(a.server, os.environ["FT_API_INTERNAL_TOKEN"], a.wid)
     praezision = cfg.get("precision", "mixed")
     global QUALITY_FP16_ANTEIL, LORA_HOOK, QK_ROPE_AN, LN_MOD_AN
+    global HADAMARD_AN
+    HADAMARD_AN = bool(cfg.get("hadamard", True))
+    os.environ["FT_HADAMARD"] = "1" if HADAMARD_AN else "0"  # fuer die Pipeline-Prozesse (api\pipelines.py)
     QUALITY_FP16_ANTEIL = float(cfg.get("quality_fp16_share", QUALITY_FP16_ANTEIL))
     LORA_HOOK = cfg.get("lora_hook", LORA_HOOK)
     if LORA_HOOK not in ("merge", "neu", "alt"):
@@ -469,7 +473,7 @@ def main():
             if cfg.get("w8a8", True):
                 # Hadamard-Rotation (seit 09.12.2026 Standard, Config "hadamard"): int8-Gewichte je 128 Eingaenge
                 # rotiert, Aktivierungen im Quant-Kernel ebenso (scripts\w8a8.py) - speed/superspeed +3,8/+4,6 dB zu Gold
-                had = bool(cfg.get("hadamard", True))
+                had = HADAMARD_AN
                 n_w8 = w8a8.einbauen(modell_v, danach_fp16=True, had=had)
                 n_had = sum(1 for m in modell_v.modules() if getattr(m, "_had", False))
                 log(f"W8A8 (Turbo voll) vorbereitet: {n_w8} Linear-Schichten int8, davon {n_had} Hadamard-rotiert, "

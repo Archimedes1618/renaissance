@@ -31,6 +31,7 @@ import flux3_klein as f3  # noqa: E402
 
 DIR3 = os.environ.get("FT_F3_DIR", r"D:\models\flux3-klein")
 AUS = os.environ.get("FT_AUS") or os.path.join(API, "test_output", "flux3")
+HAD = os.environ.get("FT_HADAMARD", "1") == "1"  # Hadamard-Rotation vor int8 (Standard wie im Server)
 MOTIVE = {
     "zauberer": tr.VORLAGE.format(tr.FIGUREN["zauberer"]),
     "fischer": ("Portrait photo of an elderly fisherman with a deeply weathered face and a grey stubble beard, wearing "
@@ -99,7 +100,7 @@ def main():
     params = [(n, p.numel()) for n, p in modell.named_parameters() if p.ndim == 2]
     n8 = 0
     if satz in ("int8", "beide"):
-        n8 = w8a8.einbauen(modell, danach_fp16=True, praefixe=f3.BLOCK_PRAEFIXE)
+        n8 = w8a8.einbauen(modell, danach_fp16=True, praefixe=f3.BLOCK_PRAEFIXE, had=HAD)
     elif satz == "fp16":
         for name, m in modell.named_modules():
             if isinstance(m, torch.nn.Linear) and name.startswith(f3.BLOCK_PRAEFIXE):
