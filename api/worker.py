@@ -287,7 +287,7 @@ class LoraSchalter:
     def _gewichte_setzen(self, deltas):
         """Merge: fuer alle Module in deltas und alle bisher gemergten die Originale aus der DiT-Datei laden
         (bf16 -> fp32 wie beim Laden), deltas [(A, B, faktor, bereich)] in fp32 addieren, dann fp16-Gewicht und
-        int8-Satz neu (w8a8.quant_gewicht aus fp32, wie w8a8.einbauen). Ohne deltas: bitgleich zum Ladezustand."""
+        int8-Satz neu (w8a8.quant_gewicht aus fp32, wie w8a8.einbauen; rotierte Schichten rotiert). Ohne deltas: bitgleich zum Ladezustand."""
         from safetensors import safe_open
 
         if not self.dit_pfad:
@@ -312,7 +312,7 @@ class LoraSchalter:
                         w32[bereich[0]: bereich[1]] += d
                     del d
                 if getattr(m, "_w8_eingebaut", False) and hasattr(m, "_w8"):
-                    m._w8, m._sw = w8a8.quant_gewicht(w32)
+                    m._w8, m._sw = w8a8.quant_gewicht(w8a8.had_rot(w32) if getattr(m, "_had", False) else w32)
                 m.weight.data.copy_(w32.to(m.weight.dtype))
                 del w32
         if w8a8.GLATT_SCHICHTEN:  # SmoothQuant-Satz stammt aus den alten Gewichten: freigeben, bei Bedarf neu
@@ -467,8 +467,13 @@ def main():
             # in fp16 ablegen. Unter autocast fp16 ist das pixelgleich (geprueft 29.11.2026) und spart ~7,7 GB.
             t1 = time.time()
             if cfg.get("w8a8", True):
-                n_w8 = w8a8.einbauen(modell_v, danach_fp16=True)
-                log(f"W8A8 (Turbo voll) vorbereitet: {n_w8} Linear-Schichten int8, Gewichte fp16 ({time.time() - t1:.1f} s)")
+                # Hadamard-Rotation (seit 09.12.2026 Standard, Config "hadamard"): int8-Gewichte je 128 Eingaenge
+                # rotiert, Aktivierungen im Quant-Kernel ebenso (scripts\w8a8.py) - speed/superspeed +3,8/+4,6 dB zu Gold
+                had = bool(cfg.get("hadamard", True))
+                n_w8 = w8a8.einbauen(modell_v, danach_fp16=True, had=had)
+                n_had = sum(1 for m in modell_v.modules() if getattr(m, "_had", False))
+                log(f"W8A8 (Turbo voll) vorbereitet: {n_w8} Linear-Schichten int8, davon {n_had} Hadamard-rotiert, "
+                    f"Gewichte fp16 ({time.time() - t1:.1f} s)")
                 # SmoothQuant-Satz fuer speed/superspeed (+3,4 GB) nur bei Bedarf: erzeuge() legt ihn beim ersten
                 # solchen Auftrag an (~1 s, pixelgleich) und gibt ihn bei anderen Auftraegen und vor grossen
                 # VAE-Decodes wieder frei. Hier nur die Kalibrierdatei pruefen.
@@ -478,6 +483,9 @@ def main():
                 kal = cfg.get("smoothquant", False)  # seit 05.12.2026 Standard aus (MESSWERTE.md 4.7)
                 if kal is True:
                     kal = SMOOTHQUANT_STANDARD
+                if kal and n_had:
+                    log("SmoothQuant entfaellt: die Hadamard-Rotation ersetzt die Glaettung (Config hadamard false fuer SmoothQuant)")
+                    kal = None
                 if not kal:
                     log("SmoothQuant aus (Standard): speed = v7 + W8A8, superspeed = v7 voll")
                 else:

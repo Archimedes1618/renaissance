@@ -717,6 +717,29 @@ Quelle: `api\test_ref_cache.py` (Durchlauf), `api\test_referenz.py` (`FT_SAETZE=
 `FT_AUS=test_output\ref_cache`), `api\test_ref_cache_auswerten.py`; Ergebnisse in `api\test_output\ref_cache\`
 (`pruefung.txt`, `ergebnis.txt`, `figuren_*.png`).
 
+### 4.12 Hadamard-Rotation vor der int8-Quantisierung (09.12.2026)
+
+y = xWᵀ = (xH)(WH)ᵀ mit H = blockdiag(H₁₂₈/√128): int8-Gewichte je 128 Eingänge beim Laden rotiert (aus fp32, auch
+beim LoRA-Merge), Aktivierungen vor der Quantisierung je Token rotiert. Prinzip QuaRot/SpinQuant; die Rotation
+verteilt Ausreißer-Kanäle über 128 Werte. Umsetzung: Walsh-Hadamard über 32 Lanes × 4 Werte (`w8a8.FWHT128`) im
+Quant-Kernel `w8_quant_*`, in `ln_mod` und in `swiglu_quant`; rocBLAS-GEMM unverändert. Kernelprüfung: int8-Werte
+gleich der PyTorch-Rotation bis auf Rundungsgrenzen (≤ 1 Stufe, 0,001 %); Fehler gegen fp32 mit Ausreißer-Kanal
+4,7 % → 1,3 % (ln_mod), 5,7 % → 1,5 % (swiglu).
+
+`api	est_w8a8_varianten.py`, FLUX.2 klein base 4B, Lauf-Sheets (Zauberer/Ritter/Frosch) 1024 px, 20 Schritte,
+LoRA-Endstand gemergt, PSNR zu fp32-Gold (voll / grob 64×64), Mittel der drei Figuren. „unfus.“ = fusionierte
+FLUX-Kernel aus, Rotation in PyTorch; „Server“ = fusionierte Kernel an (ohne Rotation Karte 0, mit Karte 1):
+
+| Stufe | ohne Rotation | mit Rotation | Entrauschen ohne → mit |
+|---|---|---|---|
+| speed, unfus. | 25,1 / 32,6 dB | 28,9 / 38,1 dB | 54,3 → 58,1 s (+7 %) |
+| superspeed, unfus. | 24,9 / 32,5 dB | 29,5 / 39,0 dB | 50,8 → 54,2 s (+7 %) |
+| **speed, Server** | 25,7 / 34,2 dB | **28,9 / 38,3 dB** | 53,3 → 54,2 s (+1,7 %) |
+| **superspeed, Server** | 24,8 / 32,5 dB | **29,1 / 38,3 dB** | 49,8 → 50,5 s (+1,4 %) |
+
+Zum Vergleich (02.12.2026): SmoothQuant 27,9 dB, „8 Schritte fp16, dann W8A8“ 30,3 dB bei +26 % Zeit. Seit
+09.12.2026 Standard (Config `hadamard`); SmoothQuant entfällt dann.
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).

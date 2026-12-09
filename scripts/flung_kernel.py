@@ -468,7 +468,7 @@ def block_fusioniert(blk, mod, x, c, pe, attn_mask=None, past_kv=None, return_kv
         v = torch.cat([past_kv[1], v], dim=2)
     o = mod._sdpa(q, k, v, attn_mask).reshape(n, C)
     o = o if o.is_contiguous() else o.contiguous()
-    y32, sx = w8a8.gemm_int8(w8a8.had_rot(o) if had else o.half(), proj_l._w8)
+    y32, sx = w8a8.gemm_int8(o.half(), proj_l._w8, had)
     wan_fusion._init()
     wan_fusion.res_i8(x2, y32, sx, proj_l._sw, None, g1)
     h8, hs = ln_mod_i8(x2, mod.LN_EPS, a2, b2, had)

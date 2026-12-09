@@ -39,6 +39,26 @@ GLATT = False  # SmoothQuant-Satz verwenden (nur wo glaetten_laden ihn angelegt 
 GLATT_SCHICHTEN = 0  # Anzahl Schichten mit SmoothQuant-Satz (letzter Aufruf von glaetten_laden)
 ALPHA = 0.5
 
+# Walsh-Hadamard-Transformation ueber 128 Werte (normiert, Sylvester, natuerliche Reihenfolge wie had_rot) fuer
+# Kernel, deren Threads je 4 aufeinanderfolgende Werte halten: 32 Lanes = ein 128er-Block (Lane = threadIdx.x & 31).
+# Alle 32 Lanes einer Gruppe muessen aktiv sein. Braucht typedef f4 (float x4). Auch in ln_mod.py und gate_res.py.
+FWHT128 = r"""
+__device__ inline f4 fwht128(f4 v) {
+    const int lane = threadIdx.x & 31;
+    const float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+    v.x = a0 + a2; v.z = a0 - a2; v.y = a1 + a3; v.w = a1 - a3;
+    #pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const bool oben = (lane & m) != 0;
+        const float px = __shfl_xor(v.x, m, 64), py = __shfl_xor(v.y, m, 64);
+        const float pz = __shfl_xor(v.z, m, 64), pw = __shfl_xor(v.w, m, 64);
+        v.x = oben ? px - v.x : v.x + px; v.y = oben ? py - v.y : v.y + py;
+        v.z = oben ? pz - v.z : v.z + pz; v.w = oben ? pw - v.w : v.w + pw;
+    }
+    return v * 0.08838834764831845f;
+}
+"""
+
 QUELLE = r"""
 typedef _Float16 f16;
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
@@ -65,30 +85,46 @@ __device__ inline float blockmax(float m, float* red) {
     return m;
 }
 
-/* eine Zeile je Workgroup (256 Threads): X[row, 0..K) -> X8 (K/4 dword), SX[row] */
-#define QUANT(NAME, T, LADE)                                                                                   \
-extern "C" __global__ __launch_bounds__(256)                                                                  \
-void NAME(const T* __restrict__ X, int K, i64 ldx, unsigned int* __restrict__ X8, float* __restrict__ SX) {   \
-    __shared__ float red[4];                                                                                  \
-    const i64 row = blockIdx.x;                                                                               \
-    const T* x = X + row * ldx;                                                                               \
-    float m = 0.0f;                                                                                           \
-    for (int k = 4 * threadIdx.x; k < K; k += 1024) { f4 v = LADE(x + k);                                    \
-        m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)))); }                  \
-    m = blockmax(m, red);                                                                                     \
-    const float inv = m > 0.0f ? 127.0f / m : 0.0f;                                                           \
-    unsigned int* d = X8 + row * (K / 4);                                                                     \
-    for (int k = 4 * threadIdx.x; k < K; k += 1024) { f4 v = LADE(x + k); d[k / 4] = pack4(v.x, v.y, v.z, v.w, inv); } \
-    if (threadIdx.x == 0) SX[row] = m / 127.0f;                                                               \
-}
 __device__ inline f4 lade32(const float* p) { return *(const f4*)p; }
 __device__ inline f4 lade16(const f16* p) {
     const unsigned int* u = (const unsigned int*)p;
     const h2 a = __builtin_bit_cast(h2, u[0]), b = __builtin_bit_cast(h2, u[1]);
     f4 r = {(float)a.x, (float)a.y, (float)b.x, (float)b.y}; return r;
 }
-QUANT(w8_quant_f32, float, lade32)
-QUANT(w8_quant_f16, f16, lade16)
+__device__ inline f4 lade(const float* p) { return lade32(p); }
+__device__ inline f4 lade(const f16* p) { return lade16(p); }
+/*FWHT128*/
+/* eine Zeile je Workgroup (256 Threads): X[row, 0..K) -> X8 (K/4 dword), SX[row]. had: jede 128er-Gruppe vor der
+   Quantisierung Hadamard-rotiert (K Vielfaches von 128; ohne had genuegt K Vielfaches von 4). */
+template <typename T>
+__device__ inline void quant_zeile(const T* __restrict__ X, int K, i64 ldx, unsigned int* __restrict__ X8,
+                                   float* __restrict__ SX, int had) {
+    __shared__ float red[4];
+    const i64 row = blockIdx.x;
+    const T* x = X + row * ldx;
+    const f4 null = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int k = k0 + 4 * threadIdx.x;
+        f4 v = k < K ? lade(x + k) : null;
+        if (had) v = fwht128(v);
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    m = blockmax(m, red);
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    unsigned int* d = X8 + row * (K / 4);
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int k = k0 + 4 * threadIdx.x;
+        f4 v = k < K ? lade(x + k) : null;
+        if (had) v = fwht128(v);
+        if (k < K) d[k / 4] = pack4(v.x, v.y, v.z, v.w, inv);
+    }
+    if (threadIdx.x == 0) SX[row] = m / 127.0f;
+}
+extern "C" __global__ __launch_bounds__(256)
+void w8_quant_f32(const float* X, int K, i64 ldx, unsigned int* X8, float* SX, int had) { quant_zeile(X, K, ldx, X8, SX, had); }
+extern "C" __global__ __launch_bounds__(256)
+void w8_quant_f16(const f16* X, int K, i64 ldx, unsigned int* X8, float* SX, int had) { quant_zeile(X, K, ldx, X8, SX, had); }
 
 /* Y[i] = Y32[i] * SX[row] * SW[col] (+ B[col]) als fp16, 4 Elemente je Thread; M (Spalten) Vielfaches von 4 */
 extern "C" __global__ __launch_bounds__(256)
@@ -107,7 +143,7 @@ void w8_dequant(const int* __restrict__ Y32, const float* __restrict__ SX, const
     unsigned int* y = (unsigned int*)(Y + i);
     y[0] = __builtin_bit_cast(unsigned int, lo); y[1] = __builtin_bit_cast(unsigned int, hi);
 }
-"""
+""".replace("/*FWHT128*/", FWHT128)
 
 ROCBLAS = os.path.join(os.environ.get("HIP_PATH") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                                   "hip57", "Program Files 64", "AMD", "ROCm", "5.7"),
@@ -150,14 +186,18 @@ def _lancia(nome, bloecke, args):
         raise RuntimeError(f"{nome}: rc={rc}")
 
 
-def quant_akt(x2d):
-    """x2d [N, K] fp32/fp16, Zeilen dicht -> (int8 [N, K], Skalen [N] fp32)."""
+def quant_akt(x2d, had=False):
+    """x2d [N, K] fp32/fp16, Zeilen dicht -> (int8 [N, K], Skalen [N] fp32). had: vorher je 128 Werte
+    Hadamard-rotiert (wie had_rot, im selben Kernel; K Vielfaches von 128)."""
+    if had and x2d.shape[1] % HAD_N:
+        raise ValueError(f"quant_akt: Hadamard braucht K Vielfaches von {HAD_N} (K={x2d.shape[1]})")
+    _init()
     n, k = x2d.shape
     x8 = torch.empty(n, k, device=x2d.device, dtype=torch.int8)
     sx = torch.empty(n, device=x2d.device, dtype=torch.float32)
     nome = "w8_quant_f32" if x2d.dtype == torch.float32 else "w8_quant_f16"
     _lancia(nome, n, [vp(x2d.data_ptr()), ctypes.c_int(k), ctypes.c_longlong(x2d.stride(0)), vp(x8.data_ptr()),
-                      vp(sx.data_ptr())])
+                      vp(sx.data_ptr()), ctypes.c_int(1 if had else 0)])
     return x8, sx
 
 
@@ -201,6 +241,11 @@ def hadamard_einbauen(modell, praefixe):
     return n
 
 
+def _glatt(modul):
+    """SmoothQuant-Satz verwenden? Nicht bei rotierten Schichten (die Rotation ersetzt die Glaettung)."""
+    return GLATT and hasattr(modul, "_w8s") and not getattr(modul, "_had", False)
+
+
 def quant_gewicht(w):
     """w [out, in] -> (int8 [out, in], Skalen [out] fp32), je Ausgangskanal."""
     wf = w.detach().float()
@@ -209,11 +254,11 @@ def quant_gewicht(w):
     return w8, sw.contiguous()
 
 
-def gemm_int8(x2d, w8):
+def gemm_int8(x2d, w8, had=False):
     """(y32 [N, out] int32 = (int8 x2d) @ w8^T, Skalen sx [N]) - Quantisierung und GEMM ohne Rueckskalierung
     (fuer fusionierte Epiloge, scripts\\gate_res.py)."""
     _init()
-    x8, sx = quant_akt(x2d)
+    x8, sx = quant_akt(x2d, had)
     return gemm_i8(x8, w8), sx
 
 
@@ -238,33 +283,34 @@ def int8_gewichte(modul, k):
     """(w8, sw), wenn die Schicht jetzt in int8 rechnen wuerde, ohne SmoothQuant-Satz und ohne Bias; sonst None."""
     if not (AKTIV and hasattr(modul, "_w8") and modul.bias is None and not torch.is_grad_enabled()
             and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.float16
-            and k % 4 == 0 and modul.out_features % 4 == 0 and not (GLATT and hasattr(modul, "_w8s"))):
+            and k % 4 == 0 and modul.out_features % 4 == 0 and not _glatt(modul)):
         return None
     return modul._w8, modul._sw
 
 
 def int8_eingang(modul, x):
-    """Wie _neues_forward: (x2d, w8, sw), wenn die Schicht jetzt in int8 rechnen wuerde (nur ohne Bias), sonst None."""
+    """Wie _neues_forward: (x2d, w8, sw, had), wenn die Schicht jetzt in int8 rechnen wuerde (nur ohne Bias), sonst
+    None. had: x2d vor der Quantisierung rotieren (gemm_int8(..., had))."""
     if not (AKTIV and hasattr(modul, "_w8") and modul.bias is None and x.is_cuda and not torch.is_grad_enabled()
             and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.float16
             and x.shape[-1] % 4 == 0 and modul.out_features % 4 == 0):
         return None
     x2d = x.reshape(-1, x.shape[-1])
-    if GLATT and hasattr(modul, "_w8s"):
-        return (x2d.float() / modul._glatt[None, :]).contiguous(), modul._w8s, modul._sws
+    if _glatt(modul):
+        return (x2d.float() / modul._glatt[None, :]).contiguous(), modul._w8s, modul._sws, False
     if x2d.dtype not in (torch.float32, torch.float16):
         x2d = x2d.float()
     if x2d.stride(-1) != 1 or x2d.stride(0) % 4 or x2d.data_ptr() % 16:
         x2d = x2d.contiguous()
-    return x2d, modul._w8, modul._sw
+    return x2d, modul._w8, modul._sw, getattr(modul, "_had", False)
 
 
-def linear_int8(x2d, w8, sw, bias=None):
-    """y [N, out] fp16 = (int8 x2d) @ w8^T, zurueckskaliert."""
+def linear_int8(x2d, w8, sw, bias=None, had=False):
+    """y [N, out] fp16 = (int8 x2d) @ w8^T, zurueckskaliert (had: x2d vor der Quantisierung rotiert, w8 rotiert)."""
     _init()
     n, k = x2d.shape
     out = w8.shape[0]
-    x8, sx = quant_akt(x2d)
+    x8, sx = quant_akt(x2d, had)
     y32 = torch.empty(n, out, device=x2d.device, dtype=torch.int32)
     rb, h = _k["rb"], _k["handle"]
     assert rb.rocblas_set_stream(h, vp(torch.cuda.current_stream().cuda_stream)) == 0
@@ -303,17 +349,16 @@ def _neues_forward(modul):
             if not hasattr(modul, "_w8"):
                 modul._w8, modul._sw = quant_gewicht(modul.weight)
             x2d = x.reshape(-1, x.shape[-1])
-            if GLATT and hasattr(modul, "_w8s"):
+            if _glatt(modul):
                 # wie api\test_w8a8_varianten.py (Variante "smooth"): X in fp32 durch s, dann int8
                 xs = (x2d.float() / modul._glatt[None, :]).contiguous()
                 return linear_int8(xs, modul._w8s, modul._sws, modul.bias).reshape(*x.shape[:-1], modul.out_features)
             if x2d.dtype not in (torch.float32, torch.float16):
                 x2d = x2d.float()
-            if getattr(modul, "_had", False):  # Gewichte sind rotiert: Aktivierung ebenso (hadamard_einbauen)
-                x2d = had_rot(x2d).contiguous()
             if x2d.stride(-1) != 1 or x2d.stride(0) % 4 or x2d.data_ptr() % 16:
                 x2d = x2d.contiguous()
-            y = linear_int8(x2d, modul._w8, modul._sw, modul.bias)
+            # rotierte Gewichte (einbauen had / hadamard_einbauen): Aktivierung im Quant-Kernel ebenso
+            y = linear_int8(x2d, modul._w8, modul._sw, modul.bias, getattr(modul, "_had", False))
             return y.reshape(*x.shape[:-1], modul.out_features)
         return orig(x)
 
@@ -334,10 +379,12 @@ def gewichte_fp16(modell):
     return n
 
 
-def einbauen(modell, vorab_quantisieren=True, danach_fp16=False, praefixe=("double_blocks.", "single_blocks.")):
+def einbauen(modell, vorab_quantisieren=True, danach_fp16=False, praefixe=("double_blocks.", "single_blocks."),
+             had=False):
     """Alle nn.Linear der Doppel- und Einzelbloecke umstellbar machen (Schicht fuer Schicht quantisieren und, mit
     danach_fp16, gleich auf fp16 umstellen - so bleibt die Speicherspitze klein). Liefert die Anzahl der Schichten.
-    praefixe: Modulnamen der Bloecke (FLUX 3 Klein, scripts\\flux3_klein.py: zusaetzlich die Modus-Stapel)."""
+    praefixe: Modulnamen der Bloecke (FLUX 3 Klein, scripts\\flux3_klein.py: zusaetzlich die Modus-Stapel).
+    had: int8-Gewichte der Schichten mit in_features % 128 == 0 Hadamard-rotiert (aus den fp32-Gewichten, _had)."""
     n = 0
     for name, m in modell.named_modules():
         if isinstance(m, torch.nn.Linear) and name.startswith(tuple(praefixe)):
@@ -346,7 +393,11 @@ def einbauen(modell, vorab_quantisieren=True, danach_fp16=False, praefixe=("doub
                 m._w8_eingebaut = True
                 if vorab_quantisieren:
                     with torch.no_grad():
-                        m._w8, m._sw = quant_gewicht(m.weight)
+                        if had and m.in_features % HAD_N == 0:
+                            m._w8, m._sw = quant_gewicht(had_rot(m.weight.detach().float()))
+                            m._had = True
+                        else:
+                            m._w8, m._sw = quant_gewicht(m.weight)
                 if danach_fp16 and m.weight.dtype == torch.float32:
                     m.weight.data = m.weight.data.half()
                 n += 1
@@ -363,7 +414,7 @@ def glaetten_laden(modell, pfad, alpha=None):
     n = 0
     with torch.no_grad():
         for name, m in modell.named_modules():
-            if not getattr(m, "_w8_eingebaut", False) or name not in kal:
+            if not getattr(m, "_w8_eingebaut", False) or getattr(m, "_had", False) or name not in kal:
                 continue
             ax = kal[name]["amax"].to(m.weight.device).float().clamp(min=1e-5)
             if ax.shape[0] != m.in_features:

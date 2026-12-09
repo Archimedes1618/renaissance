@@ -51,6 +51,13 @@ VARIANTEN = {  # Name -> (turbo, Modus, fp16-Schritte am Anfang)
     "had": ("w8a8", "had", 0),
     "voll_u": ("voll", None, 0),
     "had_voll": ("voll", "had", 0),
+    # wie im Server (fusionierte FLUX-Kernel an): ohne und mit eingebauter Rotation (w8a8.einbauen had=True,
+    # Rotation in den Quant-Kerneln). Die fus_had*-Varianten nur in einem eigenen Lauf (FT_NUR), da einbauen fuer
+    # den ganzen Lauf gilt.
+    "fus_w8a8": ("w8a8", None, 0),
+    "fus_voll": ("voll", None, 0),
+    "fus_had": ("w8a8", None, 0),
+    "fus_had_voll": ("voll", None, 0),
 }
 ALPHA = 0.5
 SCHUTZ_ANTEIL = 0.10  # Anteil der Schichten (nach int8-Fehler), die fp16 bleiben
@@ -182,7 +189,11 @@ def main():
     modell = flux2_utils.load_flow_model(device, info, mc["dit"], "torch", False, device, torch.float32)
     modell.to(device).eval().requires_grad_(False)
     if not GOLD:
-        w8a8.einbauen(modell, danach_fp16=True)
+        had = [v.startswith("fus_had") for _, v, _ in liste]
+        if any(had) and not all(had):
+            raise SystemExit("fus_had*-Varianten nur ohne andere Varianten im selben Lauf (FT_NUR)")
+        print(f"Hadamard-Rotation eingebaut: {all(had) and bool(had)}", flush=True)
+        w8a8.einbauen(modell, danach_fp16=True, had=all(had) and bool(had))
         for name, m in modell.named_modules():
             if getattr(m, "_w8_eingebaut", False):
                 SCHICHTEN[name] = m

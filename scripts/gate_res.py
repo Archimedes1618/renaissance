@@ -34,6 +34,7 @@ typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 typedef float f4 __attribute__((ext_vector_type(4)));
 typedef int i4 __attribute__((ext_vector_type(4)));
 typedef long long i64;
+/*FWHT128*/
 
 /* X[i] += G[col] * fp16(Y32[i] * SX[row] * SW[col]), 4 Elemente je Thread; M (Spalten) Vielfaches von 4 */
 extern "C" __global__ __launch_bounds__(256)
@@ -91,7 +92,7 @@ __device__ inline float blockmax(float m, float* red) {
    K = CA + F, Vielfaches von 1024, hoechstens 12288 (12 Vierergruppen je Thread im Register). */
 extern "C" __global__ __launch_bounds__(256)
 void swiglu_quant(const f16* __restrict__ A, i64 lda, int CA, const f16* __restrict__ M, i64 ldm, int F,
-                  unsigned int* __restrict__ X8, float* __restrict__ SX) {
+                  unsigned int* __restrict__ X8, float* __restrict__ SX, int had) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const int K = CA + F, nj = K / 1024;
@@ -104,6 +105,7 @@ void swiglu_quant(const f16* __restrict__ A, i64 lda, int CA, const f16* __restr
             f4 v;
             if (k < CA) v = lade16(A + row * lda + k);
             else { const int c = k - CA; v = swiglu4(lade16(M + row * ldm + c), lade16(M + row * ldm + F + c)); }
+            if (had) v = fwht128(v);  /* rotierte Gewichte (w8a8 _had); nj gleich fuer alle Threads */
             w[j] = v;
             m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
@@ -152,7 +154,7 @@ void gate_res(const f16* __restrict__ Y, const f16* __restrict__ G, int M, i64 t
     x.x = x.x + p0; x.y = x.y + p1; x.z = x.z + p2; x.w = x.w + p3;
     *(f4*)(X + i) = x;
 }
-"""
+""".replace("/*FWHT128*/", w8a8.FWHT128)
 
 _lock = threading.Lock()
 _k = {}
@@ -195,8 +197,8 @@ def anwenden(x, gate, linear, eingang):
     total = x2.numel()
     roh = w8a8.int8_eingang(linear, eingang)
     if roh is not None:
-        x2d, w8, sw = roh
-        y32, sx = w8a8.gemm_int8(x2d, w8)
+        x2d, w8, sw, had = roh
+        y32, sx = w8a8.gemm_int8(x2d, w8, had)
         _lancia("dequant_gate_res", total, [vp(y32.data_ptr()), vp(sx.data_ptr()), vp(sw.data_ptr()), vp(g.data_ptr()),
                                             ctypes.c_int(C), ctypes.c_longlong(total), vp(x2.data_ptr())])
         return x
@@ -235,7 +237,7 @@ def anwenden_swiglu(x, gate, linear, attn, mlp):
         w8, sw = wg
         x8 = torch.empty(n, K, device=x.device, dtype=torch.int8)
         sx = torch.empty(n, device=x.device, dtype=torch.float32)
-        args = pa + [vp(x8.data_ptr()), vp(sx.data_ptr())]
+        args = pa + [vp(x8.data_ptr()), vp(sx.data_ptr()), ctypes.c_int(1 if getattr(linear, "_had", False) else 0)]
         a = (vp * len(args))(*[ctypes.cast(ctypes.byref(v), vp) for v in args])
         rc = _k["hip"].hipModuleLaunchKernel(_k["swiglu_quant"], n, 1, 1, 256, 1, 1, 0,
                                              vp(torch.cuda.current_stream().cuda_stream), a, None)

@@ -7,7 +7,8 @@ fuenf Durchgaenge ueber N x 3072 Werte mit fp32-Zwischentensoren.
 
 Hier eine Zeile je Workgroup, die Zeile bleibt im Register: Mittelwert und Varianz (zwei Durchgaenge, fp32),
 (x - mean) * rstd, z = fp16(1 + scale) * y + shift (fp32, ohne FMA), dann wie w8_quant_f32 nach int8 (speed/superspeed)
-oder nach fp16 (hd). Nicht bitgleich zu PyTorch: PyTorch bildet Mittelwert und Varianz per Welford in anderer
+oder nach fp16 (hd). Bei rotierten int8-Gewichten (w8a8 _had) jede 128er-Gruppe vor der Quantisierung
+Hadamard-rotiert (w8a8.FWHT128, im Register). Nicht bitgleich zu PyTorch: PyTorch bildet Mittelwert und Varianz per Welford in anderer
 Reihenfolge (rstd weicht in der letzten Stelle ab).
 
     import ln_mod
@@ -33,6 +34,7 @@ typedef _Float16 f16;
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 typedef float f4 __attribute__((ext_vector_type(4)));
 typedef long long i64;
+/*FWHT128*/
 
 __device__ inline unsigned int pack4(float a, float b, float c, float d, float inv) {
     int q0 = (int)__builtin_rintf(a * inv), q1 = (int)__builtin_rintf(b * inv);
@@ -65,7 +67,7 @@ __device__ inline float blockmax(float m, float* red) {
    modus 0: int8 X8 (C/4 dword) + SX wie w8_quant_f32; modus 1: fp16 O. */
 extern "C" __global__ __launch_bounds__(256)
 void ln_mod(const float* __restrict__ X, int C, float eps, const f16* __restrict__ S, const f16* __restrict__ H,
-            int modus, unsigned int* __restrict__ X8, float* __restrict__ SX, f16* __restrict__ O) {
+            int modus, unsigned int* __restrict__ X8, float* __restrict__ SX, f16* __restrict__ O, int had) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const float* x = X + row * C;
@@ -97,9 +99,10 @@ void ln_mod(const float* __restrict__ X, int C, float eps, const f16* __restrict
                 const float sc = (float)(f16)(1.0f + (float)S[k + e]);
                 const float z = sc * y;
                 v[e] = z + (float)H[k + e];
-                m = fmaxf(m, fabsf(v[e]));
             }
             w[j].x = v[0]; w[j].y = v[1]; w[j].z = v[2]; w[j].w = v[3];
+            if (had) w[j] = fwht128(w[j]);  /* nj gleich fuer alle Threads: alle Lanes aktiv */
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(w[j].x), fabsf(w[j].y)), fmaxf(fabsf(w[j].z), fabsf(w[j].w))));
         }
     if (modus == 1) {
         #pragma unroll
@@ -120,7 +123,7 @@ void ln_mod(const float* __restrict__ X, int C, float eps, const f16* __restrict
         if (j < nj) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
     if (threadIdx.x == 0) SX[row] = m / 127.0f;
 }
-"""
+""".replace("/*FWHT128*/", w8a8.FWHT128)
 
 _lock = threading.Lock()
 _k = {}
@@ -151,7 +154,9 @@ def anwenden(x, scale, shift, linear, eps):
     _init()
     n = x.numel() // C
     wg = None if (linear._forward_hooks or linear._forward_pre_hooks) else w8a8.int8_gewichte(linear, C)
+    had = 0
     if wg is not None:
+        had = 1 if getattr(linear, "_had", False) else 0
         x8 = torch.empty(n, C, device=x.device, dtype=torch.int8)
         sx = torch.empty(n, device=x.device, dtype=torch.float32)
         o = None
@@ -161,7 +166,7 @@ def anwenden(x, scale, shift, linear, eps):
         modus = 1
     args = [vp(x.data_ptr()), ctypes.c_int(C), ctypes.c_float(eps), vp(s.data_ptr()), vp(h.data_ptr()),
             ctypes.c_int(modus), vp(x8.data_ptr() if o is None else 0), vp(sx.data_ptr() if o is None else 0),
-            vp(o.data_ptr() if o is not None else 0)]
+            vp(o.data_ptr() if o is not None else 0), ctypes.c_int(had)]
     a = (vp * len(args))(*[ctypes.cast(ctypes.byref(v), vp) for v in args])
     rc = _k["hip"].hipModuleLaunchKernel(_k["f"], n, 1, 1, 256, 1, 1, 0,
                                          vp(torch.cuda.current_stream().cuda_stream), a, None)
