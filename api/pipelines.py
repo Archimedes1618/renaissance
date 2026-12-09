@@ -41,11 +41,20 @@ STUFEN_INT8 = {"quality", "speed", "superspeed"}
 
 _AKTUELL = {}  # task id of the job running now (service mode tags every event with it)
 
+# The worker talks to this process through pipes in UTF-8. Without this, Windows uses the ANSI code page (cp1252) for
+# piped stdin/stdout: umlauts in prompts arrive garbled and characters like "°" in FLUNG's answers broke the worker's
+# reader (09.12.2026). Events are additionally pure ASCII (json ensure_ascii).
+for _strom in (sys.stdin, sys.stdout):
+    try:
+        _strom.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 
 def melde(**kw):
     if _AKTUELL.get("id"):
         kw.setdefault("task_id", _AKTUELL["id"])
-    print(json.dumps(kw, ensure_ascii=False, default=str), flush=True)
+    print(json.dumps(kw, ensure_ascii=True, default=str), flush=True)
 
 
 def fortschritt(step, total, phase):

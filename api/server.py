@@ -717,6 +717,7 @@ def _worker_env(gpu):
     # DPP-Reduktion) ist 1,53x schneller als La Ruotas Standard bei gleichem Fehler gegen fp32 (scripts\flash_gfx906.py,
     # 29.11.2026). Nur fuer den Server; das Training nutzt weiter "alt". Zurueck mit "flash_avanti128": "alt".
     env["FT_FLASH_AVANTI128"] = str(CFG.get("flash_avanti128", "v6"))
+    env["PYTHONIOENCODING"] = "utf-8"  # pipes between worker and pipeline processes in UTF-8, not the ANSI code page
     env["FT_DIT_ALTERNATIVEN"] = json.dumps({v: p for v, p in flux2_modelle().items()
                                              if v != CFG["model"]["model_version"]})
     if CFG["precision"] == "mixed":
@@ -1659,8 +1660,11 @@ async def v1_chat(req: Request):
         p, c = int(meta.get("prompt_tokens") or 0), int(meta.get("n_tokens") or 0)
         return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
-    def renaissance(meta):
-        return {k: meta.get(k) for k in ("steps", "seed", "tok_s", "nfe_per_block", "seconds") if k in meta}
+    def renaissance(meta, mit_text=False):
+        r = {k: meta.get(k) for k in ("steps", "seed", "tok_s", "nfe_per_block", "seconds") if k in meta}
+        if mit_text:
+            r["text"] = meta.get("text", "")  # complete answer, for clients that want to check the streamed text
+        return r
 
     if stream:
         mit_nutzung = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -1688,7 +1692,7 @@ async def v1_chat(req: Request):
                                                               "total": ev.get("total")})
                     elif ev["typ"] == "fertig":
                         m = ev["meta"]
-                        yield stueck({}, m.get("finish_reason", "stop"), renaissance=renaissance(m))
+                        yield stueck({}, m.get("finish_reason", "stop"), renaissance=renaissance(m, True))
                         if mit_nutzung:
                             yield "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk",
                                                          "created": erstellt, "model": mid, "choices": [],

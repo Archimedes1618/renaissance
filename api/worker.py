@@ -667,7 +667,8 @@ def _pipeline_starten(mid):
     cmd = ([zluda, "--"] if os.environ.get("FT_ZLUDA") and os.path.exists(zluda) else []) + \
           [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipelines.py"), "--dienst"]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
-                            encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                            encoding="utf-8", errors="replace",  # a stray byte must never kill the reader
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     zeilen = queue.Queue()
 
     def lesen():
@@ -768,7 +769,7 @@ def _pipeline_lauf(auftrag, srv, partner):
     tid = auftrag["task_id"]
     proc, zeilen = PP["proc"], PP["zeilen"]
     try:
-        proc.stdin.write(json.dumps(auftrag, ensure_ascii=False) + "\n")
+        proc.stdin.write(json.dumps(auftrag, ensure_ascii=True) + "\n")  # ASCII: independent of code pages
         proc.stdin.flush()
     except OSError as e:
         PP.clear()

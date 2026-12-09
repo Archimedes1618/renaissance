@@ -289,6 +289,9 @@ class ChatSeite(QtWidgets.QWidget):
 
     def _fertig(self, e):
         self._ende()
+        voll = (e.get("renaissance") or {}).get("text")
+        if voll and e.get("finish_reason") != "stopped":
+            self.nachrichten[-1]["content"] = voll  # the server's complete answer wins over the streamed pieces
         if not self.nachrichten[-1]["content"]:
             self.nachrichten[-1]["content"] = "*(stopped)*" if e.get("finish_reason") == "stopped" else "*(no answer)*"
         self._zeichnen()

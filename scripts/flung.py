@@ -255,7 +255,8 @@ class Flung:
             bloecke.append(ids[0])
             if bei_text:
                 ids_a = antwort_ids()
-                text = self.tok.decode(ids_a, skip_special_tokens=True)
+                # a character split across two blocks decodes as U+FFFD until the next block: hold it back
+                text = self.tok.decode(ids_a, skip_special_tokens=True).rstrip("\ufffd")
                 if text.startswith(bisher[0]) and len(text) > len(bisher[0]):
                     bei_text(text[len(bisher[0]):], text, len(ids_a))
                     bisher[0] = text
@@ -281,9 +282,10 @@ class Flung:
         finally:
             gen.sample_block, gen.clean_estimate = orig_sb, orig_ce
         dauer = time.time() - t0
-        text = self.tok.decode(r["reply_ids"], skip_special_tokens=True).strip()
-        if bei_text and len(text) > len(bisher[0]) and text.startswith(bisher[0]):
-            bei_text(text[len(bisher[0]):], text, r["n_tokens"])  # Rest, falls das letzte Stueck abwich
+        roh = self.tok.decode(r["reply_ids"], skip_special_tokens=True)
+        if bei_text and len(roh) > len(bisher[0]) and roh.startswith(bisher[0]):
+            bei_text(roh[len(bisher[0]):], roh, r["n_tokens"])  # rest (held-back characters, last block)
+        text = roh.strip()
         return {"text": text, "n_tokens": r["n_tokens"], "prompt_tokens": int(prompt.numel()),
                 "finish_reason": "stop" if self.ende_id in r["ids"] else "length",
                 "nfe_per_block": r["nfe_per_block"], "seconds": round(dauer, 2),
