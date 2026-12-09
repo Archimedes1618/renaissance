@@ -35,7 +35,11 @@ quality 18–21 GB (beide Sätze; 2048 px nicht gemessen).
 448,5 s. Das ergibt **2,55 / 2,65 / 2,58×**, weil der alte VAE bei 1536/2048 px in Kacheln dekodiert
 (14,7 / 33,0 s statt 2,5 / 6,7 s).
 
-Bilder: `docs\results\flux3_2048_stufen.jpg` (2048 px; von links Gold, Ausgangsstand, hd, speed, superspeed).
+Mit Hadamard-Rotation (09.12.2026, nur 1024 px nachgemessen): quality 33,8 / 45,0 dB, speed 28,5 / 40,9 dB,
+superspeed 29,1 / 41,1 dB zu Gold (ganz / grob; ohne Rotation 28,6 / 39,3, 28,7 / 38,8, 27,4 / 38,2).
+
+Bilder: `docs\results\flux3_2048_stufen.jpg` (2048 px; von links Gold, Ausgangsstand, hd, speed, superspeed;
+Stand 07.12., ohne Rotation).
 Alle Stufen liefern ein stimmiges Sheet. speed und superspeed weichen in der Rückansicht (unterste Reihe) sichtbar
 in Kopf- und Bartform ab, bleiben aber sauber.
 
@@ -48,12 +52,18 @@ in Kopf- und Bartform ab, bleiben aber sauber.
 | Ausgangsstand | 59,2 s | 1,00× | 11,3 | 33,5 / 35,2 dB |
 | hd | 51,6 s | 1,15× | 12,9 | 33,6 / 35,4 dB |
 | hdfast | 48,9 s | 1,21× | 13,7 | 33,6 / 35,3 dB |
-| quality | 34,1 s | 1,74× | 19,6 | 30,1 / 32,6 dB |
-| speed | 25,2 s | 2,35× | 26,5 | 25,3 / 29,1 dB |
-| superspeed | 23,7 s | 2,50× | 28,2 | 25,5 / 28,7 dB |
+| quality | 34,2 s | 1,73× | 19,5 | **32,3 / 34,1 dB** (ohne Rotation 30,1 / 32,6) |
+| speed | 25,5 s | 2,32× | 26,2 | **29,4 / 34,0 dB** (ohne Rotation 25,3 / 29,1) |
+| superspeed | 23,9 s | 2,48× | 27,9 | **30,7 / 36,0 dB** (ohne Rotation 25,5 / 28,7) |
+
+quality, speed und superspeed seit 09.12.2026 mit Hadamard-Rotation vor der int8-Quantisierung (`MESSWERTE.md` 4.12,
+Config `hadamard`); Zeiten und PSNR dieser drei Zeilen aus dem Lauf vom 09.12. (ohne Rotation am selben Tag
+nachgerechnet: PSNR exakt wie am 07.12.). Die Rotation kostet ~1–2 % Zeit; superspeed rückt damit auf 3 dB an den
+fp16-Ausgangsstand heran.
 
 Beim Foto liegt schon der fp16-Ausgangsstand nur bei 33,5 dB zu Gold (feine Texturen in Haut, Strick, Hafen).
-Bild: `docs\results\flux3_fischer_stufen.jpg`. Mit bloßem Auge sind die Stufen kaum zu unterscheiden; speed und
+Bild: `docs\results\flux3_fischer_stufen.jpg` (von links Gold, Ausgangsstand, hd, quality, speed,
+superspeed; int8-Stufen mit Rotation). Mit bloßem Auge sind die Stufen kaum zu unterscheiden; speed und
 superspeed verschieben Falten und Hintergrunddetails leicht.
 
 ## Einordnung

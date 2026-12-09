@@ -17,7 +17,7 @@ PANELE = [  # Datei-Stufe, Titel, Zeile 2
     ("gold", "Gold (full fp32)", "99.7 s  ·  reference"),
     ("alt", "Baseline", "59.2 s"),
     ("hd", "hd", "51.6 s  ·  1.15× faster"),
-    ("superspeed", "superspeed", "23.7 s  ·  2.5× faster"),
+    ("superspeed", "superspeed", "23.9 s  ·  2.5× faster"),  # mit Hadamard-Rotation (09.12.2026; vorher 23,7 s)
 ]
 B = 640          # Kantenlaenge je Bild
 RAND = 12        # Abstand zwischen den Bildern

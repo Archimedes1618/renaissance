@@ -745,9 +745,11 @@ den Messungen vom 06./07.12.; `api\test_flux3.py`, `api\test_klein9b.py`, `api\t
 
 | Modell, Bild | Stufe | ohne Rotation | mit Rotation | Entrauschen ohne → mit |
 |---|---|---|---|---|
-| FLUX 3 Klein, Fischer 1024 (zu Gold) | speed | 25,3 / 29,1 dB | **29,4 / 34,0 dB** | 25,1 → 25,5 s |
+| FLUX 3 Klein, Fischer 1024 (zu Gold) | quality | 30,1 / 32,6 dB | **32,3 / 34,1 dB** | 33,7 → 34,2 s |
+| | speed | 25,3 / 29,1 dB | **29,4 / 34,0 dB** | 25,1 → 25,5 s |
 | | superspeed | 25,5 / 28,7 dB | **30,7 / 36,0 dB** | 23,5 → 23,9 s |
-| FLUX 3 Klein, Zauberer 1024 (zu Gold) | speed | 28,7 / 38,8 dB | 28,5 / **40,9** dB | 25,2 → 25,6 s |
+| FLUX 3 Klein, Zauberer 1024 (zu Gold) | quality | 28,6 / 39,3 dB | **33,8 / 45,0 dB** | 33,9 → 34,3 s |
+| | speed | 28,7 / 38,8 dB | 28,5 / **40,9** dB | 25,2 → 25,6 s |
 | | superspeed | 27,4 / 38,2 dB | **29,1 / 41,1 dB** | 23,6 → 24,0 s |
 | FLUX.2 klein 9B, Zauberer 1024 (zu hd, Gold passt nicht) | speed | 24,9 / 30,6 dB | **34,7 / 46,1 dB** | 24,0 → 24,3 s |
 | | superspeed | 29,3 / 39,4 dB | **33,4 / 44,3 dB** | 22,9 → 23,2 s |
