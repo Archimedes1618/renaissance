@@ -87,6 +87,8 @@ hair. The reports show side-by-side comparisons.
   and unconditional pass in parallel), bit-identical to the one-card result. LongCat uses context parallelism
   (Ulysses, from the original code) with the exchange routed through pinned host memory, because ZLUDA has no NCCL
   and direct card-to-card copies are unreliable here: 1.83× per step on two cards.
+- **FLUNG 8B chat** (Black Forest Labs' language flow model) through an OpenAI-compatible endpoint
+  (`/v1/chat/completions`, streaming): about 5.8x faster than fp16 on one MI60 at the same GSM8K accuracy.
 - **GUI and HTTP API server** for all models: images, videos and talking avatars from one Create tab, a job queue
   over both cards, and a Models tab that downloads every model from Hugging Face. When something is missing, the
   GUI says what: a licence not accepted, no login, a full disk. The FLUX.2 endpoints are compatible with the Unsloth

@@ -379,6 +379,36 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 - **Command line, without the server:**
   `venv-zluda\Scripts\python.exe api\modelle.py status` and `... download <model>`.
 
+### Chat: FLUNG 8B, OpenAI-compatible (since 09.12.2026)
+
+FLUNG 8B by Black Forest Labs is a language flow model: it writes 128 tokens at a time by denoising instead of one
+token at a time. It runs through an OpenAI-compatible endpoint, so chat front ends and scripts that speak the OpenAI
+API work unchanged (base URL `http://<host>:8888/v1`, API key = `api_key` from `config.json`).
+
+| Method | Path | Note |
+|---|---|---|
+| GET | `/v1/models` | the chat models and whether they are downloaded |
+| POST | `/v1/chat/completions` | `messages`, `stream`, `max_tokens` (or `max_completion_tokens`), `temperature` (0.3), `top_p` (0.9), `seed`, `stream_options.include_usage` |
+
+- **Extra fields:** `steps` (64 by default; 32 is about 1.3x faster at the same GSM8K accuracy) or `stage`
+  (`quality` = 64, `speed` = 32). The answer carries `renaissance` with steps, seed, tok/s and forwards per block.
+- **Streaming** sends one chunk per finished 128-token block, followed by `finish_reason` and `[DONE]`.
+- **Running:** the model loads once into a pipeline process (about 45 s, 17.6 GB on the card) and stays there for
+  further chats; a chat goes to the card that has it loaded. Images, video or avatar jobs on that card end the
+  process (the next chat loads it again).
+- **Cancelling:** closing the connection stops the answer at the next finished block; the model stays loaded.
+- **Privacy:** chat requests are kept in memory only, they are not written to `state.json`.
+- **Speed on one MI60** (GSM8K-200, `scripts\flung_bench.py`): fp16 88.0 % at 9.9 tok/s, this path 90.0 % at
+  57.5 tok/s, with 32 steps 88.0 % at 73 tok/s. Free-form text needs more denoising steps per block and runs slower
+  (about 25-30 tok/s) than short factual answers.
+- FLUNG 8B is licensed CC BY-NC 4.0 (non-commercial). Download it in the GUI (Models tab, "Chat").
+
+```powershell
+$key = (Get-Content api\config.json -Raw | ConvertFrom-Json).api_key
+$body = '{"model":"flung-8b","messages":[{"role":"user","content":"What is 17 * 23?"}]}'
+Invoke-RestMethod http://127.0.0.1:8888/v1/chat/completions -Method Post -Headers @{Authorization="Bearer $key"} -ContentType application/json -Body $body
+```
+
 ## Beispiele
 
 PowerShell:

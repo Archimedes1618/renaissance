@@ -27,7 +27,7 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -224,7 +224,10 @@ class Zustand:
         log.info("Zustand geladen: %d Auftraege, %d Jobs, %d Bilder", len(self.tasks), len(self.jobs), len(self.bilder))
 
     def speichere(self):
-        d = {"tasks": self.tasks, "jobs": self.jobs, "bilder": self.bilder, "reihenfolge": self.reihenfolge}
+        # chat requests (kind "text", /v1/chat/completions) live only in memory: no prompts in state.json
+        tasks = {k: v for k, v in self.tasks.items() if v["params"].get("kind") != "text"}
+        d = {"tasks": tasks, "jobs": self.jobs, "bilder": self.bilder,
+             "reihenfolge": [t for t in self.reihenfolge if t in tasks]}
         tmp = STATE_PFAD + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False)
@@ -330,6 +333,8 @@ def baue_media_tasks(body, job_id, mid):
     """Jobs for the models of api\\pipelines.py (FLUX.2 klein 9B, FLUX 3, Wan 2.2, LongCat avatar): one task per seed."""
     kat = modelle.MODELLE[mid]
     art = kat["aufgabe"]
+    if art == "text":
+        raise HTTPException(400, f"{kat['name']} is a chat model: use POST /v1/chat/completions")
     if not modelle.bereit(mid, CFG):
         raise HTTPException(409, f"Model '{kat['name']}' is not downloaded yet. Download it in the GUI (Models tab) "
                                  f"or with POST /api/catalog/{mid}/download.")
@@ -894,8 +899,13 @@ def _partner_fuer(wid):
     return None
 
 
-def _waehle_task(cache, dit=None, aktiv=None):
+def _waehle_task(cache, dit=None, aktiv=None, wid=None):
     queued = [Z.tasks[t] for t in Z.reihenfolge if Z.tasks[t]["status"] == "queued"]
+    # chat (kind "text"): leave it to a worker that has the model loaded already (FLUNG takes ~45 s to load and
+    # 17.6 GB of the card); only a worker that has it, or any worker if none has it, takes the request
+    geladen_bei = {w.get("dit") for x, w in WORKER.items() if x != wid and w.get("state") in ("ready", "busy")}
+    queued = [t for t in queued if t["params"].get("kind") != "text" or t["params"].get("model") == dit
+              or t["params"].get("model") not in geladen_bei]
     gross_laeuft = any(t["status"] == "running" and t["params"].get("kind") for t in Z.tasks.values())
     if gross_laeuft:  # models of api\pipelines.py load through the 32 GB of RAM: one at a time
         queued = [t for t in queued if not t["params"].get("kind")]
@@ -920,7 +930,7 @@ async def i_next(req: Request):
     d = await req.json()
     wid = d["wid"]
     w = WORKER.setdefault(wid, {"restarts": []})
-    w.update(last_seen=time.time(), state="ready", task=None)
+    w.update(last_seen=time.time(), state="ready", task=None, dit=d.get("dit"))
     ende = time.time() + 25
     while True:
         async with SPERRE:
@@ -942,7 +952,8 @@ async def i_next(req: Request):
                     t = Z.tasks[LEIHE["task"]]
             elif not LEIHE:
                 aktiv = d.get("lora_aktiv")
-                t = _waehle_task(set(d.get("lora_cache", [])), d.get("dit"), set(aktiv) if aktiv is not None else None)
+                t = _waehle_task(set(d.get("lora_cache", [])), d.get("dit"), set(aktiv) if aktiv is not None else None,
+                                 wid)
                 if t and t["params"].get("cards") == 2:
                     partner = _partner_fuer(wid)
                     if partner is None:
@@ -1009,6 +1020,21 @@ async def i_progress(req: Request):
     return {"cancel": t.get("cancel_requested", False) or t["status"] == "cancelled"}
 
 
+@app.post("/internal/partial")
+async def i_partial(req: Request):
+    """Streaming text of a chat answer (one finished 128-token block of FLUNG)."""
+    d = await req.json()
+    t = Z.tasks.get(d["task_id"])
+    WORKER.get(d["wid"], {})["last_seen"] = time.time()
+    if not t:
+        return {"cancel": True}
+    t["progress"] = {"step": d.get("tokens") or 0, "total": t["params"].get("max_tokens", 0), "phase": "text"}
+    c = CHAT.get(t["task_id"])
+    if c:
+        c["queue"].put_nowait({"typ": "text", "text": d.get("text", "")})
+    return {"cancel": t.get("cancel_requested", False) or t["status"] == "cancelled"}
+
+
 @app.post("/internal/done")
 async def i_done(req: Request):
     d = await req.json()
@@ -1016,6 +1042,9 @@ async def i_done(req: Request):
         t = Z.tasks.get(d["task_id"])
         w = WORKER.get(d["wid"], {})
         w.update(task=None, last_seen=time.time())
+        if t and t["params"].get("kind") == "text":
+            _chat_ende(t, {"typ": "fertig", "meta": d.get("meta", {})})
+            t = None
         if t:
             bid = t.pop("pending_image")
             pfad = t.pop("pending_path")
@@ -1037,6 +1066,9 @@ async def i_failed(req: Request):
     async with SPERRE:
         t = Z.tasks.get(d["task_id"])
         WORKER.get(d["wid"], {}).update(task=None, last_seen=time.time())
+        if t and t["params"].get("kind") == "text":
+            _chat_ende(t, {"typ": "fehler", "message": d.get("error"), "cancelled": bool(d.get("cancelled"))})
+            t = None
         if t:
             t.pop("pending_image", None)
             t.pop("pending_path", None)
@@ -1492,6 +1524,198 @@ async def job_entfernen(job_id: str):
         Z.reihenfolge = [t for t in Z.reihenfolge if t in Z.tasks]
         Z.speichere()
     return {"deleted": job_id, "note": "the images are kept"}
+
+
+# --------------------------------------------------------------------------------------------- Chat (OpenAI-kompatibel)
+CHAT = {}  # task id -> {"queue": asyncio.Queue}; events: text, fertig, fehler
+TEXT_ALIAS = {"flung": "flung-8b", "flung-8b": "flung-8b", "black-forest-labs/flung-8b": "flung-8b"}
+TEXT_STUFEN = {"quality": 64, "hd": 64, "speed": 32, "fast": 32}
+
+
+def _chat_ende(t, ereignis):
+    """Chat task finished (done/failed): hand the result to the waiting request and forget the task (under SPERRE)."""
+    c = CHAT.get(t["task_id"])
+    if c:
+        c["queue"].put_nowait(ereignis)
+    Z.tasks.pop(t["task_id"], None)
+    if t["task_id"] in Z.reihenfolge:
+        Z.reihenfolge.remove(t["task_id"])
+
+
+def _text_inhalt(inhalt):
+    """OpenAI content: string or list of parts ({"type": "text", "text": ...}); images are not supported."""
+    if isinstance(inhalt, str):
+        return inhalt
+    if isinstance(inhalt, list):
+        teile = []
+        for teil in inhalt:
+            if isinstance(teil, dict) and teil.get("type") in ("text", "input_text"):
+                teile.append(str(teil.get("text", "")))
+            elif isinstance(teil, str):
+                teile.append(teil)
+            else:
+                raise HTTPException(400, "only text content is supported")
+        return "\n".join(teile)
+    if inhalt is None:
+        return ""
+    raise HTTPException(400, "message content must be a string or a list of text parts")
+
+
+def _openai_fehler(status, text, art="invalid_request_error"):
+    return JSONResponse({"error": {"message": text, "type": art, "code": status}}, status_code=status)
+
+
+@app.get("/v1/models")
+async def v1_modelle():
+    daten = [{"id": mid, "object": "model", "created": 0, "owned_by": "black-forest-labs",
+              "ready": modelle.bereit(mid, CFG)}
+             for mid, m in modelle.MODELLE.items() if m["aufgabe"] == "text"]
+    return {"object": "list", "data": daten}
+
+
+@app.post("/v1/chat/completions")
+async def v1_chat(req: Request):
+    """OpenAI-compatible chat (FLUNG 8B). Extra fields: "steps" (64 default, 32 faster) or "stage"
+    ("quality" = 64, "speed" = 32). Streaming sends one chunk per finished 128-token block."""
+    try:
+        body = await req.json()
+    except ValueError:
+        return _openai_fehler(400, "JSON body expected")
+    mid = TEXT_ALIAS.get(str(body.get("model") or "flung-8b").strip().lower())
+    if mid is None:
+        return _openai_fehler(404, f"model {body.get('model')!r} not found; available: flung-8b", "not_found_error")
+    if not modelle.bereit(mid, CFG):
+        return _openai_fehler(409, "FLUNG 8B is not downloaded yet. Download it in the GUI (Models tab) or with "
+                                   "POST /api/catalog/flung-8b/download.")
+    try:
+        nachrichten = []
+        for m in body.get("messages") or []:
+            rolle = m.get("role")
+            if rolle == "developer":
+                rolle = "system"
+            if rolle not in ("system", "user", "assistant"):
+                raise HTTPException(400, f"unsupported role {m.get('role')!r}")
+            nachrichten.append({"role": rolle, "content": _text_inhalt(m.get("content"))})
+    except HTTPException as e:
+        return _openai_fehler(e.status_code, e.detail)
+    if not nachrichten or nachrichten[-1]["role"] != "user":
+        return _openai_fehler(400, "messages must end with a user message")
+
+    def zahl(name, typ, standard, lo, hi):
+        wert = body.get(name)
+        if wert in (None, ""):
+            return standard
+        wert = typ(wert)
+        if not lo <= wert <= hi:
+            raise ValueError(f"{name} must be between {lo} and {hi}")
+        return wert
+
+    try:
+        stufe = str(body.get("stage") or "").strip().lower()
+        schritte = zahl("steps", int, TEXT_STUFEN.get(stufe, 64), 2, 128)
+        max_tokens = zahl("max_completion_tokens", int, None, 1, 16384) or zahl("max_tokens", int, 2048, 1, 16384)
+        temperatur = zahl("temperature", float, 0.3, 0.0, 2.0) or 0.05  # 0 (greedy in OpenAI) -> very low
+        top_p = zahl("top_p", float, 0.9, 0.01, 1.0)
+        seed = zahl("seed", int, None, 0, 2**31 - 1)
+    except (TypeError, ValueError) as e:
+        return _openai_fehler(400, str(e))
+    stream = bool(body.get("stream"))
+    tid = uuid.uuid4().hex
+    t = {"task_id": tid, "job_id": "chat", "key": tid, "lora_resolved": [], "ref_paths": [], "audio_path": None,
+         "params": {"model": mid, "kind": "text", "messages": nachrichten, "steps": schritte, "max_tokens": max_tokens,
+                    "temperature": temperatur, "top_p": top_p, "seed": seed,
+                    "prompt": nachrichten[-1]["content"][:120]},
+         "status": "queued", "worker": None, "progress": None, "image_id": None, "error": None, "attempts": 0,
+         "created": time.time(), "started": None, "finished": None}
+    async with SPERRE:
+        Z.tasks[tid] = t
+        Z.reihenfolge.append(tid)
+        CHAT[tid] = {"queue": asyncio.Queue()}
+    async with NEUE_ARBEIT:
+        NEUE_ARBEIT.notify_all()
+    cid, erstellt = f"chatcmpl-{tid}", int(time.time())
+    q = CHAT[tid]["queue"]
+
+    async def abbrechen():
+        async with SPERRE:
+            t2 = Z.tasks.get(tid)
+            if t2 and t2["status"] == "queued":
+                t2["status"] = "cancelled"
+                Z.tasks.pop(tid, None)
+                if tid in Z.reihenfolge:
+                    Z.reihenfolge.remove(tid)
+            elif t2:
+                t2["cancel_requested"] = True
+        CHAT.pop(tid, None)
+
+    def nutzung(meta):
+        p, c = int(meta.get("prompt_tokens") or 0), int(meta.get("n_tokens") or 0)
+        return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+    def renaissance(meta):
+        return {k: meta.get(k) for k in ("steps", "seed", "tok_s", "nfe_per_block", "seconds") if k in meta}
+
+    if stream:
+        mit_nutzung = bool((body.get("stream_options") or {}).get("include_usage"))
+
+        def stueck(delta, ende=None, **extra):
+            return "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": erstellt,
+                                          "model": mid, "choices": [{"index": 0, "delta": delta,
+                                                                     "finish_reason": ende}], **extra},
+                                         ensure_ascii=False) + "\n\n"
+
+        async def strom():
+            fertig = False
+            try:
+                yield stueck({"role": "assistant", "content": ""})
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        yield ": keep-alive\n\n"  # SSE comment while the model loads or the queue waits
+                        continue
+                    if ev["typ"] == "text":
+                        yield stueck({"content": ev["text"]})
+                    elif ev["typ"] == "fertig":
+                        m = ev["meta"]
+                        yield stueck({}, m.get("finish_reason", "stop"), renaissance=renaissance(m))
+                        if mit_nutzung:
+                            yield "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk",
+                                                         "created": erstellt, "model": mid, "choices": [],
+                                                         "usage": nutzung(m)}) + "\n\n"
+                        fertig = True
+                        break
+                    else:
+                        yield "data: " + json.dumps({"error": {"message": ev.get("message") or "error",
+                                                               "type": "server_error"}}) + "\n\n"
+                        fertig = True
+                        break
+                yield "data: [DONE]\n\n"
+            finally:
+                if not fertig:  # client went away: stop the answer
+                    await abbrechen()
+                CHAT.pop(tid, None)
+
+        return StreamingResponse(strom(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    try:
+        while True:
+            ev = await q.get()
+            if ev["typ"] == "fertig":
+                m = ev["meta"]
+                return {"id": cid, "object": "chat.completion", "created": erstellt, "model": mid,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": m.get("text", "")},
+                                     "finish_reason": m.get("finish_reason", "stop")}],
+                        "usage": nutzung(m), "renaissance": renaissance(m)}
+            if ev["typ"] == "fehler":
+                return _openai_fehler(499 if ev.get("cancelled") else 500, ev.get("message") or "error",
+                                      "server_error")
+    except asyncio.CancelledError:
+        await abbrechen()
+        raise
+    finally:
+        CHAT.pop(tid, None)
 
 
 # --------------------------------------------------------------------------------------------- Startseite

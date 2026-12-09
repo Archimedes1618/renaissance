@@ -636,7 +636,7 @@ def main():
                 sys.exit(3)
 
 
-PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "wan22-ti2v-5b", "longcat-avatar-1.6")
+PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "wan22-ti2v-5b", "longcat-avatar-1.6", "flung-8b")
 PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
 
 
@@ -774,6 +774,8 @@ def _pipeline_lauf(auftrag, srv, partner):
         PP.clear()
         raise RuntimeError(f"The model process is not reachable ({e}).") from e
     letzte = {"step": 0, "total": auftrag.get("steps", 0), "phase": "prepare"}
+    text = auftrag.get("kind") == "text"
+    abbruch_seit = None  # text jobs stop softly ("abbruch <id>"), the model stays loaded
     while True:
         try:
             z = zeilen.get(timeout=30)
@@ -794,9 +796,19 @@ def _pipeline_lauf(auftrag, srv, partner):
         if ev and ev.get("task_id") == tid:
             if ev.get("event") == "progress":
                 letzte = {k: ev[k] for k in ("step", "total", "phase")}
+            elif ev.get("event") == "partial":  # streaming text of a chat answer (one 128-token block)
+                antw = srv.post("partial", {"task_id": tid, "text": ev.get("text", ""),
+                                            "tokens": ev.get("tokens")}, timeout=10) or {}
+                if antw.get("cancel") and text and abbruch_seit is None:
+                    proc.stdin.write(f"abbruch {tid}\n")
+                    proc.stdin.flush()
+                    abbruch_seit = time.time()
+                continue
             elif ev.get("event") == "done":
                 return {"meta": ev.get("meta", {})}
             elif ev.get("event") == "error":
+                if abbruch_seit is not None:
+                    raise Abbruch()
                 raise RuntimeError(ev.get("message", "error"))
         if partner and partner["proc"].poll() not in (None, 0):  # second card failed: stop the main side too
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
@@ -804,6 +816,12 @@ def _pipeline_lauf(auftrag, srv, partner):
             raise RuntimeError(f"The process on the second card failed (exit code {partner['proc'].returncode}): "
                                + _log_ende(partner["logpfad"]))
         antw = srv.post("progress", {"task_id": tid, **letzte}, timeout=10) or {}
+        if antw.get("cancel") and text and (abbruch_seit is None or time.time() - abbruch_seit < 30):
+            if abbruch_seit is None:
+                proc.stdin.write(f"abbruch {tid}\n")
+                proc.stdin.flush()
+                abbruch_seit = time.time()
+            continue
         if antw.get("cancel"):
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
             if partner:

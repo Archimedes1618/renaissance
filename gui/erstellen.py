@@ -164,7 +164,7 @@ class ModelsSeite(QtWidgets.QWidget):
             self.tabelle.setRowCount(len(self.katalog))
         for i, m in enumerate(self.katalog):
             d = self.downloads.get(m["id"])
-            werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar"}.get(m["task"], m["task"]),
+            werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar", "text": "Chat"}.get(m["task"], m["task"]),
                      f"~{m['download_gb']:.0f} GB" if m.get("download_gb") else "–",
                      ", ".join(sorted({q["license"] + (" · gated" if q["gated"] else "") for q in m["sources"]}))]
             for j, w in enumerate(werte):
@@ -500,6 +500,8 @@ class CreateSeite(QtWidgets.QWidget):
         self.modell.blockSignals(True)
         self.modell.clear()
         for m in katalog:
+            if m["task"] == "text":  # chat models (FLUNG) run through /v1/chat/completions, not this form
+                continue
             self.modell.addItem(m["name"] + ("" if m["ready"] else "  (not downloaded)"), m["id"])
         i = self.modell.findData(aktuell) if aktuell else 0
         self.modell.setCurrentIndex(max(0, i))

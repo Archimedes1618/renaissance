@@ -654,8 +654,41 @@ def longcat_avatar(t):
             "preview": vorschau, "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
 
 
+# --- FLUNG 8B (text) -------------------------------------------------------------------------------------------------
+ABBRUCH = set()  # task ids, die der Worker ueber stdin abbricht ("abbruch <id>"), ohne den Prozess zu beenden
+
+
+def flung_text(t):
+    """Chat mit FLUNG 8B (scripts\\flung.py). Das Modell bleibt im Prozess geladen; nach jedem fertigen 128-Token-Block
+    geht ein Ereignis "partial" mit dem neuen Text an den Worker (Streaming). Abbruch zwischen zwei Schritten."""
+    import flung
+
+    z = ZUSTAND.get("flung-8b")
+    if z is None:
+        fortschritt(0, 1, "load")
+        z = ZUSTAND["flung-8b"] = flung.Flung(karte(2.0), modelle.pfade("flung-8b")["flung-8b"])
+    tid = t.get("task_id")
+    schritte = int(t.get("steps") or 64)
+    gesamt = [0]
+
+    def bei_text(neu, _bisher, n_tokens):
+        gesamt[0] = n_tokens
+        melde(event="partial", text=neu, tokens=n_tokens)
+
+    fortschritt(0, 1, "text")
+    try:
+        r = z.antworte(t["messages"], schritte=schritte, max_tokens=int(t.get("max_tokens") or 2048),
+                       seed=t.get("seed"), temperature=float(t.get("temperature") or 0.3),
+                       top_p=float(t.get("top_p") or 0.9), bei_text=bei_text, abbrechen=lambda: tid in ABBRUCH)
+    except flung.Abbruch:
+        raise RuntimeError("cancelled") from None
+    finally:
+        ABBRUCH.discard(tid)
+    return {**t.get("meta", {}), **r, "kind": "text"}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "wan22-ti2v-5b": wan22,
-             "longcat-avatar-1.6": longcat_avatar}
+             "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
@@ -683,12 +716,26 @@ def ein_auftrag(t):
 
 
 def dienst():
-    """Service mode: one JSON job per line on stdin, results as JSON lines on stdout; models stay loaded."""
+    """Service mode: one JSON job per line on stdin, results as JSON lines on stdout; models stay loaded.
+    "abbruch <task id>" stops a running text job between two steps (read by a separate thread)."""
+    import queue
+    import threading
+
+    zeilen = queue.Queue()
+
+    def lesen():
+        for z in sys.stdin:
+            z = z.strip().lstrip("\ufeff")
+            if z.startswith("abbruch "):
+                ABBRUCH.add(z.split(" ", 1)[1].strip())
+            elif z:
+                zeilen.put(z)
+        zeilen.put("ende")
+
+    threading.Thread(target=lesen, daemon=True).start()
     melde(event="ready")
-    for zeile in sys.stdin:
-        zeile = zeile.strip().lstrip("\ufeff")
-        if not zeile:
-            continue
+    while True:
+        zeile = zeilen.get()
         if zeile == "ende":
             break
         try:

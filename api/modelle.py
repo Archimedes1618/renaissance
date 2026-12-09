@@ -64,6 +64,12 @@ QUELLEN = {
         "pflicht": ["base_model/diffusion_pytorch_model.safetensors.index.json", "loraA/lora.safetensors",
                     "loraB/lora.safetensors", "whisper-large-v3/model.safetensors"],
     },
+    "flung-8b": {
+        "repo": "black-forest-labs/flung-8b", "gated": False, "lizenz": "CC BY-NC 4.0",
+        "dateien": ["model.safetensors", "*.json", "*.py", "merges.txt", "vocab.json", "LICENSE", "NOTICE_TOKENIZER"],
+        "pflicht": ["model.safetensors", "modeling_flung.py", "generation_flung.py", "configuration_flung.py",
+                    "tokenizer.json"],
+    },
     "longcat-video-base": {
         "repo": "meituan-longcat/LongCat-Video", "gated": False, "lizenz": "MIT",
         "dateien": ["text_encoder/*", "tokenizer/*", "vae/*"],
@@ -105,6 +111,12 @@ MODELLE = {
         "beschreibung": "Talking video from one photo and an audio clip (25 fps, 736x544). Runs in sections of "
                         "about 3.2 s; two cards use context parallelism (about 1.8x faster).",
         "schritte": 8, "guidance": 1.0, "loras": False, "referenzen": True,
+    },
+    "flung-8b": {
+        "name": "FLUNG 8B", "aufgabe": "text", "quellen": ["flung-8b"],
+        "beschreibung": "Language flow model by Black Forest Labs: writes 128 tokens at a time by denoising. Chat "
+                        "through the OpenAI-compatible endpoint /v1/chat/completions. Non-commercial licence.",
+        "schritte": 64, "guidance": 1.0, "loras": False, "referenzen": False,
     },
 }
 
@@ -170,7 +182,7 @@ def katalog(cfg=None):
 
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3,
-               "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2}
+               "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1}
 
 
 def pfade(mid, cfg=None):
