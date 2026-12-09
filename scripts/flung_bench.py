@@ -24,6 +24,7 @@ DATEN = os.path.join(WURZEL, "output", "bench_daten")
 AUS = os.path.join(WURZEL, "output")
 N_GSM = int(os.environ.get("FT_BENCH_GSM", "100"))       # GSM8K-Aufgaben VON .. N_GSM - 1
 VON_GSM = int(os.environ.get("FT_BENCH_GSM_VON", "0"))
+VON_HE = int(os.environ.get("FT_BENCH_HE_VON", "0"))      # HumanEval-Aufgaben VON .. N_HE - 1
 ZUSATZ = os.environ.get("FT_BENCH_DATEI", "")              # eigene Ergebnisdatei je Teil (zwei Karten parallel)
 N_HE = int(os.environ.get("FT_BENCH_HE", "40"))
 GSM_ANHANG = "\nPlease reason step by step, and put your final answer within \\boxed{}."
@@ -32,8 +33,9 @@ MODI = {"fp16": "", "int8": "zeit,topk,qkrope,fusion", "int8kopf": "zeit,topk,qk
         # Modulations-Linears fp16 statt int8; dazu 32 Schritte bzw. mlp2 in fp16
         "neu": "zeit,topk,qkrope,fusion,falten,ohneflow", "neu_s32": "zeit,topk,qkrope,fusion,falten,ohneflow",
         "neu_m2": "zeit,topk,qkrope,fusion,falten,ohneflow,m2fp16",
-        "neu_kopf8": "zeit,topk,qkrope,fusion,falten,ohneflow,kopf8"}
-SCHRITTE = {"neu_s32": 32}
+        "neu_kopf8": "zeit,topk,qkrope,fusion,falten,ohneflow,kopf8",
+        "neu_kopf8_s32": "zeit,topk,qkrope,fusion,falten,ohneflow,kopf8"}
+SCHRITTE = {"neu_s32": 32, "neu_kopf8_s32": 32}
 
 
 def zahl(text):
@@ -78,7 +80,7 @@ def lauf(modus):
     with open(ziel, "a", encoding="utf-8") as f:
         aufgaben = [("gsm", i, r["question"] + GSM_ANHANG, r) for i, r in enumerate(gsm) if i >= VON_GSM] + \
                    [("he", i, "Complete the following Python function. Return the complete function in one "
-                               "```python code block.\n\n```python\n" + r["prompt"] + "```", r) for i, r in enumerate(he)]
+                               "```python code block.\n\n```python\n" + r["prompt"] + "```", r) for i, r in enumerate(he) if i >= VON_HE]
         for art, i, frage, r in aufgaben:
             aid = f"{art}{i}"
             if aid in fertig:
