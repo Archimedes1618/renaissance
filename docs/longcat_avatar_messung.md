@@ -20,6 +20,9 @@ Port und Änderungen am Originalcode stehen in `scripts\longcat\README.md`. Lade
 4. Attention: unser Flash-Kernel (Turbo int8-QK) über das Ersatzmodul `scripts\longcat\flash_attn.py`.
 5. Der VAE läuft in fp16 mit `enable_tiling()` und braucht dabei 2,1 GB statt 11,5 GB.
 
+Seit 09.12.2026 sind die int8-Sätze Hadamard-rotiert (Config `hadamard`, `MESSWERTE.md` 4.12): int8-Fehler je
+Schicht 1,98 % → 0,68 %, Zeit pro Schritt unverändert (110 s).
+
 ## Zeiten
 
 Showcase-Video: Foto plus 71 s TTS-Tonspur, 736×544, 22 Abschnitte, 1773 Frames (70,9 s). Gerechnet auf Karte 1, superspeed.

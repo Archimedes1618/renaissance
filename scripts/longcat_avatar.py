@@ -10,7 +10,9 @@ scripts\w8a8.py) und die bf16-Gewichte verworfen: ~13 GB statt 27 GB fp16. Alles
 Einbettungen, Audio-Projektion) liegt in fp32 auf der Karte. Gerechnet wird unter Autocast fp16; der Residual-Strom
 bleibt fp32 (x_embedder in fp32), anders als im Original (bf16).
 Die zwei LoRAs von 1.6 (loraA = DMD, loraB = OPSD, Rang 128) laufen wie im Original zur Laufzeit neben der Schicht
-(fp16), mit --mix_steps 4 / --mix_alpha 1.0: Schritte 1-4 DMD, 5-8 OPSD."""
+(fp16), mit --mix_steps 4 / --mix_alpha 1.0: Schritte 1-4 DMD, 5-8 OPSD.
+Hadamard-Rotation (dit_laden had=True, Config "hadamard"): int8-Gewichte je 128 Eingaenge rotiert, Aktivierungen im
+Quant-Kernel ebenso (scripts\w8a8.py); die LoRAs rechnen unveraendert auf dem unrotierten Eingang."""
 import functools
 import json
 import math
@@ -39,10 +41,14 @@ def _modul(wurzel, pfad):
     return m
 
 
-def _int8_setzen(mod, w, device):
+def _int8_setzen(mod, w, device, had=False):
     with torch.no_grad():
-        w8, sw = w8a8.quant_gewicht(w.to(device=device, dtype=torch.float32))
+        w32 = w.to(device=device, dtype=torch.float32)
+        had = had and w32.shape[1] % w8a8.HAD_N == 0
+        w8, sw = w8a8.quant_gewicht(w8a8.had_rot(w32) if had else w32)
+        del w32
     mod._w8, mod._sw = w8, sw
+    mod._had = had
     mod.weight = nn.Parameter(torch.empty(0, device=device, dtype=torch.float16), requires_grad=False)
     if not getattr(mod, "_w8_eingebaut", False):
         mod.forward = w8a8._neues_forward(mod)
@@ -61,11 +67,11 @@ def _vollstaendig(pfad):
     return os.path.getsize(pfad) >= 8 + n + ende
 
 
-def dit_laden(ordner, device, lora_dtype=torch.float16, fehlende_zufall=False, cp_split_hw=(1, 1)):
+def dit_laden(ordner, device, lora_dtype=torch.float16, fehlende_zufall=False, cp_split_hw=(1, 1), had=False):
     """DiT aus base_model (bf16 safetensors): Block-Linears int8 (W8A8), Rest fp32. Gibt (Modell, Anzahl int8) zurueck.
     fehlende_zufall: noch nicht geladene Teildateien durch Zufallsgewichte ersetzen (nur fuer Zeit-/Speichertests
     waehrend des Downloads; das Video ist dann sinnlos). cp_split_hw: Aufteilung der Latent-Flaeche bei Context
-    Parallel (2 Karten: (1, 2), wie context_parallel_util.get_optimal_split(2))."""
+    Parallel (2 Karten: (1, 2), wie context_parallel_util.get_optimal_split(2)). had: Hadamard-Rotation der int8-Saetze."""
     from safetensors import safe_open
     from longcat_video.modules.avatar.longcat_video_dit_avatar import LongCatVideoAvatarTransformer3DModel
     with open(os.path.join(ordner, "config.json"), encoding="utf-8") as f:
@@ -86,7 +92,7 @@ def dit_laden(ordner, device, lora_dtype=torch.float16, fehlende_zufall=False, c
                 mod = _modul(m, modpfad)
                 t = f.get_tensor(k)
                 if INT8_SCHICHTEN.match(k):
-                    _int8_setzen(mod, t, device)
+                    _int8_setzen(mod, t, device, had)
                     n8 += 1
                 else:  # Modulations-Linears (~0,6 B Parameter) in fp16 ablegen; gerechnet wird dort in fp32-Autocast
                     dt = torch.float16 if FP16_GEWICHTE.search(k) else torch.float32
@@ -106,7 +112,7 @@ def dit_laden(ordner, device, lora_dtype=torch.float16, fehlende_zufall=False, c
             else:
                 t = torch.randn(p.shape, generator=g) * 0.02
             if INT8_SCHICHTEN.match(k):
-                _int8_setzen(mod, t, device)
+                _int8_setzen(mod, t, device, had)
                 n8 += 1
             else:
                 setattr(mod, name, nn.Parameter(t.to(device=device, dtype=torch.float32), requires_grad=False))
@@ -170,7 +176,7 @@ def fp32_ausgaenge(modell, gemm_bytes=256 * 2**20, muster=FP32_AUSGANG):
             sw = mod._sw[None, :]
             b = None if mod.bias is None else mod.bias.float()[None, :]
             for i in range(0, n, zeilen):
-                y32, sx = w8a8.gemm_int8(x2[i:i + zeilen], mod._w8)
+                y32, sx = w8a8.gemm_int8(x2[i:i + zeilen], mod._w8, getattr(mod, "_had", False))
                 yi = y[i:i + zeilen]
                 torch.mul(y32, sx[:, None], out=yi)
                 yi.mul_(sw)

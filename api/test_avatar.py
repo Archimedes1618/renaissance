@@ -20,6 +20,7 @@ Umgebung:
   FT_AV_CP_RANG, FT_AV_CP_PORT, FT_AV_CP_SCHLUESSEL   Context Parallel auf 2 Karten (Ulysses wie im Original,
                    Austausch ueber den Arbeitsspeicher, scripts\host_dist.py); setzt scripts\avatar_zwei_karten.ps1.
                    Rang 0 kodiert Text und Ton und schreibt die Ausgaben, Rang 1 rechnet nur mit.
+  FT_HADAMARD      1 (Standard wie im Server): Hadamard-Rotation der int8-Saetze; 0 = ohne
   FT_AV_CP_FP16    1: q/k/v vor dem All-to-All nach fp16 (ein Drittel weniger Austausch, nicht schneller)
 Start: scripts\auf_karte.ps1 -Karte 1 -Skript ..\api\test_avatar.py (Umgebung vorher setzen)"""
 import gc
@@ -221,7 +222,7 @@ def main():
     t0 = time.time()
     zufall = os.environ.get("FT_AV_ZUFALL") == "1"
     dit, n8 = la.dit_laden(os.path.join(AV, "base_model"), device, fehlende_zufall=zufall,
-                           cp_split_hw=(1, 2) if cp else (1, 1))
+                           cp_split_hw=(1, 2) if cp else (1, 1), had=os.environ.get("FT_HADAMARD", "1") == "1")
     if zufall:
         log("ACHTUNG: fehlende DiT-Teile mit Zufallsgewichten (nur Zeit-/Speichertest)")
     n32 = la.fp32_ausgaenge(dit)  # FFN und Attention-Ausgaenge in fp32 zurueckrechnen (fp16-Ueberlauf, Block 10 ffn.w2)

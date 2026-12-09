@@ -597,7 +597,7 @@ def longcat_avatar(t):
         pipe.audio_encoder = None
         frei()
         fortschritt(2, gesamt, "load")
-    dit, _ = la.dit_laden(os.path.join(av, "base_model"), device, cp_split_hw=(1, 2) if cp else (1, 1))
+    dit, _ = la.dit_laden(os.path.join(av, "base_model"), device, cp_split_hw=(1, 2) if cp else (1, 1), had=HADAMARD)
     la.fp32_ausgaenge(dit)
     la.speicher_sparen(dit)
     la.loras_laden(dit, av, mix_steps=4, mix_alpha=1.0)

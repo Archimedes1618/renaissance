@@ -760,6 +760,13 @@ der Pixelabstand misst dort vor allem diese Abweichung. Darum zusätzlich der Fe
 30 Blöcke): **ohne Rotation 1,8–1,9 %, mit 0,89 %**. Am stärksten bei `cross_attn.q` (8,3–9,1 % → 1,3–1,5 %) und
 `ffn.2` (2,3 % → 1,0–1,2 %); `self_attn.o`/`cross_attn.o` unverändert (~1,1–1,4 %).
 
+**LongCat-Avatar 1.6** (13,6B; fp16 passt nicht auf eine Karte, also kein Gold): Fehler je Schicht auf echten
+Aktivierungen (Beispiel `man.png` + `man.mp3`, 480p, superspeed, DiT-Aufrufe 1 und 2, Blöcke 0/12/24/36/47, int8 mit
+fp32-Rückrechnung wie im Lauf gegen den fp32-GEMM auf den bf16-Gewichten): **ohne Rotation 1,98 %, mit 0,68 %**.
+Am stärksten `audio_cross_attn.q_linear` 8,5 % → 1,5 %, `cross_attn.q_linear` 4,1 % → 0,9 %, `ffn.w2` 2,4 % → 0,8 %,
+`attn.qkv` 1,9 % → 0,6 %; `kv_linear`/`proj` gleich. Ein Abschnitt mit Rotation (Karte 0): 110,1 s je Schritt,
+958 s, Spitze 23,1 GB (Showcase ohne Rotation 108–110 s, 953–955 s), Bild praktisch gleich dem früheren Lauf.
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).
