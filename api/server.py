@@ -60,7 +60,8 @@ STANDARD_CONFIG = {
     "vram_reserve_gb": 2.0,  # so viel VRAM bleibt fuer Treiber/ZLUDA frei; darueber gibt PyTorch OutOfMemoryError
     "max_upload_gb": 4,
     # Negativ-Prompt "" wie diffusers Flux2KleinPipeline (seit 29.11.2026; vorher " ", siehe api\README.md)
-    "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": "", "vae": "fp16"},
+    "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": "", "vae": "fp16",
+                 "ref_max_pixels": 1048576},
     # FLUX.2 klein 4B: files come from the model catalogue (api\modelle.py: Hugging Face cache or model_paths);
     # an older config may still name "dit", "vae", "text_encoder" here - those win if the files exist.
     "model": {
@@ -564,6 +565,16 @@ def baue_tasks(body, job_id):
         gewicht = float(l.get("weight", l.get("scale", 1.0)))
         loras.append({"id": e["id"], "weight": gewicht, "sig": e["sig"], "path": e["path"], "format": e["format"]})
 
+    # Reference images above ref_max_pixels are scaled down to about that many pixels (aspect kept, like diffusers at
+    # 1024x1024); 0 = musubi limits as before 09.12.2026 (up to 2024x2024). Default: defaults.ref_max_pixels (1 MP).
+    ref_max = body.get("ref_max_pixels")
+    ref_max = d.get("ref_max_pixels", 1048576) if ref_max in (None, "") else ref_max
+    try:
+        ref_max = int(ref_max)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "ref_max_pixels: 0 (no limit) or 65536 to 16777216") from None
+    if ref_max and not 65536 <= ref_max <= 16777216:
+        raise HTTPException(400, "ref_max_pixels: 0 (no limit) or 65536 to 16777216")
     refs = []
     bilder_in = _als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []
     bilder_in += _als_liste(body.get("reference_images")) or []
@@ -586,6 +597,8 @@ def baue_tasks(body, job_id):
             params["text_kurz"] = text_kurz  # 256 oder 128 Text-Positionen statt 512
         if ref_cache and refs:
             params["ref_cache"] = ref_cache  # Referenz-Token jeden 2./4. Schritt voll (nur mit Referenzbild)
+        if ref_max and refs:
+            params["ref_max_pixels"] = ref_max  # in the cache key: large references give a different image
         schl_quelle = {**params, "lora_sigs": [(l["sig"], l["weight"]) for l in loras],
                        "precision": CFG["precision"], "model": MODELLE.get(modell)}
         key = hashlib.sha256(json.dumps(schl_quelle, sort_keys=True).encode()).hexdigest()
@@ -1102,6 +1115,7 @@ async def status():
         # optional je Aufruf: "ref_cache": 2 | 4 (nur mit Referenzbild; Performance-Stellschraube; MESSWERTE.md 4.11)
         "ref_cache_modes": [0, *REF_CACHE_MODI],
         "default_ref_cache": int(CFG["defaults"].get("ref_cache", 0) or 0),
+        "default_ref_max_pixels": int(CFG["defaults"].get("ref_max_pixels", 1048576) or 0),
         "default_vae": CFG["defaults"].get("vae", "fp16"),
         "default_steps": CFG["defaults"]["steps"],
         "default_guidance": CFG["defaults"]["guidance"],

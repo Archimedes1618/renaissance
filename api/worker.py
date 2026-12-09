@@ -812,6 +812,21 @@ def _pipeline_lauf(auftrag, srv, partner):
             raise Abbruch()
 
 
+def ref_grenze(pfad, max_px, standard):
+    """Size of a reference image for FLUX.2 (since 09.12.2026): above max_px pixels it is scaled down to about max_px,
+    keeping the aspect ratio, in multiples of 16 (as diffusers Flux2Pipeline does at 1024x1024). Each reference adds as
+    many tokens as it has 16x16 patches, so a 3-megapixel photo made a 1024 px job about 4x slower. Within the limit
+    (or max_px 0) the musubi limits apply as before, so smaller references give the same images as before."""
+    if not max_px:
+        return standard
+    with Image.open(pfad) as im:
+        w, h = im.size
+    if w * h <= max_px:
+        return standard
+    s = (max_px / (w * h)) ** 0.5
+    return max(16, int(w * s) // 16 * 16), max(16, int(h * s) // 16 * 16)
+
+
 def negativ_prompt(t):
     """Negativ-Prompt des Auftrags. Der Server setzt ihn immer (Standard "" wie diffusers Flux2KleinPipeline);
     fehlt er trotzdem, gilt ebenfalls ""."""
@@ -948,10 +963,11 @@ def erzeuge(t, srv, schalter, kodiere, ae, modell, info, device, praezision, mel
     ref_tokens = ref_ids = None
     if t.get("ref_images"):
         grenze = (1024, 1024) if len(t["ref_images"]) > 1 else (2024, 2024)
+        max_px = int(t.get("ref_max_pixels") or 0)  # 0: musubi limits as before 09.12.2026
         latents = []
         with torch.no_grad():
             for pfad in t["ref_images"]:
-                bild, _, _ = flux2_utils.preprocess_control_image(pfad, grenze)
+                bild, _, _ = flux2_utils.preprocess_control_image(pfad, ref_grenze(pfad, max_px, grenze))
                 latents.append(ae.ae32.encode(bild.to(device, dtype=torch.float32))[0].to(torch.bfloat16).cpu())
         ref_tokens, ref_ids = flux2_utils.pack_control_latent(latents)
         ref_tokens = ref_tokens.to(device, dtype=torch.float32)

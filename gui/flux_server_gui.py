@@ -605,6 +605,12 @@ class EinstellungenSeite(QtWidgets.QWidget):
         for s in (512, 768, 1024):
             self.groesse.addItem(f"{s} × {s}", s)
         f.addRow("Image size", self.groesse)
+        self.ref_grenze = QtWidgets.QCheckBox("Scale reference images down to 1 megapixel (recommended)")
+        self.ref_grenze.toggled.connect(self._ref_hinweis)
+        f.addRow("Reference images", self.ref_grenze)
+        self.ref_warnung = QtWidgets.QLabel()
+        self.ref_warnung.setWordWrap(True)
+        f.addRow("", self.ref_warnung)
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("This GUI")
@@ -631,6 +637,19 @@ class EinstellungenSeite(QtWidgets.QWidget):
         unten.addWidget(self.b_neustart)
         aussen.addLayout(unten)
         self.laden()
+
+    def _ref_hinweis(self, an):
+        text = ("Every reference image adds one token per 16 × 16 pixels to the job: 1 megapixel gives about 4,100 "
+                "tokens, as many as a 1024 × 1024 image itself. The token count grows in step with the megapixels, "
+                "and attention grows with the square of the whole sequence, so a 3.2-megapixel photo (about "
+                "12,400 tokens) made a 1024 px edit take 385 s instead of 132 s. Smaller references are never "
+                "changed. Applies to FLUX.2 requests without their own ref_max_pixels value.")
+        if an:
+            self.ref_warnung.setText(text)
+            self.ref_warnung.setStyleSheet(f"color: {C['dim']};")
+        else:
+            self.ref_warnung.setText("⚠ Off: reference images are used at up to 2024 × 2024 (about 4 MP). " + text)
+            self.ref_warnung.setStyleSheet(f"color: {C['gelb']};")
 
     def _ordner_dazu(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose LoRA folder", "")
@@ -667,6 +686,9 @@ class EinstellungenSeite(QtWidgets.QWidget):
         self.steps.setValue(int(dflt.get("steps", 20)))
         self.guidance.setValue(float(dflt.get("guidance", 5.0)))
         self.groesse.setCurrentIndex(max(0, self.groesse.findData(int(dflt.get("width", 1024)))))
+        self._ref_max = int(dflt.get("ref_max_pixels", 1048576) or 0)
+        self.ref_grenze.setChecked(self._ref_max > 0)
+        self._ref_hinweis(self._ref_max > 0)
         self.autostart.setChecked(bool(self.gz.get("autostart", False)))
         self.sensoren_an.setChecked(bool(self.gz.get("sensoren", True)))
         self.hinweis.setText("")
@@ -687,6 +709,8 @@ class EinstellungenSeite(QtWidgets.QWidget):
         dflt = dict(cfg.get("defaults", {}))
         g = self.groesse.currentData()
         dflt.update({"steps": self.steps.value(), "guidance": round(self.guidance.value(), 2), "width": g, "height": g})
+        # on: keep a custom limit from config.json, otherwise 1 MP; off: 0 = no limit (musubi limits)
+        dflt["ref_max_pixels"] = (getattr(self, "_ref_max", 0) or 1048576) if self.ref_grenze.isChecked() else 0
         cfg["defaults"] = dflt
         schreibe_json(CONFIG_PFAD, cfg, sicherung=True)  # api_key und unbekannte Schluessel bleiben erhalten
         self.gz.update(autostart=self.autostart.isChecked(), sensoren=self.sensoren_an.isChecked())

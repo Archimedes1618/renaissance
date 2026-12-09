@@ -64,6 +64,7 @@ C:\flux-train\api\start_api.ps1
 | `ln_mod` | LayerNorm + Modulation + int8-Quant (bzw. fp16-Wandlung) vor `linear1`/`qkv`/`mlp[0]` als ein Kernel (`scripts\ln_mod.py`, fehlt/`true` = an seit 05.12.2026, MESSWERTE.md 4.10): je Durchlauf ~−2 % speed/superspeed, ~−1 % hd bei 1024 px. **Nicht bitgleich** (wie `qk_rope`; Mittelwert/Varianz in anderer Reihenfolge als PyTorchs Welford): hd 54 dB zum alten Bild, gegen Gold in den int8-Stufen und quality neutral, hd ~−1 dB (bei 47 dB Abstand, unsichtbar). `false` = PyTorch-Weg |
 | `defaults.text_kurz` | Standard für den Auftragsparameter `text_kurz` (fehlt = 0 = aus; erlaubt 256 oder 128, siehe unten) |
 | `defaults.ref_cache` | Standard für den Auftragsparameter `ref_cache` (fehlt = 0 = aus; erlaubt 2 oder 4, siehe unten) |
+| `defaults.ref_max_pixels` | Standard für `ref_max_pixels` (fehlt = 1048576 = 1 MP; `0` = ohne Grenze wie vor dem 09.12.2026, siehe unten) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
 
 Nach Änderungen den Server neu starten.
@@ -199,6 +200,13 @@ Body von `generate`:
   Token (ohne Padding) oder Nullen statt der Pad-Zustände entstellen die Bilder (verzerrte Fotos, fehlende Merkmale)
   und sind deshalb nicht wählbar (MESSWERTE.md 4.9). Steht im Cache-Schlüssel, in den Metadaten (`text_kurz`,
   `timings.text_token`) und in `status.text_kurz_modes`.
+
+- `ref_max_pixels` (optional, seit 09.12.2026, Standard aus `defaults.ref_max_pixels`, ab Werk 1048576 = 1 MP):
+  Referenzbilder mit mehr Pixeln werden auf etwa diese Fläche verkleinert, mit gleichem Seitenverhältnis und in
+  Vielfachen von 16, wie diffusers `Flux2Pipeline` (1024×1024). Jedes Referenzbild bringt so viele Token mit, wie es
+  16×16-Felder hat. Ein Foto mit 2223×1431 Pixeln machte einen 1024-px-Auftrag (speed) so 385 s statt rund 100 s
+  lang. Kleinere Referenzbilder bleiben unverändert und ergeben dieselben Bilder wie vorher. `0` = alte Grenzen von
+  musubi (ein Bild bis 2024×2024, mehrere bis 1024×1024 quadratisch). Steht im Cache-Schlüssel.
 
 - `ref_cache` (optional, seit 05.12.2026, Standard aus `defaults.ref_cache`, ab Werk `0` = aus; wirkt nur mit
   Referenzbild): Performance-Stellschraube. Die Referenz-Token (bei 1024 px so viele wie das Bild selbst) laufen
