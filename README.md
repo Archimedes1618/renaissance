@@ -63,7 +63,7 @@ Every model can run at one of five stages, chosen per job. "Gold" is the same mo
 |---|---|---|
 | `hd` | Flash attention v7, otherwise unchanged | as close as the original fp16 path |
 | `hdfast` | adds fp16 weights, merged LoRA and fused kernels | no measurable loss |
-| `quality` | `hdfast` for the first 40 % of steps, then int8 | about 30 dB; composition and details stay |
+| `quality` | `hdfast` for the first 40 % of steps, then int8 | about 31 dB (28 dB before the rotation); composition and details stay |
 | `speed` | int8 weights and activations (W8A8) for all block linears, Hadamard-rotated | about 29 dB (25 dB before the rotation); same image, small details change |
 | `superspeed` | `speed` plus int8 Q·Kᵀ in attention | like `speed` |
 

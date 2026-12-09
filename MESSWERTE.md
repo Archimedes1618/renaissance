@@ -736,12 +736,14 @@ FLUX-Kernel aus, Rotation in PyTorch; „Server“ = fusionierte Kernel an (ohne
 | superspeed, unfus. | 24,9 / 32,5 dB | 29,5 / 39,0 dB | 50,8 → 54,2 s (+7 %) |
 | **speed, Server** | 25,7 / 34,2 dB | **28,9 / 38,3 dB** | 53,3 → 54,2 s (+1,7 %) |
 | **superspeed, Server** | 24,8 / 32,5 dB | **29,1 / 38,3 dB** | 49,8 → 50,5 s (+1,4 %) |
+| **quality, Server** (8 von 20 Schritten fp16) | 28,2 / 37,2 dB | **30,7 / 39,9 dB** | 71,9 → 72,2 s |
 
 Zum Vergleich (02.12.2026): SmoothQuant 27,9 dB, „8 Schritte fp16, dann W8A8“ 30,3 dB bei +26 % Zeit. Seit
 09.12.2026 Standard (Config `hadamard`); SmoothQuant entfällt dann.
 
 **Die anderen int8-Modelle** (gleicher Tag, Karte 0 ohne / Karte 1 mit Rotation, heutiger Code, Referenzen aus
-den Messungen vom 06./07.12.; `api\test_flux3.py`, `api\test_klein9b.py`, `api\test_wan.py`, `FT_HADAMARD=0/1`):
+den Messungen vom 06./07.12.; FLUX 3 bei 1536/2048 px „ohne“ = Lauf vom 07.12., bei 1024 px nachgerechnet und
+exakt gleich; `api\test_flux3.py`, `api\test_klein9b.py`, `api\test_wan.py`, `FT_HADAMARD=0/1`):
 
 | Modell, Bild | Stufe | ohne Rotation | mit Rotation | Entrauschen ohne → mit |
 |---|---|---|---|---|
@@ -751,6 +753,12 @@ den Messungen vom 06./07.12.; `api\test_flux3.py`, `api\test_klein9b.py`, `api\t
 | FLUX 3 Klein, Zauberer 1024 (zu Gold) | quality | 28,6 / 39,3 dB | **33,8 / 45,0 dB** | 33,9 → 34,3 s |
 | | speed | 28,7 / 38,8 dB | 28,5 / **40,9** dB | 25,2 → 25,6 s |
 | | superspeed | 27,4 / 38,2 dB | **29,1 / 41,1 dB** | 23,6 → 24,0 s |
+| FLUX 3 Klein, Zauberer 1536 (zu Gold) | quality | 31,1 / 43,1 dB | **35,2 / 47,8 dB** | 98,0 → 98,2 s |
+| | speed | 25,8 / 38,4 dB | **28,0 / 42,0 dB** | 77,7 → 78,1 s |
+| | superspeed | 25,3 / 37,9 dB | **27,9 / 41,7 dB** | 69,5 → 70,1 s |
+| FLUX 3 Klein, Zauberer 2048 (zu Gold) | quality | – (nicht gemessen) | **37,2 / 46,5 dB** | 227,5 s |
+| | speed | 22,0 / 27,7 dB | **24,7 / 35,4 dB** | 193,2 → 192,6 s |
+| | superspeed | 22,2 / 28,1 dB | **25,0 / 36,1 dB** | 167,2 → 167,1 s |
 | FLUX.2 klein 9B, Zauberer 1024 (zu hd, Gold passt nicht) | speed | 24,9 / 30,6 dB | **34,7 / 46,1 dB** | 24,0 → 24,3 s |
 | | superspeed | 29,3 / 39,4 dB | **33,4 / 44,3 dB** | 22,9 → 23,2 s |
 | Wan 2.2 5B, Katzen 33 Frames 50 Schritte (zu Gold) | speed | 16,8 / 20,5 dB | 16,1 / 19,0 dB | 393 → 399 s |

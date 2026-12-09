@@ -35,13 +35,21 @@ quality 18–21 GB (beide Sätze; 2048 px nicht gemessen).
 448,5 s. Das ergibt **2,55 / 2,65 / 2,58×**, weil der alte VAE bei 1536/2048 px in Kacheln dekodiert
 (14,7 / 33,0 s statt 2,5 / 6,7 s).
 
-Mit Hadamard-Rotation (09.12.2026, nur 1024 px nachgemessen): quality 33,8 / 45,0 dB, speed 28,5 / 40,9 dB,
-superspeed 29,1 / 41,1 dB zu Gold (ganz / grob; ohne Rotation 28,6 / 39,3, 28,7 / 38,8, 27,4 / 38,2).
+**Mit Hadamard-Rotation** (09.12.2026, `MESSWERTE.md` 4.12; PSNR zu Gold ganz / grob, in Klammern ohne Rotation):
 
-Bilder: `docs\results\flux3_2048_stufen.jpg` (2048 px; von links Gold, Ausgangsstand, hd, speed, superspeed;
-Stand 07.12., ohne Rotation).
-Alle Stufen liefern ein stimmiges Sheet. speed und superspeed weichen in der Rückansicht (unterste Reihe) sichtbar
-in Kopf- und Bartform ab, bleiben aber sauber.
+| Stufe | 1024 px | 1536 px | 2048 px |
+|---|---|---|---|
+| quality | 33,8 / 45,0 dB (28,6 / 39,3) | 35,2 / 47,8 dB (31,1 / 43,1) | 37,2 / 46,5 dB (–) |
+| speed | 28,5 / 40,9 dB (28,7 / 38,8) | 28,0 / 42,0 dB (25,8 / 38,4) | 24,7 / 35,4 dB (22,0 / 27,7) |
+| superspeed | 29,1 / 41,1 dB (27,4 / 38,2) | 27,9 / 41,7 dB (25,3 / 37,9) | 25,0 / 36,1 dB (22,2 / 28,1) |
+
+Zeiten mit Rotation unverändert (±0,6 s): quality 34,3 / 98,2 / **227,5 s** (2048 px erstmals gemessen: 1,83× gegen
+den Ausgangsstand, 17,2 TF, Spitze 24,2 GB), speed 25,6 / 78,1 / 192,6 s, superspeed 24,0 / 70,1 / 167,1 s.
+
+Bilder: `docs\results\flux3_2048_stufen.jpg` (2048 px; von links Gold, Ausgangsstand, hd, quality, speed,
+superspeed; int8-Stufen mit Rotation). Alle Stufen liefern ein stimmiges Sheet. Ohne Rotation wichen speed und
+superspeed in der Rückansicht (unterste Reihe) sichtbar in Kopf- und Bartform ab; mit Rotation stimmen die
+Rückansichten wie bei Gold.
 
 
 ## Ergebnis Fotomotiv (1024 px)

@@ -58,6 +58,8 @@ VARIANTEN = {  # Name -> (turbo, Modus, fp16-Schritte am Anfang)
     "fus_voll": ("voll", None, 0),
     "fus_had": ("w8a8", None, 0),
     "fus_had_voll": ("voll", None, 0),
+    "fus_q": ("w8a8", None, 8),  # Stufe quality (8 von 20 Schritten fp16), fusionierte Kernel
+    "fus_had_q": ("w8a8", None, 8),
 }
 ALPHA = 0.5
 SCHUTZ_ANTEIL = 0.10  # Anteil der Schichten (nach int8-Fehler), die fp16 bleiben
