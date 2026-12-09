@@ -348,7 +348,8 @@ def flux3_klein(t):
 def ideogram46(t):
     """Ideogram 4.6 dev (scripts\\ideogram46.py): text-to-image, or an edit of the reference images (output at the
     size of the first one, unchanged pixels restored from it). 12 steps without CFG. Stages: hd/hdfast/quality fp16
-    (both weight sets do not fit next to each other), speed/superspeed W8A8 with the Hadamard rotation."""
+    (both weight sets do not fit next to each other), speed W8A8 with the Hadamard rotation, superspeed plus int8
+    Q·K^T in the attention."""
     import worker  # first: puts musubi-tuner and scripts on sys.path
     import flash_gfx906
     import ideogram46 as ig
@@ -397,8 +398,9 @@ def ideogram46(t):
         z["ae"] = vae_schnell.Vae(flux2_utils.load_ae(ae_pfad, dtype=torch.float32, device=device,
                                                       disable_mmap=True).eval())
     modell, ae = z["modell"], z["ae"]
-    flash_gfx906.TURBO, w8a8.AKTIV, w8a8.GLATT = False, satz == "int8", False
-    flash_gfx906.waehle("v7")  # head_dim 256: the v6 kernel (scripts\flash_gfx906.py _hd256)
+    # superspeed: int8 Q·K^T (scripts\flash_turbo.py, head_dim 256); otherwise the v6 kernel for head_dim 256
+    flash_gfx906.TURBO, w8a8.AKTIV, w8a8.GLATT = stufe == "superspeed", satz == "int8", False
+    flash_gfx906.waehle("v7")
     vae_schnell.setze("fp16")
     a = ae.fuer("fp16")
     ref_tok, grids = None, []
@@ -430,7 +432,7 @@ def ideogram46(t):
                 zz = zz + (plan[i + 1] - plan[i]) * v
                 fortschritt(i + 1, schritte, "denoise")
     finally:
-        w8a8.AKTIV = False
+        w8a8.AKTIV, flash_gfx906.TURBO = False, False
     t_entr = time.time() - t0
     del basis, cos, sin
     frei()

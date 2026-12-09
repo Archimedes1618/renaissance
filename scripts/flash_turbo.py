@@ -354,8 +354,33 @@ def _funzione(nome):
         return _mod[nome]
 
 
-def _lancia(nome, griglia, nt, argomenti):
-    f = _funzione(nome)
+# head_dim 256 (Ideogram 4.6, 09.12.2026): derselbe v6-Quelltext mit HEAD_DIM 256 und 64 Queries je Workgroup
+# (LDS 61 KB; BR 128 ist 12 % langsamer). Ideogram-Form 18 Koepfe: L 4116 27,6 ms (v6 fp16 34,3), L 16500 426 ms
+# (538); Fehler gegen fp32 1,0e-2 wie bei 128. Eigenes Modul, unabhaengig von setze_variante.
+BR_256 = 64
+_mod256 = {}
+
+
+def _funzione256(nome):
+    global _hip
+    with _lock:
+        if not _mod256:
+            if _hip is None:
+                _hip = ctypes.CDLL("amdhip64.dll")
+                _hip.hipModuleLaunchKernel.argtypes = [vp] + [ctypes.c_uint] * 7 + [vp, vp, vp]
+            codice = _fa.compila(QUELLE_V6.replace("#define BR 128", f"#define BR {BR_256}"), 256)
+            mod = vp()
+            assert _hip.hipModuleLoadData(ctypes.byref(mod), codice) == 0
+            _mod256["mod"], _mod256["codice"] = mod, codice
+            for n in ("fa_quant", "fa_turbo"):
+                f = vp()
+                assert _hip.hipModuleGetFunction(ctypes.byref(f), mod, n.encode()) == 0
+                _mod256[n] = f
+        return _mod256[nome]
+
+
+def _lancia(nome, griglia, nt, argomenti, d=128):
+    f = _funzione(nome) if d == 128 else _funzione256(nome)
     args = (vp * len(argomenti))(*[ctypes.cast(ctypes.byref(x), vp) for x in argomenti])
     rc = _hip.hipModuleLaunchKernel(f, griglia[0], griglia[1], 1, nt, 1, 1, 0,
                                     vp(torch.cuda.current_stream().cuda_stream), args, None)
@@ -364,7 +389,7 @@ def _lancia(nome, griglia, nt, argomenti):
 
 
 def _quantizza(x, media, fattore):
-    """x [B,H,S,128] fp16 -> (int8 gepackt [B*H*S, 32] als int32, Skalen [B*H*S] fp32)."""
+    """x [B,H,S,D] fp16 (D 128 oder 256) -> (int8 gepackt [B*H*S, D/4] als int32, Skalen [B*H*S] fp32)."""
     B, H, S, D = x.shape
     n = B * H * S
     x8 = torch.empty(n, D // 4, device=x.device, dtype=torch.int32)
@@ -373,19 +398,19 @@ def _quantizza(x, media, fattore):
     _lancia("fa_quant", ((n + 255) // 256, 1), 256,
             [p(x), *[ctypes.c_longlong(s) for s in x.stride()[:3]], ctypes.c_int(H), ctypes.c_int(S),
              ctypes.c_longlong(n), vp(media.data_ptr()) if media is not None else vp(0), ctypes.c_float(fattore),
-             p(x8), p(sc)])
+             p(x8), p(sc)], D)
     return x8, sc
 
 
 def unterstuetzt(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False):
-    return (attn_mask is None and not dropout_p and not is_causal and q.dim() == 4 and q.shape[-1] == 128
+    return (attn_mask is None and not dropout_p and not is_causal and q.dim() == 4 and q.shape[-1] in (128, 256)
             and q.dtype == k.dtype == v.dtype == torch.float16 and q.is_cuda and k.shape == v.shape
             and q.shape[1] % k.shape[1] == 0 and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
             and all(s % 8 == 0 for t in (q, k, v) for s in t.stride()[:3]))
 
 
 def turbo(q, k, v, scala=None):
-    """Attention mit int8-Q·K^T. q,k,v: [B,H,S,128] fp16 (letzte Dim. dicht). Ausgabe [B,H,Sq,128] fp16."""
+    """Attention mit int8-Q·K^T. q,k,v: [B,H,S,D] fp16, D 128 oder 256 (letzte Dim. dicht). Ausgabe [B,H,Sq,D]."""
     B, H, Sq, D = q.shape
     Hk, Sk = k.shape[1], k.shape[2]
     sc = scala if scala is not None else D ** -0.5
@@ -394,9 +419,10 @@ def turbo(q, k, v, scala=None):
     k8, sk = _quantizza(k, media, 1.0)
     o = torch.empty(B, H, Sq, D, device=q.device, dtype=torch.float16)
     p = lambda t: vp(t.data_ptr())
-    _lancia("fa_turbo", ((Sq + 127) // 128, B * H), 512,
+    br = 128 if D == 128 else BR_256
+    _lancia("fa_turbo", ((Sq + br - 1) // br, B * H), 512,
             [p(q8), p(k8), p(v), p(sq), p(sk), p(o), *[ctypes.c_longlong(s) for s in v.stride()[:3]],
-             ctypes.c_int(H), ctypes.c_int(H // Hk), ctypes.c_int(Sq), ctypes.c_int(Sk)])
+             ctypes.c_int(H), ctypes.c_int(H // Hk), ctypes.c_int(Sq), ctypes.c_int(Sk)], D)
     return o
 
 

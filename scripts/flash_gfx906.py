@@ -355,7 +355,7 @@ def sdpa_fa(q, k, v, scala=None):
     if q.device.index not in _geprueft:  # einmal pro Geraet: laufen die HIP-Kernel auf derselben Karte?
         pruefe_geraet(q.device)
         _geprueft.add(q.device.index)
-    if TURBO and q.shape[-1] == 128 and not (torch.is_grad_enabled()
+    if TURBO and q.shape[-1] in (128, 256) and not (torch.is_grad_enabled()
                                              and (q.requires_grad or k.requires_grad or v.requires_grad)):
         import flash_turbo
 
