@@ -233,6 +233,8 @@ def _avanti128(variante):
             return
         if vorher is not None and ("fa_avanti", 128) in _fa._funzioni:
             _UEBERSETZT[vorher] = _fa._funzioni[("fa_avanti", 128)]
+        if vorher is not None and ("fa_avanti", 256) in _fa._funzioni:
+            _UEBERSETZT_256[_hd256(vorher)] = _fa._funzioni[("fa_avanti", 256)]
         AVANTI128 = variante
         _fa.kernel, _fa.avanti = _KERNEL_ORIG, _AVANTI_ORIG
         if variante != "alt":
@@ -252,9 +254,13 @@ def _avanti128(variante):
 
                 _fa.avanti = avanti
 
-            def kernel(nome, head_dim, _src=src, _nt=nt, _br=br):
+            src256 = _v6(_fa.SORGENTE_AVANTI_256) if _hd256(variante) == "v6" else None
+
+            def kernel(nome, head_dim, _src=src, _nt=nt, _br=br, _src256=src256):
                 if nome == "fa_avanti" and head_dim == 128:
                     return (f"#define NT {_nt}\n" + _src, _nt, _br)
+                if nome == "fa_avanti" and head_dim == 256 and _src256:
+                    return ("#define NT 512\n" + _src256, 512, 64)
                 return _KERNEL_ORIG(nome, head_dim)
 
             _fa.kernel = kernel
@@ -262,11 +268,24 @@ def _avanti128(variante):
             _fa._funzioni[("fa_avanti", 128)] = _UEBERSETZT[variante]
         else:
             _fa._funzioni.pop(("fa_avanti", 128), None)
+        if _hd256(variante) in _UEBERSETZT_256:
+            _fa._funzioni[("fa_avanti", 256)] = _UEBERSETZT_256[_hd256(variante)]
+        else:
+            _fa._funzioni.pop(("fa_avanti", 256), None)
     if "flash_turbo" in sys.modules:  # Turbo-Kernel passend mitwechseln (v7-Bauart nur bei "v7")
         sys.modules["flash_turbo"].setze_variante(variante)
 
 
+def _hd256(variante):
+    """Vorwaertskernel fuer head_dim 256 (Ideogram 4.6: 18 Koepfe x 256) je Variante: bei "v6"/"v7" der v6-Quelltext
+    mit 512 Threads, 64 Queries x 32 Keys (09.12.2026: 34,3 statt 40,3 ms bei L 4116, 9,1 statt 7,7 TF; Fehler gegen
+    fp32 gleich La Ruotas KERNEL_256, 2,8e-4). v7 rechnet bei 256 falsch (LDS-Aufteilung fuer 128 gebaut). Sonst
+    La Ruotas KERNEL_256 ("alt")."""
+    return "v6" if variante in ("v6", "v7") else "alt"
+
+
 _KERNEL_ORIG, _AVANTI_ORIG = _fa.kernel, _fa.avanti
+_UEBERSETZT_256 = {}  # "v6"/"alt" -> uebersetzter Vorwaertskernel D=256
 _UEBERSETZT = {}  # Variante -> uebersetzter Vorwaertskernel D=128 (Eintrag aus _fa._funzioni)
 _avanti128(os.environ.get("FT_FLASH_AVANTI128", "alt"))
 

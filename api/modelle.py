@@ -50,6 +50,16 @@ QUELLEN = {
         "dateien": ["model.safetensors", "ae.safetensors", "text_encoder/*"],
         "pflicht": ["model.safetensors", "ae.safetensors", "text_encoder/model-00001-of-00002.safetensors"],
     },
+    "ideogram-4.6-dev": {
+        "repo": "ideogram-ai/Ideogram-4.6-dev", "gated": True,
+        "lizenz": "Ideogram 4.6 Non-Commercial (commercial use under US$1M annual revenue)",
+        "dateien": ["transformer/*", "text_encoder/*", "tokenizer/*", "vae/*", "scheduler/*", "model_index.json",
+                    "model_licenses/*"],
+        "pflicht": ["transformer/diffusion_pytorch_model.safetensors.index.json",
+                    "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+                    "transformer/diffusion_pytorch_model-00002-of-00002.safetensors", "text_encoder/model.safetensors",
+                    "tokenizer/tokenizer.json", "vae/diffusion_pytorch_model.safetensors"],
+    },
     "wan22-ti2v-5b": {
         "repo": "Wan-AI/Wan2.2-TI2V-5B", "gated": False, "lizenz": "Apache-2.0",
         "dateien": ["diffusion_pytorch_model*", "config.json", "models_t5_umt5-xxl-enc-bf16.pth", "Wan2.2_VAE.pth",
@@ -100,6 +110,13 @@ MODELLE = {
         "name": "FLUX 3 Image Klein", "aufgabe": "image", "quellen": ["flux3-image-klein"],
         "beschreibung": "FLUX 3 distilled image model, 16 steps.",
         "schritte": 16, "guidance": 1.0, "loras": False, "referenzen": False,
+    },
+    "ideogram-4.6-dev": {
+        "name": "Ideogram 4.6 dev", "aufgabe": "image", "quellen": ["ideogram-4.6-dev"],
+        "beschreibung": "Image editing and text-to-image, 12 steps without CFG, strong at lettering. With reference "
+                        "images it edits the first one (output at its size, unchanged pixels kept). Licence: "
+                        "non-commercial, commercial use under US$1M annual revenue.",
+        "schritte": 12, "guidance": 1.0, "loras": False, "referenzen": True,
     },
     "wan22-ti2v-5b": {
         "name": "Wan 2.2 TI2V 5B", "aufgabe": "video", "quellen": ["wan22-ti2v-5b"],
@@ -181,7 +198,7 @@ def katalog(cfg=None):
 
 
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
-GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3,
+GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
                "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1}
 
 

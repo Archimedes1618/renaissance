@@ -193,6 +193,11 @@ class Text3(TextWeiche):
         return self.te(p)
 
 
+class TextIdeogram(TextWeiche):
+    def _kodiere(self, p):  # p = (prompt, text_zu_bild)
+        return self.te(p[0], p[1])
+
+
 def flux2_9b(t):
     import worker  # first: puts musubi-tuner and scripts on sys.path
     from musubi_tuner.flux_2 import flux2_utils
@@ -334,6 +339,110 @@ def flux3_klein(t):
     a = ae.fuer("fp16")
     with torch.no_grad():
         pixel = a.decode(latent.to(device, a.dtype))[0].float().cpu()
+    meta = {**t.get("meta", {}), "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
+    png_speichern(pixel, t["out_path"], meta)
+    return meta
+
+
+# --- Ideogram 4.6 dev --------------------------------------------------------------------------------------------
+def ideogram46(t):
+    """Ideogram 4.6 dev (scripts\\ideogram46.py): text-to-image, or an edit of the reference images (output at the
+    size of the first one, unchanged pixels restored from it). 12 steps without CFG. Stages: hd/hdfast/quality fp16
+    (both weight sets do not fit next to each other), speed/superspeed W8A8 with the Hadamard rotation."""
+    import worker  # first: puts musubi-tuner and scripts on sys.path
+    import flash_gfx906
+    import ideogram46 as ig
+    import vae_schnell
+    import w8a8
+    from musubi_tuner.flux_2 import flux2_utils
+
+    ordner = modelle.pfade("ideogram-4.6-dev")["ideogram-4.6-dev"]
+    stufe = t.get("turbo") or "speed"
+    satz = "int8" if stufe in ("speed", "superspeed") else "fp16"
+    schritte = int(t.get("steps") or ig.SCHRITTE)
+    device = karte()
+    t_start = time.time()
+    z = ZUSTAND.setdefault("ideogram-4.6-dev", {})
+    if "text" not in z:
+        z["text"] = TextIdeogram(lambda dev: ig.TextEncoder(ordner, dev), park_max_gb=0)  # 16 GB: not parked
+
+    refs = [Image.open(r).convert("RGB") for r in (t.get("ref_images") or [])]
+    if refs:
+        breite, hoehe = ig.ausgabe_groesse(*refs[0].size)
+    else:
+        breite, hoehe = int(t["width"]), int(t["height"])
+
+    def dit_weg(stark=False):
+        if z.get("modell") is not None and (stark or z.get("satz") != "int8"):
+            z["modell"] = None
+            frei()
+
+    fortschritt(0, schritte, "text")
+    llm, n_text = z["text"].kodiere([(t["prompt"], not refs)], device, dit_weg)[0]
+    if z.get("modell") is None or z.get("satz") != satz:
+        z["modell"] = None
+        frei()
+        fortschritt(0, schritte, "load")
+        modell = ig.laden(ordner, device)
+        if satz == "int8":
+            w8a8.einbauen(modell, danach_fp16=True, praefixe=ig.BLOCK_PRAEFIXE, had=HADAMARD)
+            for m in modell.modules():
+                if getattr(m, "_w8_eingebaut", False):
+                    m.weight.data = torch.empty(0, dtype=torch.float16, device=device)
+        ig.w13_verbinden(modell)
+        frei()
+        z.update(modell=modell, satz=satz)
+    if z.get("ae") is None:
+        ae_pfad = ig.vae_bfl(ordner, os.path.join(modelle.CACHE_DIR, "ideogram46-ae-bfl.safetensors"))
+        z["ae"] = vae_schnell.Vae(flux2_utils.load_ae(ae_pfad, dtype=torch.float32, device=device,
+                                                      disable_mmap=True).eval())
+    modell, ae = z["modell"], z["ae"]
+    flash_gfx906.TURBO, w8a8.AKTIV, w8a8.GLATT = False, satz == "int8", False
+    flash_gfx906.waehle("v7")  # head_dim 256: the v6 kernel (scripts\flash_gfx906.py _hd256)
+    vae_schnell.setze("fp16")
+    a = ae.fuer("fp16")
+    ref_tok, grids = None, []
+    if refs:
+        teile = []
+        for img in refs:
+            img = img.resize(ig.referenz_groesse(*img.size), Image.BICUBIC)
+            px = torch.from_numpy(np.asarray(img).copy()).float().div(127.5).sub(1).permute(2, 0, 1).to(device)
+            with torch.no_grad():
+                tok, grid = ig.referenz_kodieren(ae.fuer("fp32"), px)  # the fp16 copy holds only the decoder
+            teile.append(tok)
+            grids.append(grid)
+        ref_tok = torch.cat(teile, 0)
+        if ref_tok.shape[0] > ig.MAX_REF_TOKEN:
+            raise ValueError(f"The reference images need {ref_tok.shape[0]} tokens; Ideogram allows at most "
+                             f"{ig.MAX_REF_TOKEN}. Use fewer or smaller reference images.")
+    n_ref = 0 if ref_tok is None else ref_tok.shape[0]
+    gh, gw = hoehe // ig.PIXEL_JE_TOKEN, breite // ig.PIXEL_JE_TOKEN
+    pos, _ = ig.positionen(n_text, gh, gw, grids)
+    cos, sin = ig.mrope(pos, device)
+    plan = ig.zeitplan(breite, hoehe, schritte)
+    zz = torch.randn(gh * gw, ig.IN_KANAELE, generator=torch.Generator().manual_seed(int(t["seed"]))).to(device)
+    t0 = time.time()
+    try:
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            basis = ig.bedingung(modell, llm, ref_tok, n_text, n_ref, gh * gw)
+            for i in range(schritte):
+                v = ig.vorwaerts(modell, zz, basis, n_text + n_ref, cos, sin, plan[i])
+                zz = zz + (plan[i + 1] - plan[i]) * v
+                fortschritt(i + 1, schritte, "denoise")
+    finally:
+        w8a8.AKTIV = False
+    t_entr = time.time() - t0
+    del basis, cos, sin
+    frei()
+    fortschritt(schritte, schritte, "decode")
+    with torch.no_grad():
+        pixel = ig.dekodieren(a, zz, gh, gw).cpu()
+    if refs:
+        bild = Image.fromarray(((pixel + 1) * 127.5).round().to(torch.uint8).permute(1, 2, 0).numpy())
+        if bild.size != refs[0].size:
+            bild = bild.resize(refs[0].size, Image.BICUBIC)
+        bild = ig.snapback(bild, refs[0])
+        pixel = torch.from_numpy(np.asarray(bild).copy()).float().div(127.5).sub(1).permute(2, 0, 1)
     meta = {**t.get("meta", {}), "timings": {"denoise_s": round(t_entr, 2), "total_s": round(time.time() - t_start, 2)}}
     png_speichern(pixel, t["out_path"], meta)
     return meta
@@ -703,7 +812,8 @@ def flung_text(t):
     return {**t.get("meta", {}), **r, "kind": "text"}
 
 
-PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "wan22-ti2v-5b": wan22,
+PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
+             "wan22-ti2v-5b": wan22,
              "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}

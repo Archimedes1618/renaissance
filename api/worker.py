@@ -648,7 +648,8 @@ def main():
                 sys.exit(3)
 
 
-PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "wan22-ti2v-5b", "longcat-avatar-1.6", "flung-8b")
+PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "ideogram-4.6-dev", "wan22-ti2v-5b", "longcat-avatar-1.6",
+                    "flung-8b")
 PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
 
 
