@@ -354,9 +354,9 @@ def _funzione(nome):
         return _mod[nome]
 
 
-# head_dim 256 (Ideogram 4.6, 09.12.2026): derselbe v6-Quelltext mit HEAD_DIM 256 und 64 Queries je Workgroup
-# (LDS 61 KB; BR 128 ist 12 % langsamer). Ideogram-Form 18 Koepfe: L 4116 27,6 ms (v6 fp16 34,3), L 16500 426 ms
-# (538); Fehler gegen fp32 1,0e-2 wie bei 128. Eigenes Modul, unabhaengig von setze_variante.
+# head_dim 256 (Ideogram 4.6, 10.12.2026): der v7-Quelltext (64 Keys je Block, V^T-Vorauslesen) mit HEAD_DIM 256 und
+# 64 Queries je Workgroup (LDS 59,9 KB). Ideogram-Form 18 Koepfe: L 4116 20,9 ms (v6-Bauart 27,6, fp16 v7 30,3),
+# L 16500 322 ms (426, 476); Fehler gegen fp32 1,0e-2 wie bei 128. Eigenes Modul, unabhaengig von setze_variante.
 BR_256 = 64
 _mod256 = {}
 
@@ -368,7 +368,7 @@ def _funzione256(nome):
             if _hip is None:
                 _hip = ctypes.CDLL("amdhip64.dll")
                 _hip.hipModuleLaunchKernel.argtypes = [vp] + [ctypes.c_uint] * 7 + [vp, vp, vp]
-            codice = _fa.compila(QUELLE_V6.replace("#define BR 128", f"#define BR {BR_256}"), 256)
+            codice = _fa.compila(QUELLE_V7.replace("#define BR 128", f"#define BR {BR_256}"), 256)
             mod = vp()
             assert _hip.hipModuleLoadData(ctypes.byref(mod), codice) == 0
             _mod256["mod"], _mod256["codice"] = mod, codice

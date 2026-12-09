@@ -171,7 +171,7 @@ def _v7(src):
             vz[n] = (k + 1 < Sk) ? *(const unsigned int*)(Vp + (i64)(k + 1) * vs_ + 2 * vc) : 0u;
         }
 """, """        static_assert((BC / 2) * (D2 / 4) == NT, "V-Load: ein Paar x 4 Spalten je Thread");
-        const int vp_ = t >> 4, vg_ = t & 15, vk0 = c0 + 2 * vp_;
+        const int vp_ = t / (D2 / 4), vg_ = t % (D2 / 4), vk0 = c0 + 2 * vp_;  /* D2/4 Gruppen zu 8 Werten (128: 16) */
         u4 vA = {0u, 0u, 0u, 0u}, vB = {0u, 0u, 0u, 0u};
         if (vk0 < Sk) vA = *(const u4*)(Vp + (i64)vk0 * vs_ + 8 * vg_);
         if (vk0 + 1 < Sk) vB = *(const u4*)(Vp + (i64)(vk0 + 1) * vs_ + 8 * vg_);
@@ -254,7 +254,7 @@ def _avanti128(variante):
 
                 _fa.avanti = avanti
 
-            src256 = _v6(_fa.SORGENTE_AVANTI_256) if _hd256(variante) == "v6" else None
+            src256 = {"v6": _v6, "v7": _v7}.get(_hd256(variante), lambda q: None)(_fa.SORGENTE_AVANTI_256)
 
             def kernel(nome, head_dim, _src=src, _nt=nt, _br=br, _src256=src256):
                 if nome == "fa_avanti" and head_dim == 128:
@@ -277,11 +277,11 @@ def _avanti128(variante):
 
 
 def _hd256(variante):
-    """Vorwaertskernel fuer head_dim 256 (Ideogram 4.6: 18 Koepfe x 256) je Variante: bei "v6"/"v7" der v6-Quelltext
-    mit 512 Threads, 64 Queries x 32 Keys (09.12.2026: 34,3 statt 40,3 ms bei L 4116, 9,1 statt 7,7 TF; Fehler gegen
-    fp32 gleich La Ruotas KERNEL_256, 2,8e-4). v7 rechnet bei 256 falsch (LDS-Aufteilung fuer 128 gebaut). Sonst
-    La Ruotas KERNEL_256 ("alt")."""
-    return "v6" if variante in ("v6", "v7") else "alt"
+    """Vorwaertskernel fuer head_dim 256 (Ideogram 4.6: 18 Koepfe x 256) je Variante, 512 Threads, 64 Queries x 32 Keys
+    (BC 32 wegen des V-Ladewegs: (BC/2) * (D2/4) = NT). Bei L 4116: La Ruotas KERNEL_256 ("alt") 40,3 ms, v6 34,3 ms,
+    v7 30,3 ms (10,3 TF); bei L 16500: 632 / 538 / 476 ms. Fehler gegen fp32 bei allen 2,8e-4 (10.12.2026; v7 brauchte
+    die allgemeine V-Zuordnung t / (D2/4) statt t >> 4). 128 Queries sprengen die LDS."""
+    return variante if variante in ("v6", "v7") else "alt"
 
 
 _KERNEL_ORIG, _AVANTI_ORIG = _fa.kernel, _fa.avanti

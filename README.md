@@ -32,7 +32,7 @@ slower still.
 | FLUX.2 klein 4B (distilled) | image, 8 steps, 1024 / 2048 px | 26.2 s / 163 s | 10.7 s / 66 s | **2.4× / 2.5×** |
 | FLUX.2 klein 9B (distilled) | image, 8 steps, 1024 / 2048 px | 59.2 s / 397 s | 23.1 s / 143 s | **2.6× / 2.8×** |
 | FLUX 3 Image Klein | image, 16 steps, 1024 / 2048 px | 59.2 s / 416 s | 23.7 s / 167 s | **2.5× / 2.5×** |
-| Ideogram 4.6 dev (9.3B) | image and editing, 12 steps, 1024 / 2048 px | 79 s / – | 35 s / 265 s ² | **2.2×** |
+| Ideogram 4.6 dev (9.3B) | image and editing, 12 steps, 1024 / 2048 px | 79 s / – | 33 s / 224 s ² | **2.4×** |
 | Wan 2.2 TI2V-5B | video 720p, 33 frames, 50 steps, CFG | 799 s | 355 s (one card), 180 s (two cards) | **2.3×**, **4.4×** on two cards |
 | Wan 2.2 TI2V-5B | video 720p, 121 frames (5 s), two cards | – | 20 min denoising, about 26 min per clip | – |
 | LongCat-Video-Avatar 1.6 (13.6B) | talking video from photo + audio, 736×544, per step | 276 s ¹ | 109 s (one card), 60 s (two cards, context parallel) | **2.5×** ¹, **4.5×** ¹ on two cards |
@@ -43,7 +43,7 @@ slower still.
 measured at every stage under identical conditions (5.75 s baseline, 2.34 s `superspeed`) and multiplied by 48
 blocks. The same projection gives 112 s for `superspeed`, 3 % above the 109 s measured in the real run.
 
-² Ideogram: at 2048 px the baseline was not measured; `hd` takes 455 s there. `quality` runs like `hd`, because the
+² Ideogram: at 2048 px the baseline was not measured; `hd` takes 430 s there. `quality` runs like `hd`, because the
 fp16 and int8 weight sets do not fit on one card together.
 
 Reports with all numbers, settings and image comparisons (German):
