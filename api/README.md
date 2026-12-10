@@ -321,23 +321,31 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 | `klein-base-4b`, `klein-4b` (also `flux2-klein-base-4b`, `flux2-klein-4b`) | image | everything listed above |
 | `flux2-klein-9b` | image | `width`, `height` (multiples of 16, up to 2048), `steps` (8), `guidance` (1.0) |
 | `flux3-image-klein` | image | `width`, `height`, `steps` (16) |
+| `ideogram-4.6-dev` | image or edit | `width`, `height` (multiples of 16, up to 2048), `steps` (12); optional `init_image` (also `init_images` / `reference_images`, up to 4) = **edit**: the model edits the first image, the output takes its size and keeps the pixels the edit does not touch; `ref_max_pixels` (default from Settings, 1 MP; 0 = no cap) |
 | `wan22-ti2v-5b` | video (MP4, 24 fps) | `width`, `height` (multiples of 32, default 1280×704), `frames` (4k+1, 5–121) or `duration` (s), `steps` (50), `guidance` (5.0), `negative_prompt`, optional `init_image` = start image (image-to-video) |
 | `longcat-avatar-1.6` | avatar (MP4 with sound, 25 fps) | `init_image` (one photo), `audio` (Base64/data URL of WAV, MP3, FLAC, OGG or M4A), `max_seconds` (0 = whole clip) |
 
 - **Stages** (`turbo`): `hd`, `hdfast`, `quality`, `speed`, `superspeed`.
   - Images and video: default `speed`.
   - Avatar: only `speed` and `superspeed` (default), because the fp16 weights do not fit on one card.
+  - Ideogram: `quality` runs like `hd` (the fp16 and int8 weight sets do not fit on one card together); `superspeed`
+    adds int8 Q·Kᵀ in the attention. 1024 px: `hd` 71 s, `speed` 37 s, `superspeed` 33 s of denoising.
 - **Running:** the worker frees its card for these models and hands the job to a pipeline process on that card
   (`api\pipelines.py --dienst`).
   - **The process stays alive for further jobs of the same model.** For the image models, transformer and VAE stay on
     the card and encoded prompts are cached, so only the first job loads. Measured on one MI60, 1024 px, superspeed:
     - FLUX 3 Klein: first job 95 s, further jobs 24–28 s.
     - FLUX.2 klein 9B: first job 185 s, further jobs 24 s.
+    - Ideogram 4.6 dev: first job about 2.5 min; the same prompt again (another seed) about 35 s; a new prompt adds
+      about 50 s, because its 16 GB text encoder does not fit next to the transformer and is loaded per new prompt.
+      An edit with a 1-MP reference image takes about 47 s of denoising.
   - **Wan and LongCat** still load in phases per job, because their parts do not fit on one card together; the
     process stays warm.
   - **Switching back:** a FLUX.2 job, or a job for another model, ends the pipeline process first. FLUX.2 is then
     loaded again.
-  - The server prefers jobs for the model that is already loaded on a card.
+  - **Jobs stay on the card that has the model loaded** (since 10.12.2026): another card does not take them while
+    that worker is ready or busy, so the weights and the prompt cache are reused. They run one at a time anyway.
+    If no card has the model, or its worker is gone, any card takes the job.
   - Only one job of these large models runs at a time, because loading them goes through the 32 GB of RAM.
 - **Image-to-video (Wan):** with `init_image` the image becomes the first frame. It is scaled to cover `width` ×
   `height` and center-cropped. Its latent frame keeps timestep 0 in every step, as in Wan's own TI2V code.
@@ -422,6 +430,46 @@ $key = (Get-Content C:\flux-train\api\config.json -Raw | ConvertFrom-Json).api_k
 $h = @{ Authorization = "Bearer $key" }
 Invoke-RestMethod http://127.0.0.1:8888/api/inference/images/status -Headers $h
 ```
+
+**Von einem anderen Rechner im Heimnetz** (Adresse und Schlüssel siehe „Heimnetz“): Auftrag als Job schicken,
+Status abfragen, Bild holen. Die Bilddateien selbst brauchen keinen Schlüssel.
+
+```powershell
+$srv = "http://192.168.0.98:8888"; $h = @{ Authorization = "Bearer <api_key>" }
+# Text-zu-Bild mit Ideogram (superspeed), zwei Seeds
+$body = @{ name = "remote"; items = @(@{ model = "ideogram-4.6-dev"; prompt = "a lighthouse at dusk, poster with the title 'NORTH'";
+           width = 1024; height = 1024; seeds = @(1, 2); turbo = "superspeed" }) } | ConvertTo-Json -Depth 5
+$job = Invoke-RestMethod "$srv/api/jobs" -Method Post -Headers $h -ContentType application/json -Body $body
+# Edit: Referenzbild als data-URL (Ausgabe in dessen Größe)
+$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\bilder\foto.png"))
+$edit = @{ items = @(@{ model = "ideogram-4.6-dev"; prompt = "Change the jacket to dark green, keep everything else the same";
+           init_image = "data:image/png;base64,$b64"; turbo = "speed" }) } | ConvertTo-Json -Depth 5
+$job2 = Invoke-RestMethod "$srv/api/jobs" -Method Post -Headers $h -ContentType application/json -Body $edit
+# Status und Ergebnis
+$st = Invoke-RestMethod "$srv/api/jobs/$($job.job_id)" -Headers $h      # status: queued/running/done/error
+$st.tasks | ForEach-Object { if ($_.image) { Invoke-WebRequest "$srv$($_.image.url)" -OutFile "$($_.image.id).png" } }
+```
+
+Python:
+
+```python
+import base64, time, requests
+SRV, H = "http://192.168.0.98:8888", {"Authorization": "Bearer <api_key>"}
+item = {"model": "ideogram-4.6-dev", "prompt": "Make the sky stormy, keep everything else the same", "turbo": "speed",
+        "init_image": "data:image/png;base64," + base64.b64encode(open("foto.png", "rb").read()).decode()}
+job = requests.post(f"{SRV}/api/jobs", headers=H, json={"name": "remote", "items": [item]}).json()
+while (st := requests.get(f"{SRV}/api/jobs/{job['job_id']}", headers=H).json())["status"] in ("queued", "running"):
+    time.sleep(5)
+for t in st["tasks"]:
+    if t.get("image"):
+        open(t["image"]["id"] + ".png", "wb").write(requests.get(SRV + t["image"]["url"]).content)
+    elif t["error"]:
+        print("Fehler:", t["error"])
+```
+
+Andere Modelle gehen genauso; `model` und die Parameter stehen in der Tabelle unter „More models“. Videos und
+Avatare liegen unter `image.url` als MP4 (Vorschaubild `preview_url`). Welche Modelle bereitstehen, zeigt
+`GET /api/catalog`.
 
 Python (Testclient): `python C:\flux-train\api\test_api.py status|lauf|gleich|aktion [http://host:8888]`
 
