@@ -371,6 +371,19 @@ def baue_media_tasks(body, job_id, mid):
         params["width"], params["height"] = zahl("width", int, 1024, 256, 2048), zahl("height", int, 1024, 256, 2048)
         if params["width"] % 16 or params["height"] % 16:
             raise HTTPException(400, "width and height must be multiples of 16")
+        bilder = (_als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []) + \
+            (_als_liste(body.get("reference_images")) or [])
+        if bilder and not kat["referenzen"]:
+            raise HTTPException(400, f"{kat['name']} takes no reference images")
+        if len(bilder) > 4:
+            raise HTTPException(400, "at most 4 reference images")
+        for b in bilder:  # edit: the model edits the first image (output at its size, see api\pipelines.py)
+            refs.append(_ref_speichern(b))
+        if refs:
+            # like FLUX.2: references above ref_max_pixels are scaled down (Settings: cap at 1 MP, 0 = no cap)
+            ref_max = body.get("ref_max_pixels")
+            ref_max = CFG["defaults"].get("ref_max_pixels", 1048576) if ref_max in (None, "") else ref_max
+            params["ref_max_pixels"] = zahl("ref_max_pixels", int, ref_max, 0, 16777216)
     elif art == "video":
         params["width"], params["height"] = zahl("width", int, 1280, 256, 1280), zahl("height", int, 704, 256, 1280)
         if params["width"] % 32 or params["height"] % 32:

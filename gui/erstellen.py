@@ -335,7 +335,7 @@ class CreateSeite(QtWidgets.QWidget):
         # FLUX.2 4B extras
         self.lora = QtWidgets.QComboBox()
         f.addRow("LoRA", self.lora)
-        self.referenz = self._datei_zeile("optional: reference image (FLUX.2 edit)", "Images (*.png *.jpg *.jpeg *.webp)")
+        self.referenz = self._datei_zeile("optional: reference image (edit)", "Images (*.png *.jpg *.jpeg *.webp)")
         f.addRow("Reference", self.referenz)
         # common
         self.stufe = QtWidgets.QComboBox()
@@ -490,7 +490,7 @@ class CreateSeite(QtWidgets.QWidget):
             self._zeile(feld, art == "avatar")
         self._zeile(self.negativ, art == "video" or (m is not None and m["id"] == "flux2-klein-base-4b"))
         self._zeile(self.lora, fl4)
-        self._zeile(self.referenz, fl4)
+        self._zeile(self.referenz, art == "image" and m is not None and bool(m.get("references")))
         self._zeile(self.schritte, art != "avatar")
         self._zeile(self.guidance, art != "avatar" and (m is None or m["default_guidance"] != 1.0))
 
@@ -565,11 +565,11 @@ class CreateSeite(QtWidgets.QWidget):
             if m["task"] == "image":
                 body["width"], body["height"] = self._masse()
                 body.update(steps=self.schritte.value(), guidance=round(self.guidance.value(), 2))
+                if m.get("references") and self.referenz.feld.text().strip():
+                    body["init_image"] = self._b64(self.referenz.feld.text().strip(), "image/png")
                 if m["id"] in FLUX2_4B:
                     if self.lora.currentIndex() > 0:
                         body["loras"] = [{"id": self.lora.currentText(), "weight": 1.0}]
-                    if self.referenz.feld.text().strip():
-                        body["init_image"] = self._b64(self.referenz.feld.text().strip(), "image/png")
                     if self.negativ.text().strip() and m["id"] == "flux2-klein-base-4b":
                         body["negative_prompt"] = self.negativ.text().strip()
             elif m["task"] == "video":

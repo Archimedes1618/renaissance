@@ -368,6 +368,11 @@ def ideogram46(t):
         z["text"] = TextIdeogram(lambda dev: ig.TextEncoder(ordner, dev), park_max_gb=0)  # 16 GB: not parked
 
     refs = [Image.open(r).convert("RGB") for r in (t.get("ref_images") or [])]
+    ref_max = int(t.get("ref_max_pixels") or 0)
+    if ref_max:  # Settings "cap reference images at 1 MP" (server default), like FLUX.2
+        refs = [r.resize((max(32, round(r.width * (ref_max / (r.width * r.height)) ** 0.5)),
+                          max(32, round(r.height * (ref_max / (r.width * r.height)) ** 0.5))), Image.LANCZOS)
+                if r.width * r.height > ref_max else r for r in refs]
     if refs:
         breite, hoehe = ig.ausgabe_groesse(*refs[0].size)
     else:

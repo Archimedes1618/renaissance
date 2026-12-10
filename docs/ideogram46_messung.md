@@ -98,7 +98,9 @@ die Katze, schon bei int8 allein empfindlich, ändert in superspeed Pose und Buc
 Mit Referenzbildern bearbeitet das Modell das erste Bild: Ausgabe in dessen Größe (Vielfache von 16), danach werden
 die Pixel, die die Änderung nicht betrifft, aus der Vorlage übernommen (Snapback wie im Original: geglättete
 Differenz, Schwelle, weicher Rand, Helligkeitsangleich im Lab-Raum). Referenzbilder: Seiten auf Vielfache von 32,
-höchstens 20 480 Referenz-Token (der Server skaliert sie vorher auf `ref_max_pixels`, Standard 1 MP).
+höchstens 20 480 Referenz-Token. Referenzbilder über `ref_max_pixels` (Einstellung „auf 1 MP begrenzen“, Standard an)
+werden vorher verkleinert, die Ausgabe folgt dann dem verkleinerten Bild. In der GUI: Create-Tab, Feld „Reference“
+(bis zu 4 Bilder über die API: `init_image`/`init_images`/`reference_images`).
 
 Getestet in speed: Hut der Katze grün mit Sternen, Plakat-Unterzeile auf „GLACIER 2026“ – jeweils nur die Änderung,
 der Rest unverändert (`docs\results\ideogram_edits.jpg`). Entrauschen 47 s bei 1024 px mit einem 1-MP-Referenzbild
