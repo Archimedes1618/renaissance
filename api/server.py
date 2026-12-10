@@ -915,10 +915,12 @@ def _partner_fuer(wid):
 
 def _waehle_task(cache, dit=None, aktiv=None, wid=None):
     queued = [Z.tasks[t] for t in Z.reihenfolge if Z.tasks[t]["status"] == "queued"]
-    # chat (kind "text"): leave it to a worker that has the model loaded already (FLUNG takes ~45 s to load and
-    # 17.6 GB of the card); only a worker that has it, or any worker if none has it, takes the request
+    # models of api\pipelines.py (chat and media: FLUNG, Ideogram, FLUX 3, 9B, Wan, LongCat): leave a job to the worker
+    # that has the model loaded already. Loading takes 30-150 s plus the text encoder for a new prompt (the prompt
+    # cache lives in that worker's pipeline process), and these jobs run one at a time anyway, so waiting for that
+    # worker costs nothing. Only a worker that has the model, or any worker if none has it, takes the job.
     geladen_bei = {w.get("dit") for x, w in WORKER.items() if x != wid and w.get("state") in ("ready", "busy")}
-    queued = [t for t in queued if t["params"].get("kind") != "text" or t["params"].get("model") == dit
+    queued = [t for t in queued if not t["params"].get("kind") or t["params"].get("model") == dit
               or t["params"].get("model") not in geladen_bei]
     gross_laeuft = any(t["status"] == "running" and t["params"].get("kind") for t in Z.tasks.values())
     if gross_laeuft:  # models of api\pipelines.py load through the 32 GB of RAM: one at a time
