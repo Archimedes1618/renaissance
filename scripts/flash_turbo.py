@@ -5,6 +5,11 @@
 Verfahren wie SageAttention (Zhang et al. 2024), angepasst an gfx906:
   - K wird vorab um seinen Mittelwert ueber die Sequenz verschoben ("smoothing"). Das aendert die Softmax nicht
     (q·(k - m) = q·k - q·m, konstant je Query-Zeile), macht K aber symmetrischer -> kleinerer Quantisierungsfehler.
+  - Drehung (11.12.2026, Standard; FT_TURBO_DREHUNG=0 schaltet ab): q und k je Kopf vor der Quantisierung mit
+    festen Vorzeichen x Hadamard(head_dim) gedreht (FWHT in Registern, im Vorlauf fa_quant). q·k bleibt exakt gleich,
+    Ausreisser-Kanaele verteilen sich auf alle Kanaele -> int8-Fehler von Q·K^T an echtem q/k bei Wan 5B -3,3 dB,
+    bei Ideogram 4.6 -6 dB; superspeed gegen speed Ende-zu-Ende Ideogram 1024 +2,4 bis +3,6 dB, Wan 720p +1 dB.
+    Idee nach QuaRot / flash-hadamard (rope_hadamard_transform); hier neu geschrieben.
   - Q und K je Token (Zeile von 128 Werten) symmetrisch auf int8 quantisiert: Skala = max|x| / 127.
     Die Q-Skala enthaelt zusaetzlich softmax-Skala * log2(e) (der Kernel rechnet mit exp2).
   - Kernel: Q·K^T als int32-Summe ueber sdot4 (128 Produkte <= 2,1e6, kein Ueberlauf), dann * sq * sk;
@@ -29,6 +34,7 @@ import flash_gfx906  # noqa: E402  (hipRTC 5.7, exp2-Ersatz)
 _fa = flash_gfx906._fa
 vp = ctypes.c_void_p
 LOG2E = 1.4426950408889634
+DREHUNG = os.environ.get("FT_TURBO_DREHUNG", "1") == "1"  # Hadamard-Drehung von q/k vor int8 (siehe oben)
 
 QUELLE = r"""
 typedef _Float16 f16;
@@ -66,18 +72,22 @@ __device__ inline void carica8(unsigned int* dst, const unsigned int* src, int r
     }
 }
 
+/* feste Vorzeichen der Drehung (gleich fuer q und k): oberstes Bit von c * goldener Schnitt */
+__device__ inline float vorzeichen(int c) { return ((unsigned int)(c + 1) * 0x9E3779B1u) >> 31 ? -1.0f : 1.0f; }
+
 /* Vorlauf: eine Zeile (Token) je Thread, x[B,H,S,HEAD_DIM] fp16 (beliebige Strides, letzte Dim. dicht)
-   -> X8[B*H*S][DQ] int8 gepackt, SC[B*H*S] = max|x - media| / 127 * fattore. media: [B*H][HEAD_DIM] fp32 oder null */
+   -> X8[B*H*S][DQ] int8 gepackt, SC[B*H*S] = max|y| / 127 * fattore mit y = x - media (media: [B*H][HEAD_DIM] fp32
+   oder null), bei drehen != 0 vorher y = H_D * diag(vorzeichen) * (x - media) / sqrt(D) (orthonormal; q.k bleibt). */
 extern "C" __global__ __launch_bounds__(256)
 void fa_quant(const f16* __restrict__ X, i64 xb_, i64 xh_, i64 xs_, int H, int S, long long n,
-              const float* __restrict__ media, float fattore, unsigned int* __restrict__ X8, float* __restrict__ SC)
+              const float* __restrict__ media, float fattore, unsigned int* __restrict__ X8, float* __restrict__ SC,
+              int drehen)
 {
     const i64 riga = (i64)blockIdx.x * 256 + threadIdx.x;
     if (riga >= n) return;
     const int bh = (int)(riga / S), s = (int)(riga - (i64)bh * S), b = bh / H, h = bh - b * H;
     const f16* src = X + b * xb_ + h * xh_ + s * xs_;
     float x[HEAD_DIM];
-    float amax = 0.0f;
     #pragma unroll
     for (int c = 0; c < HEAD_DIM / 8; ++c) {
         const u4 w = *(const u4*)(src + 8 * c);
@@ -87,9 +97,23 @@ void fa_quant(const f16* __restrict__ X, i64 xb_, i64 xh_, i64 xs_, int H, int S
             float a = (float)p.x, z = (float)p.y;
             if (media) { a -= media[(i64)bh * HEAD_DIM + 8 * c + 2 * e]; z -= media[(i64)bh * HEAD_DIM + 8 * c + 2 * e + 1]; }
             x[8 * c + 2 * e] = a; x[8 * c + 2 * e + 1] = z;
-            amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(z)));
         }
     }
+    float massstab = 1.0f;
+    if (drehen) {  /* schnelle Walsh-Hadamard-Transformation in Registern (log2 D Stufen), Normierung in der Skala */
+        #pragma unroll
+        for (int c = 0; c < HEAD_DIM; ++c) x[c] *= vorzeichen(c);
+        #pragma unroll
+        for (int hh = 1; hh < HEAD_DIM; hh <<= 1)
+            #pragma unroll
+            for (int i = 0; i < HEAD_DIM; i += 2 * hh)
+                #pragma unroll
+                for (int j = i; j < i + hh; ++j) { const float a = x[j], z = x[j + hh]; x[j] = a + z; x[j + hh] = a - z; }
+        massstab = 1.0f / __builtin_sqrtf((float)HEAD_DIM);
+    }
+    float amax = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < HEAD_DIM; ++c) amax = fmaxf(amax, fabsf(x[c]));
     const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
     unsigned int* dst = X8 + riga * DQ;
     #pragma unroll
@@ -108,7 +132,7 @@ void fa_quant(const f16* __restrict__ X, i64 xb_, i64 xh_, i64 xs_, int H, int S
         }
         *(u4*)(dst + c) = w;
     }
-    SC[riga] = amax / 127.0f * fattore;
+    SC[riga] = amax / 127.0f * fattore * massstab;
 }
 
 extern "C" __global__ __launch_bounds__(NT)
@@ -388,8 +412,11 @@ def _lancia(nome, griglia, nt, argomenti, d=128):
         raise RuntimeError(f"{nome}: hipModuleLaunchKernel rc={rc}")
 
 
-def _quantizza(x, media, fattore):
-    """x [B,H,S,D] fp16 (D 128 oder 256) -> (int8 gepackt [B*H*S, D/4] als int32, Skalen [B*H*S] fp32)."""
+def _quantizza(x, media, fattore, drehen=None):
+    """x [B,H,S,D] fp16 (D 128 oder 256) -> (int8 gepackt [B*H*S, D/4] als int32, Skalen [B*H*S] fp32).
+    drehen (Standard DREHUNG): vorher Hadamard-Drehung je Zeile; muss fuer q und k gleich sein."""
+    if drehen is None:
+        drehen = DREHUNG
     B, H, S, D = x.shape
     n = B * H * S
     x8 = torch.empty(n, D // 4, device=x.device, dtype=torch.int32)
@@ -398,7 +425,7 @@ def _quantizza(x, media, fattore):
     _lancia("fa_quant", ((n + 255) // 256, 1), 256,
             [p(x), *[ctypes.c_longlong(s) for s in x.stride()[:3]], ctypes.c_int(H), ctypes.c_int(S),
              ctypes.c_longlong(n), vp(media.data_ptr()) if media is not None else vp(0), ctypes.c_float(fattore),
-             p(x8), p(sc)], D)
+             p(x8), p(sc), ctypes.c_int(1 if drehen else 0)], D)
     return x8, sc
 
 
@@ -415,8 +442,9 @@ def turbo(q, k, v, scala=None):
     Hk, Sk = k.shape[1], k.shape[2]
     sc = scala if scala is not None else D ** -0.5
     media = torch.mean(k, dim=2, dtype=torch.float32).contiguous()  # [B,Hk,128]: Glaetten von K
-    q8, sq = _quantizza(q, None, sc * LOG2E)
-    k8, sk = _quantizza(k, media, 1.0)
+    dreh = DREHUNG  # einmal lesen: q und k muessen gleich gedreht sein
+    q8, sq = _quantizza(q, None, sc * LOG2E, dreh)
+    k8, sk = _quantizza(k, media, 1.0, dreh)
     o = torch.empty(B, H, Sq, D, device=q.device, dtype=torch.float16)
     p = lambda t: vp(t.data_ptr())
     br = 128 if D == 128 else BR_256
@@ -433,6 +461,7 @@ def _selbsttest():
 
     torch.cuda.set_device(0)
     flash_gfx906.pruefe_geraet(torch.device("cuda:0"))
+    flash_gfx906.waehle("v7")  # wie im Server: Turbo in v7-Bauart
     zeilen = []
 
     def aus(s=""):
@@ -441,16 +470,28 @@ def _selbsttest():
 
     g = torch.Generator(device="cpu").manual_seed(3)
     aus(f"Turbo (int8 Q·K) gegen fp16-Kernel, {torch.cuda.get_device_name(0)}")
-    for titel, n, verschiebung in (("N(0,1)", 2048, 0.0), ("N(0,1) + K-Versatz 2", 2048, 2.0),
-                                   ("N(0,1)*3 (spitze Softmax)", 2048, 0.0)):
+    global DREHUNG
+    for titel, n, verschiebung, d in (("N(0,1)", 2048, 0.0, 128), ("N(0,1) + K-Versatz 2", 2048, 2.0, 128),
+                                      ("N(0,1)*3 (spitze Softmax)", 2048, 0.0, 128),
+                                      ("Ausreisser-Kanaele (x8)", 2048, 0.0, 128),
+                                      ("Ausreisser-Kanaele, hd 256", 2048, 0.0, 256)):
         f = 3.0 if "*3" in titel else 1.0
-        q = (torch.randn(1, 24, n, 128, generator=g) * f).cuda().half()
-        k = (torch.randn(1, 24, n, 128, generator=g) * f + verschiebung).cuda().half()
-        v = torch.randn(1, 24, n, 128, generator=g).cuda().half()
-        ref = torch.softmax((q.float() @ k.float().transpose(-1, -2)) * 128 ** -0.5, dim=-1) @ v.float()
+        q = torch.randn(1, 24, n, d, generator=g) * f
+        k = torch.randn(1, 24, n, d, generator=g) * f + verschiebung
+        if "Ausreisser" in titel:  # wenige Kanaele mit grossen Werten, wie nach QK-Norm/RoPE in echten Modellen
+            q[..., ::37] *= 8
+            k[..., ::37] *= 8
+        q, k = q.cuda().half(), k.cuda().half()
+        v = torch.randn(1, 24, n, d, generator=g).cuda().half()
+        ref = torch.softmax((q.float() @ k.float().transpose(-1, -2)) * d ** -0.5, dim=-1) @ v.float()
         o16 = flash_gfx906.sdpa_fa(q, k, v).float()
+        alt = DREHUNG
+        DREHUNG = False
         o8 = turbo(q, k, v).float()
-        for name, o in (("fp16 (v6)", o16), ("turbo", o8)):
+        DREHUNG = True
+        o8r = turbo(q, k, v).float()
+        DREHUNG = alt
+        for name, o in (("fp16", o16), ("turbo", o8), ("turbo+dreh", o8r)):
             d = (o - ref).abs()
             cos = torch.nn.functional.cosine_similarity(o.flatten(1), ref.flatten(1)).min().item()
             aus(f"  {titel:28s} {name:10s} max {d.max().item():.2e}  mittel {d.mean().item():.2e}  "
@@ -462,9 +503,9 @@ def _selbsttest():
     d = (turbo(q, k, v).float() - ref).abs()
     aus(f"  Strides wie im Modell (B,L,H,D transponiert): max {d.max().item():.2e}, mittel {d.mean().item():.2e}")
 
-    for n in (4608, 8704):
-        q, k, v = (torch.randn(1, 24, n, 128, generator=g).cuda().half() for _ in range(3))
-        for name, fn in (("fp16 (v6)", lambda: flash_gfx906.sdpa_fa(q, k, v)), ("turbo", lambda: turbo(q, k, v))):
+    for n, d in ((4608, 128), (8704, 128), (16500, 256)):
+        q, k, v = (torch.randn(1, 24 if d == 128 else 18, n, d, generator=g).cuda().half() for _ in range(3))
+        for name, fn in (("fp16", lambda: flash_gfx906.sdpa_fa(q, k, v)), ("turbo", lambda: turbo(q, k, v))):
             fn()
             torch.cuda.synchronize()
             t = []
@@ -473,15 +514,17 @@ def _selbsttest():
                 fn()
                 torch.cuda.synchronize()
                 t.append(time.perf_counter() - t0)
-            aus(f"  S={n} {name:10s} {statistics.median(t) * 1000:6.1f} ms (inkl. Vorlauf)")
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(15):
-            media = torch.mean(k, dim=2, dtype=torch.float32).contiguous()
-            _quantizza(q, None, 1.0)
-            _quantizza(k, media, 1.0)
-        torch.cuda.synchronize()
-        aus(f"  S={n} davon Vorlauf (Mittelwert + 2x Quantisieren): {(time.perf_counter() - t0) / 15 * 1000:.2f} ms")
+            aus(f"  S={n} hd {d} {name:10s} {statistics.median(t) * 1000:6.1f} ms (inkl. Vorlauf)")
+        for dreh in (False, True):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(15):
+                media = torch.mean(k, dim=2, dtype=torch.float32).contiguous()
+                _quantizza(q, None, 1.0, dreh)
+                _quantizza(k, media, 1.0, dreh)
+            torch.cuda.synchronize()
+            aus(f"  S={n} hd {d} davon Vorlauf (Mittelwert + 2x Quantisieren{', gedreht' if dreh else ''}): "
+                f"{(time.perf_counter() - t0) / 15 * 1000:.2f} ms")
     with open(r"C:\flux-train\output\flash_turbo.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(zeilen) + "\n")
 

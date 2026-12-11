@@ -777,6 +777,39 @@ Am stärksten `audio_cross_attn.q_linear` 8,5 % → 1,5 %, `cross_attn.q_linear`
 `attn.qkv` 1,9 % → 0,6 %; `kv_linear`/`proj` gleich. Ein Abschnitt mit Rotation (Karte 0): 110,1 s je Schritt,
 958 s, Spitze 23,1 GB (Showcase ohne Rotation 108–110 s, 953–955 s), Bild praktisch gleich dem früheren Lauf.
 
+### 4.13 Hadamard-Drehung von q/k im Turbo-Kernel (superspeed, 11.12.2026)
+
+Turbo quantisiert q und k je Token auf int8 (K vorher um den Mittelwert verschoben). Neu: Vorher werden q und k je
+Kopf mit festen Vorzeichen × Hadamard(head_dim)/√d gedreht, eine FWHT in Registern im Vorlauf `fa_quant`
+(`scripts\flash_turbo.py`, `FT_TURBO_DREHUNG=0` schaltet ab). q·k bleibt exakt gleich; Ausreißer-Kanäle verteilen
+sich. Gilt für alle Modelle mit superspeed (head_dim 128 und 256). Idee nach QuaRot und `rope_hadamard_transform`
+aus flash-hadamard (latrixlabs, Apache-2.0; CUDA, nicht verwendet, hier neu geschrieben).
+
+- **Selbsttest** (`flash_turbo.py`, Zufallsdaten): N(0,1) unverändert (mittel 2,65e-4); mit Ausreißer-Kanälen (jeder
+  37. Kanal ×8) mittlerer Fehler 1,19e-2 → 4,2e-3 (hd 128) bzw. 1,28e-2 → 4,1e-3 (hd 256). Vorlauf +0,04 ms
+  (L 4608, hd 128) bis +1 ms (L 16 500, hd 256), im Schritt nicht messbar.
+- **Echtes q/k** (Hook, Stufe speed, 20 Schritte; je Kopf Turbo-Rechnung nachgebildet gegen fp32): rel. Fehler des
+  Attention-Ausgangs Wan 2.2 5B (720p, 81 Frames, 240 Köpfe) 0,73 % → 0,50 % (−3,3 dB), Ideogram 4.6 (2048 px,
+  300 Köpfe) 0,54 % → 0,27 % (−6,0 dB); schlechtester Kopf 2,0 % → 1,1 % bzw. 1,8 % → 0,8 %.
+- **Modell-Vorhersage je Schritt** (auf demselben speed-Verlauf zusätzlich superspeed ohne/mit Drehung, rel. Fehler
+  gegen speed; nicht chaotisch): Ideogram 1024 px, 3 Motive × 20 Schritte 1,87 % → 1,72 % (besser in 53 von 60),
+  Wan 33 Frames, 20 Schritte × 2 (CFG) 0,76 % → 0,70 % (besser in 38 von 40), also **−0,7 dB**. Der Rest des
+  Turbo-Unterschieds kommt nicht aus der q/k-Quantisierung.
+- **Gegen hd** (Verlauf in hd, je Schritt auf derselben Eingabe, rel. Fehler der Vorhersage, geom. Mittel):
+
+  | | Wan 5B, 33 Frames, 40 Durchläufe | Ideogram 1024, 3 Motive, 60 Durchläufe |
+  |---|---|---|
+  | hd + Turbo ohne → mit Drehung (nur Attention) | 0,356 % → **0,222 %** (+4,1 dB, 38/40) | 0,750 % → **0,406 %** (+5,3 dB, 60/60) |
+  | speed (W8A8) | 0,697 % | – (beide Gewichtssätze passen nicht) |
+  | superspeed ohne → mit Drehung | 0,768 % → **0,710 %** (+0,7 dB, 35/40) | – |
+
+  Der Turbo-Anteil am Abstand zu hd sinkt um 4–5 dB; superspeed liegt mit Drehung fast so nah an hd wie speed.
+  Der verbleibende Abstand ist der von W8A8.
+- **Fertige Bilder/Videos** gegen speed (gleicher Seed): Ideogram Katze 22,8 → 21,3 dB, Fischer 20,6 → 29,8 dB,
+  Wan 81 Frames 17,5 → 19,0 dB. Nach 20 Schritten schaukeln sich kleine Unterschiede auf (dieselbe Drehung mit
+  anderem Vorzeichenmuster gab bei der Katze 26,4 dB), Einzelbilder sind hier kein Maß.
+- Zeit: Ideogram 1024 superspeed 2,71 s je Schritt wie vorher, Wan 720p/81 Frames 12,68 s je Durchlauf (vorher 12,70).
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).

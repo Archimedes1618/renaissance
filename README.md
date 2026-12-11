@@ -70,7 +70,7 @@ Every model can run at one of five stages, chosen per job. "Gold" is the same mo
 | `hdfast` | adds fp16 weights, merged LoRA and fused kernels | no measurable loss |
 | `quality` | `hdfast` for the first 40 % of steps, then int8 | about 31 dB (28 dB before the rotation); composition and details stay |
 | `speed` | int8 weights and activations (W8A8) for all block linears, Hadamard-rotated | about 29 dB (25 dB before the rotation); same image, small details change |
-| `superspeed` | `speed` plus int8 Q·Kᵀ in attention | like `speed` |
+| `superspeed` | `speed` plus int8 Q·Kᵀ in attention, q/k Hadamard-rotated per head | like `speed` |
 
 The int8 stages keep composition, pose and colours. What changes are small details, such as a button or a strand of
 hair. The reports show side-by-side comparisons.
