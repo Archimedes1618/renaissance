@@ -810,6 +810,84 @@ aus flash-hadamard (latrixlabs, Apache-2.0; CUDA, nicht verwendet, hier neu gesc
   anderem Vorzeichenmuster gab bei der Katze 26,4 dB), Einzelbilder sind hier kein Maß.
 - Zeit: Ideogram 1024 superspeed 2,71 s je Schritt wie vorher, Wan 720p/81 Frames 12,68 s je Durchlauf (vorher 12,70).
 
+### 4.14 Block-sparse Turbo mit binärer Skizze (11.12.2026)
+
+Idee: Vorzeichenbits von q/k nach der Hadamard-Drehung (4.13) sind eine SimHash-Skizze; xnor/popcount schätzt den
+Winkel je Paar. Damit wählt ein Vorlauf je Query-Block die Key-Blöcke, die die Softmax tragen; Turbo rechnet nur diese.
+`scripts\flash_turbo.py`:
+- `fa_quant` schreibt zusätzlich Vorzeichenbits (D/32 dwords) und Norm je Zeile, aus q bzw. dem **ungeglätteten** k.
+- `fa_hamm`: je Query-Zeile und Key-Block (64 Keys) die kleinste Hamming-Distanz → Byte-Puffer (Wan: 128 MB, sonst in
+  Kopf-Häppchen ≤ 256 MB).
+- `fa_wahl`: Logit ≈ |q|·mittlere Key-Norm·Skala·sin(π(D − 2h)/2D), Softmax je Zeile über die Blöcke, Masse je Block
+  über die 128 (hd 256: 64) Zeilen, dann so viele Blöcke, bis τ der geschätzten Masse erreicht ist (Dichte je Kopf und
+  Block adaptiv). Ausgabe: Blockliste je Query-Block.
+- `fa_turbo` läuft nur über die Liste. Schalter `flash_turbo.SPARSE_TAU` (None = dicht), ab 8192 Keys, ≤ 640 Key-Blöcke.
+
+Messungen (eine MI60):
+- **Korrektheit:** Auswahl des Kernels gleich der PyTorch-Nachbildung (Masken 100 % gleich, hd 128 und 256); Ausgang
+  gegen exakte Attention mit derselben Maske gleich genau wie dichter Turbo.
+- **Kosten der Auswahl:** 19,5 ms bei L 18 480, 24 Köpfe, hd 128 (dichter Turbo 240 ms, also 8 %); hd 256, L 16 471,
+  18 Köpfe 27 ms (dicht 325 ms). Erster Entwurf mit allem in einem Kernel: 62 ms (LDS 52 KB, eine Workgroup je CU).
+- **K-Glättung schadet der Skizze:** an mitgeschnittenem Wan-q/k (6 Schicht/Schritt-Paare, 7 Köpfe, τ 0,95) mit
+  geglättetem k Fehler bis 77 % (Schicht 29, Kopf 7, spitzer Kopf), ohne Glättung max. 8 %, kein Kopf über 10 %.
+- **Echter Kernel auf Wan-q/k** (τ 0,95): Dichte 35–58 %, rel. Fehler je Kopf 1,4–8,3 % (dichter Turbo 0,1–1,8 %).
+- **Wan 2.2 5B, 720p, 81 Frames, superspeed, 20 Schritte, CFG 5, erste 6 Schritte dicht:**
+
+  | | Entrauschen | je Durchlauf (sparse Schritte) | Blockdichte | PSNR gegen speed | gegen superspeed dicht |
+  |---|---|---|---|---|---|
+  | superspeed dicht | 507 s | 12,68 s | – | 19,0 dB | – |
+  | sparse τ 0,95 | **405 s** (−20 %) | 9,0 s (1,40×) | 0,44 | 18,6 dB | 19,0 dB |
+  | sparse τ 0,90 | **386 s** (−24 %) | 8,3 s (1,52×) | 0,34 | 18,2 dB | 18,4 dB |
+
+  Komposition, Bewegung und Figuren bleiben; Unterschiede in Details wie bei den anderen int8-Stufen. Der PSNR gegen
+  speed täuscht aber (aufschaukelnde Abweichungen, siehe 4.13); maßgeblich ist die Triangulation gegen hd:
+- **Triangulation je Schritt gegen hd** (Verlauf in hd, auf derselben Eingabe alle Stufen, paarweise Abstände in %
+  von |hd|, geom. Mittel; Wan 81 Frames, 20 Schritte × 2 CFG, beide Karten; `qk_hd_tri.py`):
+
+  | Schritte 6–19 | hd | speed | ss_alt | ss_rot | sp95 | sp90 |
+  |---|---|---|---|---|---|---|
+  | hd | – | 0,95 | 1,15 | **0,99** | **4,22** | **5,80** |
+  | ss_rot (superspeed heute) | 0,99 | 1,02 | 1,20 | – | 4,22 | 5,81 |
+  | sp95 | 4,22 | 4,22 | 4,26 | 4,22 | – | 3,84 |
+
+  (ss_alt = Turbo ohne Drehung, ss_rot = mit Drehung, sp95/sp90 = ss_rot + sparse τ 0,95/0,90; Schritte 0–5 hd-
+  Abstand: speed 0,43, ss_rot 0,46, sp95 2,7, sp90 4,8.) Die Drehung bringt superspeed fast auf speed (0,99 gegen
+  0,95 %). Sparse kommt als eigener, etwa unabhängiger Fehler dazu (sp95: √(0,99² + 4,1²) ≈ 4,2) und ist bei τ 0,95
+  rund viermal so groß wie der ganze int8-Fehler, bei τ 0,90 sechsmal; er wächst zu den letzten Schritten hin
+  (sp95 Schritt 6: 3,3 %, Schritt 19: 6,7 %).
+- **τ gegen Fehler und Zeit** (Schritte 6–19, Abstand zu hd wie oben; τ 0,97/0,99 in einem zweiten Lauf auf einer
+  Karte mit demselben hd-Verlauf, superspeed dort ebenfalls 0,99 %; Dichte des Kernels an mitgeschnittenem q/k, bei
+  0,90/0,95 gleich der im Video gemessenen; Zeit je sparsem Durchlauf aus den Videoläufen als 6,11 s + 6,63 s × Dichte,
+  Entrauschen = 6 dichte Schritte + 14 sparse, × 2 CFG):
+
+  | | Abstand zu hd | Dichte | je Durchlauf | Entrauschen 81 Frames |
+  |---|---|---|---|---|
+  | superspeed dicht | 0,99 % | 1 | 12,68 s | 507 s |
+  | sparse τ 0,99 | 2,75 % | 0,64 | ~10,3 s | ~441 s (−13 %) |
+  | sparse τ 0,97 | 3,53 % | 0,51 | ~9,5 s | ~419 s (−17 %) |
+  | sparse τ 0,95 | 4,22 % | 0,44 | 9,0 s | 405 s (−20 %) |
+  | sparse τ 0,90 | 5,80 % | 0,34 | 8,3 s | 386 s (−24 %) |
+
+  Selbst τ 0,99 liegt fast dreimal so weit von hd weg wie superspeed. Die Schätzung aus 1-Bit-Skizze und Blockminimum
+  verfehlt also auch bei hohem τ einen merklichen Teil der Masse. Darum bleibt `SPARSE_TAU` standardmäßig aus.
+  VAE 138 s unverändert. Bei Ideogram 2048 lohnt es nicht: an echtem q/k brauchen 20 von 25 Köpfen mehr als die
+  Hälfte der Blöcke für unter 3 % Fehler (Wan: 7 von 20).
+- **Welche Skizze?** Offline an mitgeschnittenem Wan-q/k/v (Schritte 6/14, Schichten 8/22/29, 7 Köpfe), Auswahl wie
+  `fa_wahl`, rel. Fehler des Attention-Ausgangs gegen exakt, bei gleicher Blockdichte interpoliert:
+
+  | Skizze | Dichte 0,35 | Dichte 0,45 | Dichte 0,55 |
+  |---|---|---|---|
+  | 1 Bit je Wert (heute, 128 Bits) | 6,74 % | 3,91 % | 2,46 % |
+  | 2 × 1 Bit (zwei Drehungen, 256 Bits) | 6,80 % | 3,77 % | 2,24 % |
+  | int4 je Wert (sdot8-tauglich) | 5,01 % | 2,75 % | 1,26 % |
+  | wahre Logits, max je Block | 5,13 % | 2,81 % | 1,28 % |
+  | Orakel (wahre Masse je Block) | 5,13 % | 2,81 % | 1,24 % |
+
+  Eine zweite Drehung bringt fast nichts; die int4-Skizze erreicht das Orakel, die Auswahl wäre damit nicht mehr
+  der Engpass. Auch mit perfekter Auswahl kostet aber schon Dichte 0,55 noch 1,2 % Fehler je Attention: bei Wan
+  720p/81 Frames ist die Attention selbst nicht dünn genug, um mit sparse nahe an superspeed zu bleiben.
+  Längere Folgen (Wan 121 Frames, LongCat 37k Token) könnten dünner sein; nicht gemessen.
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).

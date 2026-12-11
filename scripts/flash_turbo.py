@@ -77,11 +77,14 @@ __device__ inline float vorzeichen(int c) { return ((unsigned int)(c + 1) * 0x9E
 
 /* Vorlauf: eine Zeile (Token) je Thread, x[B,H,S,HEAD_DIM] fp16 (beliebige Strides, letzte Dim. dicht)
    -> X8[B*H*S][DQ] int8 gepackt, SC[B*H*S] = max|y| / 127 * fattore mit y = x - media (media: [B*H][HEAD_DIM] fp32
-   oder null), bei drehen != 0 vorher y = H_D * diag(vorzeichen) * (x - media) / sqrt(D) (orthonormal; q.k bleibt). */
+   oder null), bei drehen != 0 y = H_D * diag(vorzeichen) * (x - media) / sqrt(D) (orthonormal; q.k bleibt). Mit
+   Drehung wird erst x gedreht und dann media abgezogen: media muss dann schon gedreht sein (H_D * diag(vorzeichen) *
+   media, ohne 1/sqrt(D); siehe _media_gedreht). Die Skizze (BITS, NORM) kommt aus dem gedrehten x OHNE media: mit der
+   K-Glaettung waehlte die Blockauswahl in spitzen Koepfen falsch (Wan Schicht 29: Fehler bis 77 % statt 8 %). */
 extern "C" __global__ __launch_bounds__(256)
 void fa_quant(const f16* __restrict__ X, i64 xb_, i64 xh_, i64 xs_, int H, int S, long long n,
               const float* __restrict__ media, float fattore, unsigned int* __restrict__ X8, float* __restrict__ SC,
-              int drehen)
+              int drehen, unsigned int* __restrict__ BITS, float* __restrict__ NORM)
 {
     const i64 riga = (i64)blockIdx.x * 256 + threadIdx.x;
     if (riga >= n) return;
@@ -95,7 +98,7 @@ void fa_quant(const f16* __restrict__ X, i64 xb_, i64 xh_, i64 xs_, int H, int S
         for (int e = 0; e < 4; ++e) {
             const h2 p = come_h2(el(w, e));
             float a = (float)p.x, z = (float)p.y;
-            if (media) { a -= media[(i64)bh * HEAD_DIM + 8 * c + 2 * e]; z -= media[(i64)bh * HEAD_DIM + 8 * c + 2 * e + 1]; }
+            if (media && !drehen) { a -= media[(i64)bh * HEAD_DIM + 8 * c + 2 * e]; z -= media[(i64)bh * HEAD_DIM + 8 * c + 2 * e + 1]; }
             x[8 * c + 2 * e] = a; x[8 * c + 2 * e + 1] = z;
         }
     }
@@ -110,6 +113,21 @@ void fa_quant(const f16* __restrict__ X, i64 xb_, i64 xh_, i64 xs_, int H, int S
                 #pragma unroll
                 for (int j = i; j < i + hh; ++j) { const float a = x[j], z = x[j + hh]; x[j] = a + z; x[j + hh] = a - z; }
         massstab = 1.0f / __builtin_sqrtf((float)HEAD_DIM);
+    }
+    if (BITS) {  /* binaere Skizze fuer die Blockauswahl (fa_wahl): Bit = Vorzeichen, dazu die Norm der Zeile */
+        float qs = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < HEAD_DIM / 32; ++w) {
+            unsigned int bits = 0u;
+            #pragma unroll
+            for (int e = 0; e < 32; ++e) { bits |= (x[32 * w + e] < 0.0f ? 1u : 0u) << e; qs += x[32 * w + e] * x[32 * w + e]; }
+            BITS[riga * (HEAD_DIM / 32) + w] = bits;
+        }
+        NORM[riga] = __builtin_sqrtf(qs) * massstab;
+    }
+    if (media && drehen) {
+        #pragma unroll
+        for (int c = 0; c < HEAD_DIM; ++c) x[c] -= media[(i64)bh * HEAD_DIM + c];
     }
     float amax = 0.0f;
     #pragma unroll
@@ -138,7 +156,8 @@ void fa_quant(const f16* __restrict__ X, i64 xb_, i64 xh_, i64 xs_, int H, int S
 extern "C" __global__ __launch_bounds__(NT)
 void fa_turbo(const unsigned int* __restrict__ Q8, const unsigned int* __restrict__ K8, const f16* __restrict__ V,
               const float* __restrict__ SQ, const float* __restrict__ SK, f16* __restrict__ O,
-              i64 vb_, i64 vh_, i64 vs_, int H, int G, int Sq, int Sk)
+              i64 vb_, i64 vh_, i64 vs_, int H, int G, int Sq, int Sk,
+              const int* __restrict__ LISTE, const int* __restrict__ ANZ, int nkb_)
 {
     __shared__ unsigned int Qs[BR * QSTR];
     __shared__ unsigned int KV[KVN];       /* K (int8), dann V transponiert zu Schluesselpaaren (fp16) */
@@ -167,7 +186,12 @@ void fa_turbo(const unsigned int* __restrict__ Q8, const unsigned int* __restric
     const int n_blocchi = (Sk + BC - 1) / BC;
     const int vc = t & (D2 - 1), vk = t / D2;
 
-    for (int bk = 0; bk < n_blocchi; ++bk) {
+    /* sparse (fa_wahl): nur die gewaehlten Key-Bloecke dieses Query-Blocks, sonst alle */
+    const i64 qblock = (i64)bh * gridDim.x + blockIdx.x;
+    const int n_iter = LISTE ? ANZ[qblock] : n_blocchi;
+    const int* lista = LISTE ? LISTE + qblock * nkb_ : 0;
+    for (int ib = 0; ib < n_iter; ++ib) {
+        const int bk = lista ? lista[ib] : ib;
         const int c0 = bk * BC;
         __syncthreads();
         carica8(KV, Kp, c0, BC, Sk, t);
@@ -281,6 +305,185 @@ void fa_turbo(const unsigned int* __restrict__ Q8, const unsigned int* __restric
         }
     }
 }
+
+/* Blockauswahl fuer die sparse Attention aus der binaeren Skizze (11.12.2026), zwei Kernel:
+   fa_hamm: je Query-Zeile r und Key-Block j (BC Keys) die kleinste Hamming-Distanz der Vorzeichenbits (xor + popcount)
+            -> HMIN[bh - bh0][j][r] (Byte). Eine Zeile je Thread, Key-Bits je 4 Bloecke in der LDS (Broadcast).
+   fa_wahl: je Query-Block (BR Zeilen, wie fa_turbo): geschaetzter Logit e_rj = |q_r| * kmittel_j * scala *
+            sin(pi (D - 2 hmin) / 2D), Softmax je Zeile ueber j, Summe ueber die Zeilen = Masse M_j; gewaehlt alle j mit
+            M_j >= t, t der groesste Wert mit Summe(M_j >= t) >= tau * Zeilen. Ausgabe in Index-Reihenfolge:
+            LISTE[qblock * nkb + n], ANZ[qblock], qblock = bh * nqb + Query-Block. Grenze nkb <= NKBM. */
+#define DW (HEAD_DIM / 32)
+#define NKBM 640
+#define LOG2E_F 1.4426950408889634f
+__device__ inline float welle_summe(float v) {
+    v += ROR16(v, 8); v += ROR16(v, 4); v += ROR16(v, 2); v += ROR16(v, 1);
+    const int i = __builtin_bit_cast(int, v);
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 0)) + __builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 16))
+         + __builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 32)) + __builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 48));
+}
+__device__ inline float welle_max(float v) {
+    v = fmaxf(v, ROR16(v, 8)); v = fmaxf(v, ROR16(v, 4)); v = fmaxf(v, ROR16(v, 2)); v = fmaxf(v, ROR16(v, 1));
+    const int i = __builtin_bit_cast(int, v);
+    return fmaxf(fmaxf(__builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 0)), __builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 16))),
+                 fmaxf(__builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 32)), __builtin_bit_cast(float, __builtin_amdgcn_readlane(i, 48))));
+}
+__device__ inline float block_summe(float v, float* R4) {
+    v = welle_summe(v);
+    if ((threadIdx.x & 63) == 0) R4[threadIdx.x >> 6] = v;
+    __syncthreads();
+    const float s = R4[0] + R4[1] + R4[2] + R4[3];
+    __syncthreads();
+    return s;
+}
+__device__ inline float block_max(float v, float* R4) {
+    v = welle_max(v);
+    if ((threadIdx.x & 63) == 0) R4[threadIdx.x >> 6] = v;
+    __syncthreads();
+    const float s = fmaxf(fmaxf(R4[0], R4[1]), fmaxf(R4[2], R4[3]));
+    __syncthreads();
+    return s;
+}
+__device__ inline int hmin_block(const unsigned int* qs, const unsigned int* ks, int c1) {
+    int hmin = HEAD_DIM;
+    if (c1 == BC) {
+        #pragma unroll 8
+        for (int c = 0; c < BC; ++c) {
+            int hd = 0;
+            #pragma unroll
+            for (int w = 0; w < DW; ++w) hd += __builtin_popcount(qs[w] ^ ks[c * DW + w]);
+            hmin = min(hmin, hd);
+        }
+    } else {
+        for (int c = 0; c < c1; ++c) {
+            int hd = 0;
+            #pragma unroll
+            for (int w = 0; w < DW; ++w) hd += __builtin_popcount(qs[w] ^ ks[c * DW + w]);
+            hmin = min(hmin, hd);
+        }
+    }
+    return min(hmin, 255);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void fa_hamm(const unsigned int* __restrict__ QB, const unsigned int* __restrict__ KB, int H, int G, int Sq, int Sk,
+             int bh0, unsigned char* __restrict__ HMIN)
+{
+    __shared__ unsigned int KS[4 * BC * DW];
+    const int t = threadIdx.x;
+    const int bh = bh0 + blockIdx.y, b = bh / H, h = bh - b * H, hk = b * (H / G) + h / G;
+    const int r = blockIdx.x * 256 + t;
+    const bool rv = r < Sq;
+    const int nkb = (Sk + BC - 1) / BC;
+    unsigned int qs[DW];
+    #pragma unroll
+    for (int w = 0; w < DW; ++w) qs[w] = rv ? QB[((i64)bh * Sq + r) * DW + w] : 0u;
+    const unsigned int* Kb = KB + (i64)hk * Sk * DW;
+    unsigned char* aus = HMIN + (i64)blockIdx.y * nkb * Sq;
+    const i64 ende = (i64)Sk * DW;
+    for (int j0 = 0; j0 < nkb; j0 += 4) {
+        __syncthreads();
+        const i64 basis = (i64)j0 * BC * DW;
+        for (int idx = t; idx < 4 * BC * DW; idx += 256) KS[idx] = basis + idx < ende ? Kb[basis + idx] : 0u;
+        __syncthreads();
+        #pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const int j = j0 + jj;
+            if (j < nkb) {
+                const int hm = hmin_block(qs, KS + jj * BC * DW, min(BC, Sk - j * BC));
+                if (rv) aus[(i64)j * Sq + r] = (unsigned char)hm;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void fa_wahl(const unsigned char* __restrict__ HMIN, const float* __restrict__ QN, const float* __restrict__ KN,
+             int H, int G, int Sq, int Sk, int bh0, float scala, float tau,
+             int* __restrict__ LISTE, int* __restrict__ ANZ)
+{
+    __shared__ float MJ[NKBM], KM[NKBM], FZ[BR], LSE[BR], RED[256];
+    __shared__ float R4[4];
+    __shared__ int ZAEHL[257];
+    const int t = threadIdx.x;
+    const int bh = bh0 + blockIdx.y, b = bh / H, h = bh - b * H, hk = b * (H / G) + h / G;
+    const int nkb = (Sk + BC - 1) / BC;
+    const i64 qblock = (i64)bh * gridDim.x + blockIdx.x;
+    const unsigned char* hm = HMIN + (i64)blockIdx.y * nkb * Sq;
+    const float* Kn = KN + (i64)hk * Sk;
+    const int r0 = blockIdx.x * BR, zeilen = min(BR, Sq - r0);
+    const float wink = 3.14159265358979f / (2.0f * HEAD_DIM);
+
+    for (int j = t; j < nkb; j += 256) {  /* mittlere Key-Norm je Block */
+        const int c0 = j * BC, c1 = min(Sk, c0 + BC);
+        float s = 0.0f;
+        for (int c = c0; c < c1; ++c) s += Kn[c];
+        KM[j] = s / (float)(c1 - c0);
+    }
+    for (int z = t; z < BR; z += 256) FZ[z] = z < zeilen ? QN[(i64)bh * Sq + r0 + z] * scala * LOG2E_F : 0.0f;
+    __syncthreads();
+
+    /* Softmax je Zeile (Basis 2): 256 / BR Threads je Zeile teilen sich die Bloecke */
+    const int np = 256 / BR, zr = t % BR, teil = t / BR;
+    const bool rv = zr < zeilen;
+    float mx = -__builtin_inff();
+    if (rv)
+        for (int j = teil; j < nkb; j += np)
+            mx = fmaxf(mx, FZ[zr] * KM[j] * __builtin_sinf(wink * (float)(HEAD_DIM - 2 * (int)hm[(i64)j * Sq + r0 + zr])));
+    RED[t] = mx;
+    __syncthreads();
+    mx = RED[zr];
+    for (int p = 1; p < np; ++p) mx = fmaxf(mx, RED[zr + p * BR]);
+    __syncthreads();
+    float sm = 0.0f;
+    if (rv)
+        for (int j = teil; j < nkb; j += np)
+            sm += __builtin_amdgcn_exp2f(FZ[zr] * KM[j] * __builtin_sinf(wink * (float)(HEAD_DIM - 2 * (int)hm[(i64)j * Sq + r0 + zr])) - mx);
+    RED[t] = sm;
+    __syncthreads();
+    if (teil == 0) {
+        float s = 0.0f;
+        for (int p = 0; p < np; ++p) s += RED[zr + p * BR];
+        LSE[zr] = rv ? mx + __builtin_log2f(s) : 0.0f;
+    }
+    __syncthreads();
+
+    /* Masse je Block: Summe ueber die Zeilen */
+    for (int j = t; j < nkb; j += 256) {
+        float s = 0.0f;
+        const unsigned char* hj = hm + (i64)j * Sq + r0;
+        for (int z = 0; z < zeilen; ++z)
+            s += __builtin_amdgcn_exp2f(FZ[z] * KM[j] * __builtin_sinf(wink * (float)(HEAD_DIM - 2 * (int)hj[z])) - LSE[z]);
+        MJ[j] = s;
+    }
+    __syncthreads();
+
+    /* Schwelle (Bisektion) und Liste in Index-Reihenfolge */
+    float mloc = 0.0f;
+    for (int j = t; j < nkb; j += 256) mloc = fmaxf(mloc, MJ[j]);
+    float lo = 0.0f, hi = block_max(mloc, R4);
+    const float ziel = tau * (float)zeilen;
+    for (int it = 0; it < 30; ++it) {
+        const float mid = 0.5f * (lo + hi);
+        float s = 0.0f;
+        for (int j = t; j < nkb; j += 256) s += MJ[j] >= mid ? MJ[j] : 0.0f;
+        if (block_summe(s, R4) >= ziel) lo = mid; else hi = mid;
+    }
+    const int cpt = (nkb + 255) / 256, ja = min(nkb, t * cpt), je = min(nkb, ja + cpt);
+    int n = 0;
+    for (int j = ja; j < je; ++j) n += MJ[j] >= lo ? 1 : 0;
+    ZAEHL[t] = n;
+    __syncthreads();
+    if (t == 0) {
+        int lauf = 0;
+        for (int i = 0; i < 256; ++i) { const int c = ZAEHL[i]; ZAEHL[i] = lauf; lauf += c; }
+        ANZ[qblock] = lauf;
+    }
+    __syncthreads();
+    int off = ZAEHL[t];
+    for (int j = ja; j < je; ++j)
+        if (MJ[j] >= lo) LISTE[qblock * nkb + off++] = j;
+}
 """
 
 QUELLE_V6 = QUELLE
@@ -371,7 +574,7 @@ def _funzione(nome):
             mod = vp()
             assert _hip.hipModuleLoadData(ctypes.byref(mod), codice) == 0
             _mod["mod"], _mod["codice"] = mod, codice
-            for n in ("fa_quant", "fa_turbo"):
+            for n in ("fa_quant", "fa_turbo", "fa_hamm", "fa_wahl"):
                 f = vp()
                 assert _hip.hipModuleGetFunction(ctypes.byref(f), mod, n.encode()) == 0
                 _mod[n] = f
@@ -396,7 +599,7 @@ def _funzione256(nome):
             mod = vp()
             assert _hip.hipModuleLoadData(ctypes.byref(mod), codice) == 0
             _mod256["mod"], _mod256["codice"] = mod, codice
-            for n in ("fa_quant", "fa_turbo"):
+            for n in ("fa_quant", "fa_turbo", "fa_hamm", "fa_wahl"):
                 f = vp()
                 assert _hip.hipModuleGetFunction(ctypes.byref(f), mod, n.encode()) == 0
                 _mod256[n] = f
@@ -412,21 +615,92 @@ def _lancia(nome, griglia, nt, argomenti, d=128):
         raise RuntimeError(f"{nome}: hipModuleLaunchKernel rc={rc}")
 
 
-def _quantizza(x, media, fattore, drehen=None):
+_HAD = {}
+
+
+def _media_gedreht(media):
+    """media [..., D] fp32 -> H_D * diag(vorzeichen) * media wie die FWHT in fa_quant (ohne 1/sqrt(D))."""
+    D = media.shape[-1]
+    schl = (D, media.device)
+    if schl not in _HAD:
+        h = torch.ones(1, 1)
+        while h.shape[0] < D:
+            h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+        bit = (((torch.arange(D, dtype=torch.int64) + 1) * 0x9E3779B1) & 0xFFFFFFFF) >> 31
+        _HAD[schl] = ((1.0 - 2.0 * bit.float())[:, None] * h).to(media.device)  # diag(v) * H (H symmetrisch)
+    with torch.autocast("cuda", enabled=False):
+        return (media.float() @ _HAD[schl]).contiguous()
+
+
+def _quantizza(x, media, fattore, drehen=None, skizze=False):
     """x [B,H,S,D] fp16 (D 128 oder 256) -> (int8 gepackt [B*H*S, D/4] als int32, Skalen [B*H*S] fp32).
-    drehen (Standard DREHUNG): vorher Hadamard-Drehung je Zeile; muss fuer q und k gleich sein."""
+    drehen (Standard DREHUNG): vorher Hadamard-Drehung je Zeile; muss fuer q und k gleich sein.
+    skizze: zusaetzlich (Vorzeichenbits [B*H*S, D/32] int32, Normen [B*H*S] fp32) der gedrehten Zeilen."""
     if drehen is None:
         drehen = DREHUNG
     B, H, S, D = x.shape
     n = B * H * S
+    if drehen and media is not None:
+        media = _media_gedreht(media)
     x8 = torch.empty(n, D // 4, device=x.device, dtype=torch.int32)
     sc = torch.empty(n, device=x.device, dtype=torch.float32)
-    p = lambda t: vp(t.data_ptr())
+    bits = torch.empty(n, D // 32, device=x.device, dtype=torch.int32) if skizze else None
+    norm = torch.empty(n, device=x.device, dtype=torch.float32) if skizze else None
+    p = lambda t: vp(t.data_ptr()) if t is not None else vp(0)
     _lancia("fa_quant", ((n + 255) // 256, 1), 256,
             [p(x), *[ctypes.c_longlong(s) for s in x.stride()[:3]], ctypes.c_int(H), ctypes.c_int(S),
-             ctypes.c_longlong(n), vp(media.data_ptr()) if media is not None else vp(0), ctypes.c_float(fattore),
-             p(x8), p(sc), ctypes.c_int(1 if drehen else 0)], D)
-    return x8, sc
+             ctypes.c_longlong(n), p(media), ctypes.c_float(fattore), p(x8), p(sc), ctypes.c_int(1 if drehen else 0),
+             p(bits), p(norm)], D)
+    return (x8, sc, bits, norm) if skizze else (x8, sc)
+
+
+# Block-sparse Attention mit binaerer Skizze (11.12.2026): SPARSE_TAU = Anteil der geschaetzten Softmax-Masse, den die
+# gewaehlten Key-Bloecke je Query-Block abdecken sollen (z. B. 0.95); None = dicht. Gilt nur mit Drehung, ab
+# SPARSE_MIN_L Keys und bis NKBM Key-Bloecken. Die Pipeline setzt SPARSE_TAU je Schritt (die ersten Schritte dicht).
+SPARSE_TAU = None
+SPARSE_MIN_L = int(os.environ.get("FT_SPARSE_MIN_L", "8192"))
+NKBM = 640
+STATISTIK = []  # wenn eine Liste uebergeben wird (STATISTIK = [] und SAMMELN = True): (gewaehlte, alle) je Aufruf
+SAMMELN = False
+
+
+def _bc(d):
+    """Keys je Block des Turbo-Kernels: v7-Bauart (und head_dim 256) 64, sonst 32."""
+    return 64 if d == 256 or QUELLE is QUELLE_V7 else 32
+
+
+def wahl(q, k, tau, scala=None):
+    """Nur die Blockauswahl (fuer Tests): -> (LISTE [B*H, nqb, nkb] int32, ANZ [B*H, nqb] int32, br, bc)."""
+    B, H, Sq, D = q.shape
+    Hk, Sk = k.shape[1], k.shape[2]
+    sc = scala if scala is not None else D ** -0.5
+    media = torch.mean(k, dim=2, dtype=torch.float32).contiguous()
+    _, _, qb, qn = _quantizza(q, None, 1.0, True, True)
+    _, _, kb, kn = _quantizza(k, media, 1.0, True, True)
+    return _wahl(qb, kb, qn, kn, B, H, Hk, Sq, Sk, D, sc, tau)
+
+
+HMIN_MAX_BYTES = 256 * 2**20  # Zwischenpuffer der Hamming-Minima; groessere Faelle in Kopf-Haeppchen
+
+
+def _wahl(qb, kb, qn, kn, B, H, Hk, Sq, Sk, D, sc, tau):
+    br, bc = (128 if D == 128 else BR_256), _bc(D)
+    nqb, nkb = (Sq + br - 1) // br, (Sk + bc - 1) // bc
+    liste = torch.empty(B * H, nqb, nkb, device=qb.device, dtype=torch.int32)
+    anz = torch.empty(B * H, nqb, device=qb.device, dtype=torch.int32)
+    je_kopf = nkb * Sq
+    stueck = max(1, min(B * H, HMIN_MAX_BYTES // je_kopf))
+    hmin = torch.empty(stueck * je_kopf, device=qb.device, dtype=torch.uint8)
+    p = lambda t: vp(t.data_ptr())
+    for bh0 in range(0, B * H, stueck):
+        n = min(stueck, B * H - bh0)
+        _lancia("fa_hamm", ((Sq + 255) // 256, n), 256,
+                [p(qb), p(kb), ctypes.c_int(H), ctypes.c_int(H // Hk), ctypes.c_int(Sq), ctypes.c_int(Sk),
+                 ctypes.c_int(bh0), p(hmin)], D)
+        _lancia("fa_wahl", (nqb, n), 256,
+                [p(hmin), p(qn), p(kn), ctypes.c_int(H), ctypes.c_int(H // Hk), ctypes.c_int(Sq), ctypes.c_int(Sk),
+                 ctypes.c_int(bh0), ctypes.c_float(sc), ctypes.c_float(tau), p(liste), p(anz)], D)
+    return liste, anz, br, bc
 
 
 def unterstuetzt(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False):
@@ -436,21 +710,34 @@ def unterstuetzt(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False):
             and all(s % 8 == 0 for t in (q, k, v) for s in t.stride()[:3]))
 
 
-def turbo(q, k, v, scala=None):
-    """Attention mit int8-Q·K^T. q,k,v: [B,H,S,D] fp16, D 128 oder 256 (letzte Dim. dicht). Ausgabe [B,H,Sq,D]."""
+def turbo(q, k, v, scala=None, tau=None):
+    """Attention mit int8-Q·K^T. q,k,v: [B,H,S,D] fp16, D 128 oder 256 (letzte Dim. dicht). Ausgabe [B,H,Sq,D].
+    tau (Standard SPARSE_TAU): block-sparse ueber fa_wahl, sonst dicht."""
     B, H, Sq, D = q.shape
     Hk, Sk = k.shape[1], k.shape[2]
     sc = scala if scala is not None else D ** -0.5
     media = torch.mean(k, dim=2, dtype=torch.float32).contiguous()  # [B,Hk,128]: Glaetten von K
     dreh = DREHUNG  # einmal lesen: q und k muessen gleich gedreht sein
-    q8, sq = _quantizza(q, None, sc * LOG2E, dreh)
-    k8, sk = _quantizza(k, media, 1.0, dreh)
+    tau = SPARSE_TAU if tau is None else tau
+    sparse = (tau is not None and tau < 1.0 and dreh and Sk >= SPARSE_MIN_L
+              and (Sk + _bc(D) - 1) // _bc(D) <= NKBM)
+    if sparse:
+        q8, sq, qb, qn = _quantizza(q, None, sc * LOG2E, dreh, True)
+        k8, sk, kb, kn = _quantizza(k, media, 1.0, dreh, True)
+        liste, anz, _, _ = _wahl(qb, kb, qn, kn, B, H, Hk, Sq, Sk, D, sc, tau)
+        if SAMMELN:
+            STATISTIK.append((anz.sum(), anz.numel() * liste.shape[-1]))
+    else:
+        q8, sq = _quantizza(q, None, sc * LOG2E, dreh)
+        k8, sk = _quantizza(k, media, 1.0, dreh)
+        liste = anz = None
     o = torch.empty(B, H, Sq, D, device=q.device, dtype=torch.float16)
-    p = lambda t: vp(t.data_ptr())
+    p = lambda t: vp(t.data_ptr()) if t is not None else vp(0)
     br = 128 if D == 128 else BR_256
     _lancia("fa_turbo", ((Sq + br - 1) // br, B * H), 512,
             [p(q8), p(k8), p(v), p(sq), p(sk), p(o), *[ctypes.c_longlong(s) for s in v.stride()[:3]],
-             ctypes.c_int(H), ctypes.c_int(H // Hk), ctypes.c_int(Sq), ctypes.c_int(Sk)], D)
+             ctypes.c_int(H), ctypes.c_int(H // Hk), ctypes.c_int(Sq), ctypes.c_int(Sk),
+             p(liste), p(anz), ctypes.c_int(liste.shape[-1] if liste is not None else 0)], D)
     return o
 
 
