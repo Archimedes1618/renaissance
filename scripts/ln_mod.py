@@ -8,7 +8,9 @@ fuenf Durchgaenge ueber N x 3072 Werte mit fp32-Zwischentensoren.
 Hier eine Zeile je Workgroup, die Zeile bleibt im Register: Mittelwert und Varianz (zwei Durchgaenge, fp32),
 (x - mean) * rstd, z = fp16(1 + scale) * y + shift (fp32, ohne FMA), dann wie w8_quant_f32 nach int8 (speed/superspeed)
 oder nach fp16 (hd). Bei rotierten int8-Gewichten (w8a8 _had) jede 128er-Gruppe vor der Quantisierung
-Hadamard-rotiert (w8a8.FWHT128, im Register). Nicht bitgleich zu PyTorch: PyTorch bildet Mittelwert und Varianz per Welford in anderer
+Hadamard-rotiert (w8a8.FWHT128, im Register). Liegt der int8-Satz als Paneele vor, bekommt das int8-Bild den
+Zeilenabstand aus w8a8.paneel_abstand (K Vielfaches von 4096, also FLUX.2 9B: sonst 0,9-1,1 % je Durchlauf
+langsamer, 12.12.2026). Nicht bitgleich zu PyTorch: PyTorch bildet Mittelwert und Varianz per Welford in anderer
 Reihenfolge (rstd weicht in der letzten Stelle ab).
 
     import ln_mod
@@ -64,10 +66,11 @@ __device__ inline float blockmax(float m, float* red) {
 }
 
 /* eine Zeile je Workgroup (256 Threads); C Vielfaches von 1024, hoechstens 12288.
-   modus 0: int8 X8 (C/4 dword) + SX wie w8_quant_f32; modus 1: fp16 O. */
+   modus 0: int8 X8 (C/4 dword, Zeilenabstand ldq dword) + SX wie w8_quant_f32; modus 1: fp16 O. */
 extern "C" __global__ __launch_bounds__(256)
 void ln_mod(const float* __restrict__ X, int C, float eps, const f16* __restrict__ S, const f16* __restrict__ H,
-            int modus, unsigned int* __restrict__ X8, float* __restrict__ SX, f16* __restrict__ O, int had) {
+            int modus, unsigned int* __restrict__ X8, float* __restrict__ SX, f16* __restrict__ O, int had,
+            int ldq) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const float* x = X + row * C;
@@ -117,7 +120,7 @@ void ln_mod(const float* __restrict__ X, int C, float eps, const f16* __restrict
     }
     m = blockmax(m, red);
     const float inv = m > 0.0f ? 127.0f / m : 0.0f;
-    unsigned int* d = X8 + row * (C / 4);
+    unsigned int* d = X8 + row * (i64)ldq;
     #pragma unroll
     for (int j = 0; j < 12; ++j)
         if (j < nj) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
@@ -154,11 +157,12 @@ def anwenden(x, scale, shift, linear, eps):
     _init()
     n = x.numel() // C
     wg = None if (linear._forward_hooks or linear._forward_pre_hooks) else w8a8.int8_gewichte(linear, C)
-    had = 0
+    had = ab = 0
     if wg is not None:
         had = 1 if getattr(linear, "_had", False) else 0
-        x8 = torch.empty(n, C, device=x.device, dtype=torch.int8)
-        sx = torch.empty(n, device=x.device, dtype=torch.float32)
+        ab = w8a8.paneel_abstand(wg[0], C)  # eigener GEMM: Zeilenabstand C + ab Bytes
+        x8 = torch.empty(n, C + ab, device=x.device, dtype=torch.int8)
+        sx = torch.empty(-(-n // 256) * 256, device=x.device, dtype=torch.float32)[:n]  # wie w8a8.quant_akt
         o = None
         modus = 0
     else:
@@ -166,7 +170,7 @@ def anwenden(x, scale, shift, linear, eps):
         modus = 1
     args = [vp(x.data_ptr()), ctypes.c_int(C), ctypes.c_float(eps), vp(s.data_ptr()), vp(h.data_ptr()),
             ctypes.c_int(modus), vp(x8.data_ptr() if o is None else 0), vp(sx.data_ptr() if o is None else 0),
-            vp(o.data_ptr() if o is not None else 0), ctypes.c_int(had)]
+            vp(o.data_ptr() if o is not None else 0), ctypes.c_int(had), ctypes.c_int((C + ab) // 4)]
     a = (vp * len(args))(*[ctypes.cast(ctypes.byref(v), vp) for v in args])
     rc = _k["hip"].hipModuleLaunchKernel(_k["f"], n, 1, 1, 256, 1, 1, 0,
                                          vp(torch.cuda.current_stream().cuda_stream), a, None)
@@ -175,4 +179,4 @@ def anwenden(x, scale, shift, linear, eps):
     if o is not None:
         return linear(o)
     w8, sw = wg
-    return w8a8.linear_vorquant(x8, sx, w8, sw).view(1, n, linear.out_features)
+    return w8a8.linear_vorquant(x8[:, :C] if ab else x8, sx, w8, sw).view(1, n, linear.out_features)
