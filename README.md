@@ -95,7 +95,7 @@ hair. The reports show side-by-side comparisons.
 - **FLUNG 8B chat** (Black Forest Labs' language flow model) through an OpenAI-compatible endpoint
   (`/v1/chat/completions`, streaming): about 5.8x faster than fp16 on one MI60 at the same GSM8K accuracy.
 - **ZAYA1.5 8B chat** (Zyphra's mixture-of-experts reasoning model) on our own decode path
-  (`scripts\zaya_schnell.py`, 14 HIP kernels per layer instead of transformers and rocBLAS): about 190 tokens/s with
+  (`scripts\zaya_schnell.py`, 7 HIP kernels per layer instead of transformers and rocBLAS): about 220 tokens/s with
   int8 weights on one MI60 instead of 4, optional thinking, GSM8K-200 91.5 %.
 - **GUI and HTTP API server** for all models: images, videos and talking avatars from one Create tab, a job queue
   over both cards, and a Models tab that downloads every model from Hugging Face. When something is missing, the

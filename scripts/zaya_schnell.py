@@ -8,6 +8,7 @@ MESSWERTE 4.15. Rechenweg wie transformers' modeling_zaya.py (5.17), mit folgend
 Zustand je Sequenz liegt fest auf der Karte (K/V-Cache, Faltungs- und v-Ringpuffer, Position); alle Kernel-
 Argumente werden einmal gebaut, je Schritt nur noch gestartet (14 Kernel je Schicht, keine Synchronisation bis
 zum Argmax). Prefill geht vorerst Token fuer Token durch denselben Pfad (ohne Ausgabekopf).
+fusion=True (Standard fuer fp16/int8): 7 statt 14 Kernel je Schicht (MESSWERTE 4.15).
 
 Nutzung:
     d = ZayaSchnell(modell, max_len=8192)    # modell: ZayaForCausalLM in fp16 auf cuda
@@ -415,6 +416,77 @@ __device__ __forceinline__ float zeile8(const i8* __restrict__ W, i64 n, int K, 
     return wsum(s);
 }
 
+template <int R>
+__device__ __forceinline__ void zeilen8(const i8* __restrict__ W, const i64* n, const h8* xr, float* aus) {
+    const int lane = threadIdx.x & 63;
+    i4v q[R][2];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        q[r][0] = __builtin_nontemporal_load((const i4v*)(W + n[r] * 2048) + lane);
+        q[r][1] = __builtin_nontemporal_load((const i4v*)(W + n[r] * 2048) + 64 + lane);
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float s = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int v = q[r][i][j];
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int e = j * 4 + b;
+                    s += (float)(i8)(v >> (8 * b)) * (float)xr[2 * i + (e >> 3)][e & 7];
+                }
+            }
+        aus[r] = wsum(s);
+    }
+}
+
+/* Experte gate_up int8, zwei Zeilenpaare je Wavefront */
+extern "C" __global__ __launch_bounds__(256) void experte_gu8m(const i8* __restrict__ WGU, const float* __restrict__ SC,
+        const f16* __restrict__ X, const int* __restrict__ EIDX, f16* __restrict__ ACT) {
+    const int e = EIDX[0];
+    if (e < 0) return;
+    h8 xr[4];
+    lade_x8<2>(X, xr);
+    const int n = (blockIdx.x * 4 + (threadIdx.x >> 6)) * 2;
+    const i64 b = (i64)e * 4096;
+    const i64 zl[4] = {b + n, b + n + 2048, b + n + 1, b + n + 2049};
+    float a[4];
+    zeilen8<4>(WGU, zl, xr, a);
+    if ((threadIdx.x & 63) == 0) {
+        const float* sc = SC + b;
+        const float g0 = a[0] * sc[n], u0 = a[1] * sc[n + 2048], g1 = a[2] * sc[n + 1], u1 = a[3] * sc[n + 2049];
+        ACT[n] = (f16)(g0 / (1.f + __expf(-g0)) * u0);
+        ACT[n + 1] = (f16)(g1 / (1.f + __expf(-g1)) * u1);
+    }
+}
+
+/* Experte down int8 mit Residual, vier Zeilen je Wavefront */
+extern "C" __global__ __launch_bounds__(256) void experte_down8m(const i8* __restrict__ WD, const float* __restrict__ SC,
+        const f16* __restrict__ ACT, const int* __restrict__ EIDX, const float* __restrict__ EPROB,
+        float* __restrict__ R, const float* __restrict__ HB, const float* __restrict__ HS,
+        const float* __restrict__ RB, const float* __restrict__ RS) {
+    const int e = EIDX[0];
+    const int n = (blockIdx.x * 4 + (threadIdx.x >> 6)) * 4;
+    float y[4] = {0.f, 0.f, 0.f, 0.f};
+    if (e >= 0) {
+        h8 xr[4];
+        lade_x8<2>(ACT, xr);
+        const i64 b = (i64)e * 2048;
+        const i64 zl[4] = {b + n, b + n + 1, b + n + 2, b + n + 3};
+        zeilen8<4>(WD, zl, xr, y);
+        const float p = EPROB[0];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) y[r] *= SC[b + n + r] * p;
+    }
+    if ((threadIdx.x & 63) == 0) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) R[n + r] = (y[r] + HB[n + r]) * HS[n + r] + (R[n + r] + RB[n + r]) * RS[n + r];
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256) void gemv8_2048(const i8* __restrict__ W, const float* __restrict__ SC,
         const f16* __restrict__ X, float* __restrict__ Y, const float* __restrict__ BIAS, int N, int rpw) {
     h8 xr[4];
@@ -467,6 +539,434 @@ extern "C" __global__ __launch_bounds__(256) void experte_down8(const i8* __rest
     if ((threadIdx.x & 63) == 0) R[n] = (y + HB[n]) * HS[n] + (R[n] + RB[n]) * RS[n];
 }
 
+/* --- int4-Gewichte, Gruppen zu 128 entlang K (nur Gewichte; Aktivierungen fp16), K = 2048 -------------------
+   Zeile = 1024 Byte, Lane liest 16 Byte = 32 Nibbles = Elemente lane*32 .. lane*32+31, alle in Gruppe lane/4.
+   Nibble = q + 8 (q in -8..7), Byte j = q[2j] | q[2j+1] << 4. w = q * s  ->  Lane-Summe = s * (sum nib*x - 8 sum x) */
+__device__ __forceinline__ void lade_x4(const f16* __restrict__ X, float* xf, float& sx) {
+    const int lane = threadIdx.x & 63;
+    sx = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const h8 v = ((const h8*)X)[lane * 4 + i];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) { xf[i * 8 + e] = (float)v[e]; sx += xf[i * 8 + e]; }
+    }
+}
+
+__device__ __forceinline__ float zeile4(const unsigned char* __restrict__ W, const float* __restrict__ SC, i64 n,
+                                        const float* xf, float sx) {
+    const int lane = threadIdx.x & 63;
+    const i4v q = __builtin_nontemporal_load((const i4v*)(W + n * 1024) + lane);
+    float s = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned int v = (unsigned int)q[j];
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) s += (float)((v >> (4 * b)) & 15u) * xf[j * 8 + b];
+    }
+    return wsum((s - 8.f * sx) * SC[n * 16 + (lane >> 2)]);
+}
+
+/* R Zeilen auf einmal: erst alle Ladevorgaenge, dann rechnen (die GEMVs je Experte sind latenz-, nicht
+   bandbreitengebunden: eine Zeile int4 ist nur 1 KB) */
+template <int R>
+__device__ __forceinline__ void zeilen4(const unsigned char* __restrict__ W, const float* __restrict__ SC,
+                                        const i64* n, const float* xf, float sx, float* aus) {
+    const int lane = threadIdx.x & 63;
+    i4v q[R];
+    float sc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        q[r] = __builtin_nontemporal_load((const i4v*)(W + n[r] * 1024) + lane);
+        sc[r] = SC[n[r] * 16 + (lane >> 2)];
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float s = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int v = (unsigned int)q[r][j];
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) s += (float)((v >> (4 * b)) & 15u) * xf[j * 8 + b];
+        }
+        aus[r] = wsum((s - 8.f * sx) * sc[r]);
+    }
+}
+
+/* gate_up int4, 2 Zeilenpaare (4 Zeilen) je Wavefront */
+extern "C" __global__ __launch_bounds__(256) void experte_gu4m(const unsigned char* __restrict__ WGU,
+        const float* __restrict__ SC, const f16* __restrict__ X, const int* __restrict__ EIDX, f16* __restrict__ ACT) {
+    const int e = EIDX[0];
+    if (e < 0) return;
+    float xf[32], sx;
+    lade_x4(X, xf, sx);
+    const int n = (blockIdx.x * 4 + (threadIdx.x >> 6)) * 2;
+    const i64 b = (i64)e * 4096;
+    const i64 zeilen[4] = {b + n, b + n + 2048, b + n + 1, b + n + 2049};
+    float a[4];
+    zeilen4<4>(WGU, SC, zeilen, xf, sx, a);
+    if ((threadIdx.x & 63) == 0) {
+        ACT[n] = (f16)(a[0] / (1.f + __expf(-a[0])) * a[1]);
+        ACT[n + 1] = (f16)(a[2] / (1.f + __expf(-a[2])) * a[3]);
+    }
+}
+
+/* down int4 mit Residual, 4 Zeilen je Wavefront */
+extern "C" __global__ __launch_bounds__(256) void experte_down4m(const unsigned char* __restrict__ WD,
+        const float* __restrict__ SC, const f16* __restrict__ ACT, const int* __restrict__ EIDX,
+        const float* __restrict__ EPROB, float* __restrict__ R, const float* __restrict__ HB,
+        const float* __restrict__ HS, const float* __restrict__ RB, const float* __restrict__ RS) {
+    const int e = EIDX[0];
+    const int n = (blockIdx.x * 4 + (threadIdx.x >> 6)) * 4;
+    float y[4] = {0.f, 0.f, 0.f, 0.f};
+    if (e >= 0) {
+        float xf[32], sx;
+        lade_x4(ACT, xf, sx);
+        const i64 b = (i64)e * 2048;
+        const i64 zeilen[4] = {b + n, b + n + 1, b + n + 2, b + n + 3};
+        zeilen4<4>(WD, SC, zeilen, xf, sx, y);
+        const float p = EPROB[0];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) y[r] *= p;
+    }
+    if ((threadIdx.x & 63) == 0) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) R[n + r] = (y[r] + HB[n + r]) * HS[n + r] + (R[n + r] + RB[n + r]) * RS[n + r];
+    }
+}
+
+/* allgemeiner GEMV int4, 4 Zeilen je Wavefront (N Vielfaches von 4) */
+extern "C" __global__ __launch_bounds__(256) void gemv4m_2048(const unsigned char* __restrict__ W,
+        const float* __restrict__ SC, const f16* __restrict__ X, float* __restrict__ Y, const float* __restrict__ BIAS,
+        int N) {
+    float xf[32], sx;
+    lade_x4(X, xf, sx);
+    const int n = (blockIdx.x * 4 + (threadIdx.x >> 6)) * 4;
+    if (n >= N) return;
+    const i64 zeilen[4] = {n, n + 1, n + 2, n + 3};
+    float a[4];
+    zeilen4<4>(W, SC, zeilen, xf, sx, a);
+    if ((threadIdx.x & 63) == 0) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) Y[n + r] = a[r] + (BIAS ? BIAS[n + r] : 0.f);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void gemv4_2048(const unsigned char* __restrict__ W,
+        const float* __restrict__ SC, const f16* __restrict__ X, float* __restrict__ Y, const float* __restrict__ BIAS,
+        int N, int rpw) {
+    float xf[32], sx;
+    lade_x4(X, xf, sx);
+    const int n0 = (blockIdx.x * 4 + (threadIdx.x >> 6)) * rpw;
+    for (int r = 0; r < rpw; ++r) {
+        const int n = n0 + r;
+        if (n >= N) return;
+        const float s = zeile4(W, SC, n, xf, sx);
+        if ((threadIdx.x & 63) == 0) Y[n] = s + (BIAS ? BIAS[n] : 0.f);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void experte_gu4(const unsigned char* __restrict__ WGU,
+        const float* __restrict__ SC, const f16* __restrict__ X, const int* __restrict__ EIDX, f16* __restrict__ ACT) {
+    const int e = EIDX[0];
+    if (e < 0) return;
+    const unsigned char* W = WGU + (i64)e * 4096 * 1024;
+    const float* sc = SC + (i64)e * 4096 * 16;
+    float xf[32], sx;
+    lade_x4(X, xf, sx);
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 6);
+    const float g = zeile4(W, sc, n, xf, sx);
+    const float u = zeile4(W, sc, n + 2048, xf, sx);
+    if ((threadIdx.x & 63) == 0) ACT[n] = (f16)(g / (1.f + __expf(-g)) * u);
+}
+
+extern "C" __global__ __launch_bounds__(256) void experte_down4(const unsigned char* __restrict__ WD,
+        const float* __restrict__ SC, const f16* __restrict__ ACT, const int* __restrict__ EIDX,
+        const float* __restrict__ EPROB, float* __restrict__ R, const float* __restrict__ HB,
+        const float* __restrict__ HS, const float* __restrict__ RB, const float* __restrict__ RS) {
+    const int e = EIDX[0];
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 6);
+    float y = 0.f;
+    if (e >= 0) {
+        float xf[32], sx;
+        lade_x4(ACT, xf, sx);
+        y = zeile4(WD + (i64)e * 2048 * 1024, SC + (i64)e * 2048 * 16, n, xf, sx) * EPROB[0];
+    }
+    if ((threadIdx.x & 63) == 0) R[n] = (y + HB[n]) * HS[n] + (R[n] + RB[n]) * RS[n];
+}
+
+/* === Fusionierte Kernel (12.12.2026): 7 statt 14 Kernel je Schicht ====================================== */
+
+/* RMSNorm von fp16(R) in die LDS (xs, 2048 fp16); alle 256 Threads muessen teilnehmen */
+__device__ __forceinline__ void norm_lds(const float* __restrict__ R, const float* __restrict__ NW, float eps,
+                                         f16* xs, float* red) {
+    float v[8], ss = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = (float)(f16)R[threadIdx.x + j * 256]; ss += v[j] * v[j]; }
+    const float r = rsqrtf(bsum(ss, red) / 2048.f + eps);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        xs[threadIdx.x + j * 256] = (f16)(NW[threadIdx.x + j * 256] * (float)(f16)(v[j] * r));
+    __syncthreads();
+}
+
+/* qkv mit vorgeschalteter RMSNorm (jeder Block rechnet sie selbst), int8 bzw. fp16, eine Zeile je Wavefront */
+extern "C" __global__ __launch_bounds__(256) void gemv8n_2048(const i8* __restrict__ W, const float* __restrict__ SC,
+        const float* __restrict__ R, const float* __restrict__ NW, float eps, float* __restrict__ Y, int N) {
+    __shared__ f16 xs[2048];
+    __shared__ float red[4];
+    norm_lds(R, NW, eps, xs, red);
+    h8 xr[4];
+    lade_x8<2>(xs, xr);
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 6);
+    if (n >= N) return;
+    const float s = zeile8<2>(W, n, 2048, xr) * SC[n];
+    if ((threadIdx.x & 63) == 0) Y[n] = s;
+}
+
+extern "C" __global__ __launch_bounds__(256) void gemvn2048(const f16* __restrict__ W, const float* __restrict__ R,
+        const float* __restrict__ NW, float eps, float* __restrict__ Y, int N) {
+    __shared__ f16 xs[2048];
+    __shared__ float red[4];
+    norm_lds(R, NW, eps, xs, red);
+    h8 xr[4];
+    lade_x<4>(xs, xr);
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 6);
+    if (n >= N) return;
+    const float s = zeile<4>(W, n, 2048, xr);
+    if ((threadIdx.x & 63) == 0) Y[n] = s;
+}
+
+/* CCA-Faltung + Residualpfade + QK-Norm (fp32) + partielle RoPE in einem Kernel: Block = ein Kopf (Gruppe von
+   128 Kanaelen, die Faltung bleibt innerhalb der Gruppe), 16 Wavefronts zu je 8 Kanaelen; Block 10 setzt v zusammen. */
+extern "C" __global__ __launch_bounds__(1024) void cca_qk(const float* __restrict__ Y, float* __restrict__ RING,
+        float* __restrict__ RINGV, const int* __restrict__ POS, const float* __restrict__ WD,
+        const float* __restrict__ BD, const f16* __restrict__ WG, const float* __restrict__ BG,
+        const float* __restrict__ TEMP, const float* __restrict__ INVF, f16* __restrict__ Q, f16* __restrict__ KC,
+        f16* __restrict__ VC, int maxl, float eps) {
+    __shared__ float qk[128];
+    const int lane = threadIdx.x & 63, w = threadIdx.x >> 6, blk = blockIdx.x;
+    const int pos = POS[0];
+    if (blk == 10) {   /* v: Kopf 0 = v_current(t), Kopf 1 = v_delayed(t-1); Ring bekommt v_delayed(t) */
+        if (w != 0) return;
+        const float* vprev = RINGV + ((pos + 1) & 1) * 128;
+        f16* v0 = VC + ((i64)0 * maxl + pos) * 128;
+        f16* v1 = VC + ((i64)1 * maxl + pos) * 128;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int d = lane + 64 * j;
+            v0[d] = (f16)Y[1280 + d];
+            v1[d] = (f16)vprev[d];
+            RINGV[(pos & 1) * 128 + d] = Y[1408 + d];
+        }
+        return;
+    }
+    const int c0 = blk < 8 ? blk * 128 : 1024 + (blk - 8) * 128;
+    const float* x1 = RING + ((pos + 2) % 3) * 1280;   /* t-1 */
+    const float* x2 = RING + ((pos + 1) % 3) * 1280;   /* t-2 */
+    float d0[2], d1[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {   /* depthwise fuer die zwei Eingangskanaele dieser Lane (gleich fuer alle c) */
+        const int ci = c0 + lane * 2 + j;
+        const float w0 = WD[ci * 2], w1 = WD[ci * 2 + 1], b = BD[ci];
+        d0[j] = b + w0 * x2[ci] + w1 * x1[ci];
+        d1[j] = b + w0 * x1[ci] + w1 * Y[ci];
+    }
+    /* 8 Kanaele je Wavefront: alle Gewichte zuerst laden (8 x 8 Byte je Lane), dann rechnen und reduzieren */
+    typedef _Float16 h4v __attribute__((ext_vector_type(4)));
+    h4v g[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) g[k] = *(const h4v*)(WG + ((i64)(c0 + w * 8 + k) * 128 + lane * 2) * 2);
+    float mein = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float s = wsum((float)g[k][0] * d0[0] + (float)g[k][1] * d1[0] + (float)g[k][2] * d0[1]
+                             + (float)g[k][3] * d1[1]);
+        if (lane == k) mein = s;
+    }
+    if (lane < 8) {   /* Lane k: Kanal k dieser Wavefront (Residualpfad, Ring) */
+        const int c = c0 + w * 8 + lane;
+        float res;
+        if (c < 1024) {
+            const int h = c >> 7, d = c & 127;
+            res = 0.5f * (Y[c] + Y[1024 + (h >> 2) * 128 + d]);
+        } else {
+            const int kv = (c - 1024) >> 7, d = c & 127;
+            float m = 0.f;
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) m += Y[(kv * 4 + h) * 128 + d];
+            res = 0.5f * (0.25f * m + Y[c]);
+        }
+        qk[c - c0] = mein + BG[c] + res;
+        RING[(pos % 3) * 1280 + c] = Y[c];
+    }
+    __syncthreads();
+    if (w != 0) return;
+    const bool ist_k = blk >= 8;
+    float a = qk[lane], b = qk[lane + 64];
+    const float n = sqrtf(wsum(a * a + b * b));
+    float f = 11.313708498984761f / fmaxf(n, eps);
+    if (ist_k) f *= TEMP[blk - 8];
+    a *= f; b *= f;
+    const float partner = __shfl_xor(a, 32, 64);
+    const float arg = (float)pos * INVF[lane & 31];
+    const float cs = cosf(arg), sn = sinf(arg);
+    a = a * cs + (lane < 32 ? -partner : partner) * sn;
+    if (!ist_k) {
+        Q[blk * 128 + lane] = (f16)a;
+        Q[blk * 128 + lane + 64] = (f16)b;
+    } else {
+        f16* kp = KC + ((i64)(blk - 8) * maxl + pos) * 128;
+        kp[lane] = (f16)a;
+        kp[lane + 64] = (f16)b;
+    }
+}
+
+/* Attention-Teil wie attn_teil; der zuletzt fertige Block je Kopf fuehrt die Teile zusammen (CNT[8], danach 0) */
+extern "C" __global__ __launch_bounds__(64) void attn_fus(const f16* __restrict__ Q, const f16* __restrict__ KC,
+        const f16* __restrict__ VC, const int* __restrict__ POS, int maxl, int smax, float* PM, float* PL, float* PA,
+        int* CNT, f16* __restrict__ O) {
+    __shared__ float qs[128];
+    __shared__ float p[CH];
+    __shared__ int letzter;
+    const int h = blockIdx.x, s = blockIdx.y, t = threadIdx.x, g = h >> 2;
+    const int L = POS[0] + 1, k0 = s * CH;
+    const int k1 = min(L, k0 + CH);
+    qs[t] = (float)Q[h * 128 + t];
+    qs[t + 64] = (float)Q[h * 128 + t + 64];
+    __syncthreads();
+    float sc = -INFINITY;
+    const int key = k0 + t;
+    if (key < k1) {
+        const h8* kr = (const h8*)(KC + ((i64)g * maxl + key) * 128);
+        float d = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const h8 kv = kr[i];
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) d += qs[i * 8 + e] * (float)kv[e];
+        }
+        sc = d * 0.08838834764831845f;
+    }
+    const float m = wmax(sc);
+    const float e = key < k1 ? __expf(sc - m) : 0.f;
+    p[t] = e;
+    const float l = wsum(e);
+    __syncthreads();
+    const int d = t * 2;
+    float a0 = 0.f, a1 = 0.f;
+    const f16* vb = VC + ((i64)g * maxl + k0) * 128 + d;
+    for (int j = 0; j < k1 - k0; ++j) {
+        const h2 v = *(const h2*)(vb + j * 128);
+        a0 += p[j] * (float)v[0];
+        a1 += p[j] * (float)v[1];
+    }
+    const int S = gridDim.y;
+    if (S == 1) {   /* ein Abschnitt: direkt schreiben */
+        O[h * 128 + d] = (f16)(a0 / l);
+        O[h * 128 + d + 1] = (f16)(a1 / l);
+        return;
+    }
+    float* pa = PA + ((i64)h * smax + s) * 128;
+    pa[d] = a0; pa[d + 1] = a1;
+    if (t == 0) { PM[h * smax + s] = m; PL[h * smax + s] = l; }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) letzter = atomicAdd(&CNT[h], 1) == S - 1;
+    __syncthreads();
+    if (!letzter) return;
+    __threadfence();
+    float M = -INFINITY;
+    for (int j = 0; j < S; ++j) M = fmaxf(M, __builtin_nontemporal_load(PM + h * smax + j));
+    float ls = 0.f, b0 = 0.f, b1 = 0.f;
+    for (int j = 0; j < S; ++j) {
+        const float f = __expf(__builtin_nontemporal_load(PM + h * smax + j) - M);
+        ls += __builtin_nontemporal_load(PL + h * smax + j) * f;
+        const float* q = PA + ((i64)h * smax + j) * 128 + d;
+        b0 += __builtin_nontemporal_load(q) * f;
+        b1 += __builtin_nontemporal_load(q + 1) * f;
+    }
+    O[h * 128 + d] = (f16)(b0 / ls);
+    O[h * 128 + d + 1] = (f16)(b1 / ls);
+    if (t == 0) CNT[h] = 0;
+}
+
+/* Barriere ueber das ganze Gitter (alle Bloecke muessen gleichzeitig laufen: hier 64 Bloecke auf 64 CUs).
+   BAR zaehlt nur hoch; die Bloecke melden am Ende ihren Austritt, der letzte setzt BAR auf 0 zurueck. */
+__device__ __forceinline__ void gitter_sync(unsigned int* BAR, unsigned int ziel) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        atomicAdd(BAR, 1u);
+        while (atomicAdd(BAR, 0u) < ziel) __builtin_amdgcn_s_sleep(1);   /* atomar: liest aus L2 */
+        __threadfence();
+    }
+    __syncthreads();
+}
+
+/* Router komplett in einem Kernel (64 Bloecke): RMSNorm (Block 0 schreibt X fuer die Experten), down_proj,
+   EDA + RMSNorm + fc1 + GELU, fc2 + GELU, out + Softmax + Balancing + Top-1. */
+extern "C" __global__ __launch_bounds__(256) void router_fus(const float* __restrict__ R, const float* __restrict__ NW,
+        float eps, f16* __restrict__ X, const f16* __restrict__ WDN, const float* __restrict__ BDN,
+        float* RH, const float* __restrict__ RP, const float* __restrict__ RSC, int eda, float* __restrict__ RN,
+        const float* __restrict__ NW2, float eps2, const f16* __restrict__ W1, const float* __restrict__ B1,
+        float* Y1, const f16* __restrict__ W2, const float* __restrict__ B2, float* Y2, const f16* __restrict__ WO,
+        const float* __restrict__ BAL, int* __restrict__ EIDX, float* __restrict__ EPROB, unsigned int* BAR) {
+    __shared__ f16 xs[2048];
+    __shared__ float red[4];
+    __shared__ float x[256], lg[17];
+    const int t = threadIdx.x, lane = t & 63, wv = t >> 6, nb = gridDim.x;
+    const int row = blockIdx.x * 4 + wv;   /* 256 Zeilen je Stufe, eine je Wavefront */
+    norm_lds(R, NW, eps, xs, red);
+    if (blockIdx.x == 0)
+        for (int i = t; i < 2048; i += 256) X[i] = xs[i];
+    {
+        h8 xr[4];
+        lade_x<4>(xs, xr);
+        const float s = zeile<4>(WDN, row, 2048, xr);
+        if (lane == 0) RH[row] = s + BDN[row];
+    }
+    gitter_sync(BAR, nb);
+    float r = __builtin_nontemporal_load(RH + t);
+    if (eda) r += RP[t] * RSC[t];
+    if (blockIdx.x == 0) RN[t] = r;
+    const float rf = (float)(f16)r;
+    const float inv = rsqrtf(bsum(rf * rf, red) / 256.f + eps2);
+    x[t] = NW2[t] * (float)(f16)(rf * inv);
+    __syncthreads();
+    {
+        const float s = zeile256(W1, row, x);
+        if (lane == 0) Y1[row] = gelu(s + B1[row]);
+    }
+    gitter_sync(BAR, 2 * nb);
+    x[t] = __builtin_nontemporal_load(Y1 + t);
+    __syncthreads();
+    {
+        const float s = zeile256(W2, row, x);
+        if (lane == 0) Y2[row] = gelu(s + B2[row]);
+    }
+    gitter_sync(BAR, 3 * nb);
+    if (t == 0 && atomicAdd(BAR, 1u) == 4 * nb - 1) atomicExch(BAR, 0u);   /* Austritt; der letzte setzt zurueck */
+    if (blockIdx.x != 0) return;
+    x[t] = __builtin_nontemporal_load(Y2 + t);
+    __syncthreads();
+    for (int rr = wv; rr < 17; rr += 4) {
+        const float s = zeile256(WO, rr, x);
+        if (lane == 0) lg[rr] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        float m = lg[0];
+        for (int i = 1; i < 17; ++i) m = fmaxf(m, lg[i]);
+        float z = 0.f;
+        for (int i = 0; i < 17; ++i) z += __expf(lg[i] - m);
+        int best = 0; float bv = -INFINITY;
+        for (int i = 0; i < 17; ++i) { const float pb = __expf(lg[i] - m) / z + BAL[i]; if (pb > bv) { bv = pb; best = i; } }
+        EIDX[0] = best == 16 ? -1 : best;
+        EPROB[0] = best == 16 ? 0.f : __expf(lg[best] - m) / z;
+    }
+}
+
 extern "C" __global__ void pos_weiter(int* POS) { if (threadIdx.x == 0) POS[0] += 1; }
 """
 
@@ -508,7 +1008,10 @@ def _modul():
         fs = {}
         for name in ("einbettung", "rmsnorm", "gemv2048", "gemv_res1024", "cca_faltung", "qk_fertig", "attn_teil",
                      "attn_summe", "router_fc1", "router_fc2", "router_aus", "experte_gu", "experte_down", "pos_weiter", "gemv8_2048", "gemv8_res1024",
-                     "experte_gu8", "experte_down8"):
+                     "experte_gu8", "experte_down8", "gemv4_2048", "experte_gu4",
+                     "experte_down4", "experte_gu4m", "experte_down4m", "gemv4m_2048", "gemv8n_2048",
+                     "gemvn2048", "cca_qk", "attn_fus", "router_fus", "experte_gu8m",
+                     "experte_down8m"):
             f = vp()
             assert hip.hipModuleGetFunction(ctypes.byref(f), mod, name.encode()) == 0, name
             fs[name] = f
@@ -528,8 +1031,48 @@ def _q8(w):
     return q, s.contiguous()
 
 
+@torch.no_grad()
+def _q4(w, gruppe=128, clips=(1.0, 0.95, 0.9, 0.85, 0.8, 0.75)):
+    """int4 symmetrisch je Gruppe von 128 entlang K (letzte Dim. 2048), Skala mit kleiner Clip-Suche (MSE je Gruppe).
+    Gibt (gepackt uint8 [..., N, 1024], Skalen fp32 [..., N, 16]). Rechnet stueckweise ueber die erste Dimension."""
+    form = w.shape
+    assert form[-1] == 2048
+    w2 = w.reshape(-1, 2048)
+    q_aus = torch.empty(w2.shape[0], 1024, dtype=torch.uint8, device=w.device)
+    s_aus = torch.empty(w2.shape[0], 16, dtype=torch.float32, device=w.device)
+    for a in range(0, w2.shape[0], 8192):
+        x = w2[a:a + 8192].float().reshape(-1, 16, gruppe)
+        amax = x.abs().amax(-1, keepdim=True).clamp_min(1e-8)
+        best_s, best_f = None, None
+        for c in clips:
+            sc = amax * c / 7.0
+            q = torch.round(x / sc).clamp_(-8, 7)
+            f = ((q * sc - x) ** 2).sum(-1, keepdim=True)
+            if best_s is None:
+                best_s, best_f = sc, f
+            else:
+                besser = f < best_f
+                best_s = torch.where(besser, sc, best_s)
+                best_f = torch.where(besser, f, best_f)
+        q = (torch.round(x / best_s).clamp_(-8, 7) + 8).to(torch.uint8).reshape(-1, 2048)
+        q_aus[a:a + 8192] = q[:, 0::2] | (q[:, 1::2] << 4)
+        s_aus[a:a + 8192] = best_s.reshape(-1, 16)
+    return q_aus.reshape(*form[:-1], 1024).contiguous(), s_aus.reshape(*form[:-1], 16).contiguous()
+
+
 class ZayaSchnell:
-    def __init__(self, modell, max_len=8192, int8=False):
+    def __init__(self, modell, max_len=8192, int8=False, quant=None, kopf=None, fusion=None):
+        """quant: "fp16", "int8" (qkv, o_proj, Experten, Kopf int8 je Zeile) oder "int4" (qkv und Experten int4
+        mit Gruppen zu 128, o_proj int8, Kopf int8 bzw. kopf="int4"). int8=True ist "int8"."""
+        quant = quant or ("int8" if int8 else "fp16")
+        assert quant in ("fp16", "int8", "int4")
+        kopf = kopf or ("fp16" if quant == "fp16" else "int8")
+        int8 = quant != "fp16"  # o_proj (und bei int8 alles) int8
+        int4 = quant == "int4"
+        # fusion: 7 statt 14 Kernel je Schicht (Norm in qkv, CCA+QK-Norm+RoPE, Attention mit Zusammenfuehrung,
+        # Router in einem Kernel mit Gitter-Barrieren); fuer int4 nicht gebaut
+        fusion = (not int4) if fusion is None else (bool(fusion) and not int4)
+        self.fusion = fusion
         self.hip, _, _, fs = _modul()
         cfg = modell.config
         assert cfg.hidden_size == 2048 and cfg.head_dim == 128 and cfg.num_attention_heads == 8
@@ -538,6 +1081,7 @@ class ZayaSchnell:
         assert all(t == "hybrid" for t in cfg.layer_types)
         dev = modell.lm_head.weight.device
         self.dev, self.max_len, self.L, self.int8 = dev, max_len, cfg.num_hidden_layers, int8
+        self.quant, self.kopf = quant, kopf
         self.smax = (max_len + 63) // 64
         eps = float(cfg.rms_norm_eps)
         z = lambda *s, dt=torch.float32: torch.zeros(*s, device=dev, dtype=dt)  # noqa: E731
@@ -553,6 +1097,8 @@ class ZayaSchnell:
         self.PM, self.PL, self.PA = z(8, self.smax), z(8, self.smax), z(8, self.smax, 128)
         self.RH, self.RS = z(256), z(self.L + 1, 256)
         self.Y1, self.Y2 = z(256), z(256)
+        self.CNT = torch.zeros(8, device=dev, dtype=torch.int32)   # Zaehler der Attention-Abschnitte je Kopf
+        self.BAR = torch.zeros(1, device=dev, dtype=torch.int32)   # Gitter-Barriere des Routers
         self.EIDX = torch.zeros(1, device=dev, dtype=torch.int32)
         self.EPROB, self.ACT = z(1), z(2048, dt=torch.float16)
         self.LOGITS = z(V)
@@ -576,17 +1122,21 @@ class ZayaSchnell:
             wqkv = H(torch.cat([cca.q_proj.weight, cca.k_proj.weight, cca.v_proj_current.weight,
                                 cca.v_proj_delayed.weight]).contiguous())
             assert wqkv.shape == (1536, 2048)
+            wqkv8 = _q8(wqkv) if int8 and not int4 else None
             pa, pm = lay.post_attention_residual_scale, lay.post_mlp_residual_scale
             gate = mlp.gate
             res_mlp = [H(_f32(pm.hidden_states_bias)), H(_f32(pm.hidden_states_scale)),
                        H(_f32(pm.residual_bias)), H(_f32(pm.residual_scale))]
             ex = mlp.experts
             assert ex.gate_up_proj.is_contiguous() and ex.down_proj.is_contiguous()
+            gu8 = _q8(ex.gate_up_proj) if int8 and not int4 else None
+            down8 = _q8(ex.down_proj) if int8 and not int4 else None
             ks = [
                 K("rmsnorm", (1, 1), 256, [self.R, H(_f32(lay.input_layernorm.weight)), self.X,
                                            float(lay.input_layernorm.variance_epsilon)]),
-                (K("gemv8_2048", (1536 // 4, 1), 256, [*map(H, _q8(wqkv)), self.X, self.Y, None, 1536, 1]) if int8 else
-                 K("gemv2048", (1536 // 4, 1), 256, [wqkv, self.X, self.Y, None, 1536, 1])),
+                (K("gemv4m_2048", (1536 // 16, 1), 256, [*map(H, _q4(wqkv)), self.X, self.Y, None, 1536]) if int4
+                 else K("gemv8_2048", (1536 // 4, 1), 256, [*map(H, wqkv8), self.X, self.Y, None, 1536, 1]) if int8
+                 else K("gemv2048", (1536 // 4, 1), 256, [wqkv, self.X, self.Y, None, 1536, 1])),
                 K("cca_faltung", (1280 // 4, 1), 256, [self.Y, self.RING[i], self.POS,
                                                        H(_f32(cca.conv_qk_depthwise.weight.reshape(1280, 2))),
                                                        H(_f32(cca.conv_qk_depthwise.bias)),
@@ -615,9 +1165,14 @@ class ZayaSchnell:
                                                self.Y2]),
                 K("router_aus", (1, 1), 256, [self.Y2, gate.router_mlp.out_proj.weight, H(_f32(gate.balancing_biases)),
                                               self.EIDX, self.EPROB]),
-                (K("experte_gu8", (2048 // 4, 1), 256, [*map(H, _q8(ex.gate_up_proj)), self.X, self.EIDX, self.ACT])
+                (K("experte_gu4m", (2048 // 8, 1), 256, [*map(H, _q4(ex.gate_up_proj)), self.X, self.EIDX, self.ACT])
+                 if int4 else
+                 K("experte_gu8", (2048 // 4, 1), 256, [*map(H, gu8), self.X, self.EIDX, self.ACT])
                  if int8 else K("experte_gu", (2048 // 4, 1), 256, [ex.gate_up_proj, self.X, self.EIDX, self.ACT, 1])),
-                (K("experte_down8", (2048 // 4, 1), 256, [*map(H, _q8(ex.down_proj)), self.ACT, self.EIDX, self.EPROB,
+                (K("experte_down4m", (2048 // 16, 1), 256, [*map(H, _q4(ex.down_proj)), self.ACT, self.EIDX, self.EPROB,
+                                                          self.R, *res_mlp])
+                 if int4 else
+                 K("experte_down8", (2048 // 4, 1), 256, [*map(H, down8), self.ACT, self.EIDX, self.EPROB,
                                                           self.R, *res_mlp])
                  if int8 else K("experte_down", (2048 // 4, 1), 256, [ex.down_proj, self.ACT, self.EIDX, self.EPROB,
                                                                        self.R, *res_mlp, 1])),
@@ -625,10 +1180,41 @@ class ZayaSchnell:
             attn = K("attn_teil", (8, 1), 64, [self.Q, self.KC[i], self.VC[i], self.POS, max_len, self.smax,
                                                 self.PM, self.PL, self.PA])
             ks[ks.index("attn")] = attn
+            if fusion:
+                eps_in = float(lay.input_layernorm.variance_epsilon)
+                qkv_n = (K("gemv8n_2048", (1536 // 4, 1), 256, [*map(H, wqkv8), self.R,
+                                                                 H(_f32(lay.input_layernorm.weight)), eps_in, self.Y,
+                                                                 1536]) if int8 else
+                         K("gemvn2048", (1536 // 4, 1), 256, [wqkv, self.R, H(_f32(lay.input_layernorm.weight)),
+                                                              eps_in, self.Y, 1536]))
+                cca_qk = K("cca_qk", (11, 1), 1024, [self.Y, self.RING[i], self.RINGV[i], self.POS,
+                                                     H(_f32(cca.conv_qk_depthwise.weight.reshape(1280, 2))),
+                                                     H(_f32(cca.conv_qk_depthwise.bias)),
+                                                     H(cca.conv_qk_grouped.weight.detach().contiguous()),
+                                                     H(_f32(cca.conv_qk_grouped.bias)), H(_f32(at.qk_norm.temp)),
+                                                     invf, self.Q, self.KC[i], self.VC[i], max_len,
+                                                     float(torch.finfo(torch.float16).eps)])
+                attn_f = K("attn_fus", (8, 1), 64, [self.Q, self.KC[i], self.VC[i], self.POS, max_len, self.smax,
+                                                    self.PM, self.PL, self.PA, self.CNT, self.O])
+                router_f = K("router_fus", (64, 1), 256, [
+                    self.R, H(_f32(lay.post_attention_layernorm.weight)),
+                    float(lay.post_attention_layernorm.variance_epsilon), self.X,
+                    gate.down_proj.weight, H(_f32(gate.down_proj.bias)), self.RH, self.RS[i],
+                    H(_f32(gate.router_states_scale)) if gate.use_eda else None, 1 if gate.use_eda else 0,
+                    self.RS[i + 1], H(_f32(gate.router_mlp.norm.weight)), float(gate.router_mlp.norm.variance_epsilon),
+                    gate.router_mlp.fc1.weight, H(_f32(gate.router_mlp.fc1.bias)), self.Y1,
+                    gate.router_mlp.fc2.weight, H(_f32(gate.router_mlp.fc2.bias)), self.Y2,
+                    gate.router_mlp.out_proj.weight, H(_f32(gate.balancing_biases)), self.EIDX, self.EPROB, self.BAR])
+                # Experten wie ungefust: Varianten mit mehreren Zeilen je Wavefront (experte_gu8m/_down8m) waren
+                # langsamer (707/648 statt 663/448 us je Token), weil weniger Wavefronts gleichzeitig laufen
+                ks = [qkv_n, cca_qk, attn_f, ks[6], router_f, ks[12], ks[13]]
             self.k_schichten.append(ks)
         self.k_norm = K("rmsnorm", (1, 1), 256, [self.R, H(_f32(m.norm.weight)), self.X, float(m.norm.variance_epsilon)])
         rpw_kopf = 4
-        if int8:
+        if kopf == "int4":
+            self.k_kopf = K("gemv4_2048", ((V + 4 * rpw_kopf - 1) // (4 * rpw_kopf), 1), 256,
+                            [*map(H, _q4(modell.lm_head.weight)), self.X, self.LOGITS, None, V, rpw_kopf])
+        elif kopf == "int8":
             self.k_kopf = K("gemv8_2048", ((V + 4 * rpw_kopf - 1) // (4 * rpw_kopf), 1), 256,
                             [*map(H, _q8(modell.lm_head.weight)), self.X, self.LOGITS, None, V, rpw_kopf])
         else:
@@ -648,9 +1234,10 @@ class ZayaSchnell:
         strom = vp(torch.cuda.current_stream().cuda_stream)
         S = self.pos // 64 + 1
         self.k_embed(strom)
+        ja = 2 if self.fusion else 4  # Attention: Gitter (q-Kopf, Abschnitte zu 64 Keys)
         for ks in self.k_schichten:
             for j, k in enumerate(ks):
-                if j == 4:  # attn_teil: Gitter (q-Kopf, Abschnitte zu 64 Keys)
+                if j == ja:
                     k(strom, (8, S))
                 else:
                     k(strom)
@@ -666,16 +1253,20 @@ class ZayaSchnell:
         dabei verfaelscht -> danach reset()). Gibt {Name: us je Token}."""
         strom = vp(torch.cuda.current_stream().cuda_stream)
         S = self.pos // 64 + 1
-        namen = ["rmsnorm_in", "qkv", "cca_faltung", "qk_fertig", "attn_teil", "attn_summe", "o_proj+res",
-                 "rmsnorm_post", "router_down", "router_fc1", "router_fc2", "router_aus", "experte_gu",
-                 "experte_down"]
+        if self.fusion:
+            namen, ja = ["norm+qkv", "cca+qk", "attn_fus", "o_proj+res", "router_fus", "experte_gu",
+                         "experte_down"], 2
+        else:
+            namen, ja = ["rmsnorm_in", "qkv", "cca_faltung", "qk_fertig", "attn_teil", "attn_summe", "o_proj+res",
+                         "rmsnorm_post", "router_down", "router_fc1", "router_fc2", "router_aus", "experte_gu",
+                         "experte_down"], 4
         erg = {}
         for j, name in enumerate(namen):
             torch.cuda.synchronize()
             t0 = time.perf_counter()
             for _ in range(n):
                 for ks in self.k_schichten:
-                    ks[j](strom, (8, S) if j == 4 else None)
+                    ks[j](strom, (8, S) if j == ja else None)
             torch.cuda.synchronize()
             erg[name] = (time.perf_counter() - t0) / n * 1e6
         for name, k in (("einbettung", self.k_embed), ("norm_end", self.k_norm), ("kopf", self.k_kopf),

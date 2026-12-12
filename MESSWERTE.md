@@ -956,6 +956,45 @@ qkv 367, CCA-Faltung 341, Router 692 (drei Kernel), o_proj 283, Router-down 212,
 RMSNorm) ~600. Ab hier sind die kleinen Kernel (~3,5 µs Mindestdauer je Start) ein Viertel der Zeit; Fusion wäre
 der nächste Schritt.
 
+**int4-Gewichte (12.12.2026, `quant="int4"`):** qkv und Experten int4 symmetrisch mit Gruppen zu 128 entlang K
+(Skala je Gruppe mit Clip-Suche nach MSE), o_proj und Kopf int8. Erst eine Zeile je Wavefront, dann vier Zeilen mit
+vorgezogenen Ladevorgängen:
+
+| Kernel (µs je Token, 40 Schichten) | int8 | int4, 1 Zeile | int4, 4 Zeilen |
+|---|---|---|---|
+| Experte gate_up | 666 | 540 | 530 |
+| Experte down | 449 | 498 | 408 |
+| qkv | 367 | 408 | 323 |
+| Decode gesamt | 195 tok/s | 197 tok/s | 203 tok/s |
+| Argmax gleich transformers fp16 | 498/501 | 503/523 (96 %) | 193/199 |
+| rel. Abstand Logits (Median) | 2,2 % | 16–20 % | 20 % |
+
+Kaum schneller, aber deutlich ungenauer: Die GEMVs je Experte (int8 4–8 MB, int4 2–4 MB) laufen in eine Untergrenze
+von ~8–13 µs je Kernel (Expertenindex lesen, x laden, Gewichte laden, Reduktion, Start), nicht in die Bandbreite.
+Halbe Bytes sparen daher nur ~0,2 ms je Token. int4 bleibt als Option im Code, Standard ist int8. Der nächste Hebel
+wäre die Zahl der hintereinander laufenden Kernel (14 je Schicht, ~8 µs im Mittel), nicht die Gewichtsbreite.
+
+**Kernel zusammengefasst (12.12.2026, `fusion=True`, Standard für fp16/int8):** 7 statt 14 Kernel je Schicht.
+RMSNorm rechnet jeder qkv-Block selbst; CCA-Faltung + Residualpfade + QK-Norm + RoPE in einem Kernel (Block = ein
+Kopf, 16 Wavefronts zu je 8 Kanälen, Gewichte vorab geladen); Attention führt ihre Abschnitte selbst zusammen (der
+zuletzt fertige Block je Kopf, atomarer Zähler); Router in einem Kernel mit 64 Blöcken und drei Barrieren über das
+ganze Gitter (RMSNorm, down, fc1, fc2, Auswahl). o_proj und die Experten bleiben getrennt.
+
+| µs je Token (int8, Kontext ~250) | 14 Kernel | 7 Kernel |
+|---|---|---|
+| Norm + qkv | 142 + 367 | 379 |
+| CCA + QK-Norm/RoPE | 341 + 157 | 355 (erst 675, ohne vorgezogene Ladevorgänge) |
+| Attention + Zusammenführung | 411 + 150 | 600 |
+| Router (Norm, down, fc1, fc2, Auswahl) | 142 + 212 + 237 + 157 + 292 | 780 |
+| Decode int8 / mit Sampling | 195 / 175 tok/s | **221 / 197 tok/s** |
+| Decode fp16 | 148 tok/s | **160 tok/s** |
+
+Argmax gleich transformers fp16: int8 497/501, fp16 549/549. Langer Kontext (1500 Prompt-Token, bis 25
+Attention-Abschnitte, fp16): gefust gegen ungefust gleiche Token 65/65, Logits Median 0,27 % (Rundung).
+Mehrere Zeilen je Wavefront bei den int8-Experten (Ladevorgänge vorgezogen) waren langsamer (gate_up 707 statt 663,
+down 648 statt 449 µs je Token): weniger Wavefronts gleichzeitig. Die Untergrenze liegt jetzt bei den Ketten
+innerhalb der Kernel (Index lesen, x laden, Gewichte laden, Reduktion) und ~3,5 µs je Start.
+
 GSM8K-200 (gierig, `scripts\zaya_bench.py`, Ergebnisse `output\zaya_bench_*.jsonl`):
 
 | Lauf | richtig | an der Grenze | Decode |

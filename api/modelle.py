@@ -146,7 +146,7 @@ MODELLE = {
     "zaya1.5-8b": {
         "name": "ZAYA1.5 8B", "aufgabe": "text", "quellen": ["zaya1.5-8b-diffusion"],
         "beschreibung": "Mixture-of-experts reasoning model by Zyphra (8.8B parameters, 1.3B active per token), "
-                        "on our own gfx906 decode path: about 190 tokens/s with int8 weights (speed), 145 in fp16 "
+                        "on our own gfx906 decode path: about 220 tokens/s with int8 weights (speed), 160 in fp16 "
                         "(quality). Optional thinking. Chat through /v1/chat/completions. Apache 2.0.",
         "schritte": 0, "guidance": 1.0, "loras": False, "referenzen": False, "anbieter": "zyphra",
     },

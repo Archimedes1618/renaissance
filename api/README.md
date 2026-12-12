@@ -420,8 +420,8 @@ API work unchanged (base URL `http://<host>:8888/v1`, API key = `api_key` from `
 instead of transformers, which manages only about 4 tokens/s on a MI60. The checkpoint's speculative "diffusion"
 mode needs Zyphra's vLLM and is not used; the answers are those of the autoregressive mode.
 
-- **Fields:** `stage` `speed` (int8 weights, default, about 190 tok/s on short contexts) or `quality` (fp16, about
-  145 tok/s); `thinking: true` (also `enable_thinking`, `chat_template_kwargs.enable_thinking`, or a
+- **Fields:** `stage` `speed` (int8 weights, default, about 220 tok/s on short contexts) or `quality` (fp16, about
+  160 tok/s); `thinking: true` (also `enable_thinking`, `chat_template_kwargs.enable_thinking`, or a
   `reasoning_effort` other than `none`) lets it reason first. Defaults as Zyphra recommends: `temperature` 0.6,
   `top_p` 0.95 (`temperature` 0 = greedy); `max_tokens` 4096, at most 32768.
 - **Thinking** streams as `delta.reasoning_content` (field name as in DeepSeek and vLLM) and comes back in

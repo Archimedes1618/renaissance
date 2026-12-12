@@ -27,7 +27,7 @@ Always start it as a normal user, never as administrator.
     shows the next block while FLUNG denoises it, step by step. Stage Quality (64 steps) or Speed (32 steps). The
     first answer after a server start loads the model (about 45 s).
   - **ZAYA1.5 8B**, Zyphra's mixture-of-experts reasoning model, on our own decode path: answers stream token by
-    token. Stage Speed (int8 weights, about 190 tokens/s) or Quality (fp16, about 145 tokens/s). "Think first" lets
+    token. Stage Speed (int8 weights, about 220 tokens/s) or Quality (fp16, about 160 tokens/s). "Think first" lets
     it reason before it answers; the reasoning shows live above the input and stays with the answer ("Show thinking
     in the chat" shows it in full). Follow-up questions only compute the new part of the conversation. The first
     answer loads the model (about 60 s from a SATA disk).

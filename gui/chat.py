@@ -29,8 +29,8 @@ MODELLE = {
     "zaya1.5-8b": {
         "name": "ZAYA", "titel": "ZAYA1.5 8B",
         "info": "Zyphra's mixture-of-experts reasoning model · Apache 2.0",
-        "stufen": [("Speed – int8 weights (about 190 tokens/s)", "speed"),
-                   ("Quality – fp16 weights (about 145 tokens/s)", "quality")],
+        "stufen": [("Speed – int8 weights (about 220 tokens/s)", "speed"),
+                   ("Quality – fp16 weights (about 160 tokens/s)", "quality")],
         "max_tokens": 4096, "denoising": False, "denken": True, "ladezeit": 60,
         "leer": "*ZAYA writes token by token on our own gfx906 decode path. With \"Think first\" it reasons before "
                 "it answers (often several thousand tokens on harder questions). The first answer loads the model "

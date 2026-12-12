@@ -1,8 +1,8 @@
 r"""ZAYA1.5-8B (Zyphra/ZAYA1.5-8B-Diffusion, Apache 2.0) als Chat auf gfx906: Laden und Antworten, 12.12.2026.
 
 Laedt das Modell ueber transformers (eingebautes zaya, fp16, QK-Norm in fp32) und antwortet mit dem eigenen
-Decode-Pfad scripts\zaya_schnell.py (MESSWERTE 4.15): Stufe "speed" mit int8-Gewichten (~195 tok/s bei kurzem
-Kontext), "quality" in fp16 (~148 tok/s). Der selbstspekulative Diffusions-Modus des Checkpoints wird nicht benutzt
+Decode-Pfad scripts\zaya_schnell.py (MESSWERTE 4.15): Stufe "speed" mit int8-Gewichten (~220 tok/s bei kurzem
+Kontext), "quality" in fp16 (~160 tok/s). Der selbstspekulative Diffusions-Modus des Checkpoints wird nicht benutzt
 (nur in Zyphras vLLM), die Antworten sind die des autoregressiven Modus.
 
 Zwischen Anfragen bleibt der K/V-Cache liegen: Beginnt die neue Unterhaltung mit der zuletzt gerechneten Folge

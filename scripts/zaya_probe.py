@@ -390,8 +390,10 @@ def teil_schnell(modell, tok, n_gen=200):
 
     t0 = time.time()
     d = zaya_schnell.ZayaSchnell(modell, max_len=int(os.environ.get("FT_ZAYA_MAXLEN", "8192")),
-                                  int8=os.environ.get("FT_ZAYA_INT8") == "1")
-    log(f"\nzaya_schnell (int8={d.int8}) aufgebaut in {time.time() - t0:.1f} s, {torch.cuda.memory_allocated() / 2**30:.2f} GiB belegt")
+                                  int8=os.environ.get("FT_ZAYA_INT8") == "1",
+                                  quant=os.environ.get("FT_ZAYA_QUANT") or None, kopf=os.environ.get("FT_ZAYA_KOPF") or None,
+                                  fusion=None if os.environ.get("FT_ZAYA_FUSION") is None else os.environ["FT_ZAYA_FUSION"] == "1")
+    log(f"\nzaya_schnell (quant={d.quant}, kopf={d.kopf}, fusion={d.fusion}) aufgebaut in {time.time() - t0:.1f} s, {torch.cuda.memory_allocated() / 2**30:.2f} GiB belegt")
     eos = {1, 106}
     for frage in FRAGEN:
         ids = prompt_ids(tok, frage, False)[0].tolist()
@@ -462,6 +464,36 @@ def teil_schnell(modell, tok, n_gen=200):
         log(f"  {k:<14} {v:8.1f} us  {v / summe * 100:5.1f} %")
 
 
+@torch.no_grad()
+def teil_lang(modell, tok, n_prompt=1500, n_gen=64):
+    """Gefuster gegen ungefusten Pfad (fp16) bei langem Kontext: gleicher Prompt (~n_prompt Token), dann n_gen
+    gierige Schritte; vergleicht Logits je Schritt (prueft die Zusammenfuehrung der Attention-Abschnitte)."""
+    import zaya_schnell
+
+    text = " ".join(FRAGEN * 200)
+    ids = tok(text)["input_ids"][:n_prompt]
+    erg = {}
+    for fusion in (False, True):
+        d = zaya_schnell.ZayaSchnell(modell, max_len=4096, quant="fp16", fusion=fusion)
+        d.reset()
+        lg = d.prefill(ids).clone()
+        aus, t = [lg], int(lg.argmax())
+        toks = [t]
+        for _ in range(n_gen):
+            lg = d.schritt(t).clone()
+            aus.append(lg)
+            t = int(lg.argmax())
+            toks.append(t)
+        erg[fusion] = (aus, toks)
+        del d
+        torch.cuda.empty_cache()
+    a, b = erg[False], erg[True]
+    rel = [float((x - y).norm() / y.norm()) for x, y in zip(a[0], b[0])]
+    log(f"\nlang ({len(ids)} Prompt-Token, {n_gen} Schritte, bis {(len(ids) + n_gen) // 64 + 1} Abschnitte): "
+        f"rel. Abstand gefust/ungefust Median {sorted(rel)[len(rel) // 2]:.2e}, max {max(rel):.2e}; "
+        f"gleiche Token {sum(x == y for x, y in zip(a[1], b[1]))}/{len(a[1])}")
+
+
 def teil_bytes(modell):
     c = modell.config
     h, L, E, I = c.hidden_size, c.num_hidden_layers, c.num_experts, c.moe_intermediate_size
@@ -500,6 +532,8 @@ def main():
         teil_geruest(modell)
     if "schnell" in teile:
         teil_schnell(modell, tok)
+    if "lang" in teile:
+        teil_lang(modell, tok)
     if "cpu" in teile:  # nur mit FT_ZAYA_CPU=1: Top-Token und kurze Antwort als bf16-Referenz
         with torch.no_grad():
             ids = prompt_ids(tok, FRAGEN[0], False).cpu()
