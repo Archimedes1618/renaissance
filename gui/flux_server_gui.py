@@ -23,7 +23,7 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sensoren  # noqa: E402
 import erstellen  # noqa: E402  (Create and Models tabs)
-import chat  # noqa: E402  (Chat tab, FLUNG 8B)
+import chat  # noqa: E402  (Chat tab, FLUNG 8B and ZAYA1.5 8B)
 
 FLUX = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repository root
 API_DIR = os.path.join(FLUX, "api")

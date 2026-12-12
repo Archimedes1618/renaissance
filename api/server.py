@@ -1038,7 +1038,7 @@ async def i_progress(req: Request):
 
 @app.post("/internal/partial")
 async def i_partial(req: Request):
-    """Streaming text of a chat answer (one finished 128-token block of FLUNG)."""
+    """Streaming text of a chat answer (one finished 128-token block of FLUNG; new text and thinking of ZAYA)."""
     d = await req.json()
     t = Z.tasks.get(d["task_id"])
     WORKER.get(d["wid"], {})["last_seen"] = time.time()
@@ -1052,7 +1052,10 @@ async def i_partial(req: Request):
     else:
         t["progress"] = {"step": d.get("tokens") or 0, "total": t["params"].get("max_tokens", 0), "phase": "text"}
         if c:
-            c["queue"].put_nowait({"typ": "text", "text": d.get("text", "")})
+            if d.get("reasoning"):
+                c["queue"].put_nowait({"typ": "reasoning", "text": d["reasoning"]})
+            if d.get("text") or not d.get("reasoning"):
+                c["queue"].put_nowait({"typ": "text", "text": d.get("text", "")})
     return {"cancel": t.get("cancel_requested", False) or t["status"] == "cancelled"}
 
 
@@ -1550,8 +1553,13 @@ async def job_entfernen(job_id: str):
 
 # --------------------------------------------------------------------------------------------- Chat (OpenAI-kompatibel)
 CHAT = {}  # task id -> {"queue": asyncio.Queue}; events: text, fertig, fehler
-TEXT_ALIAS = {"flung": "flung-8b", "flung-8b": "flung-8b", "black-forest-labs/flung-8b": "flung-8b"}
-TEXT_STUFEN = {"quality": 64, "hd": 64, "speed": 32, "fast": 32}
+TEXT_ALIAS = {"flung": "flung-8b", "flung-8b": "flung-8b", "black-forest-labs/flung-8b": "flung-8b",
+              "zaya": "zaya1.5-8b", "zaya1.5": "zaya1.5-8b", "zaya1.5-8b": "zaya1.5-8b",
+              "zaya1.5-8b-diffusion": "zaya1.5-8b", "zyphra/zaya1.5-8b-diffusion": "zaya1.5-8b"}
+TEXT_STUFEN = {"quality": 64, "hd": 64, "speed": 32, "fast": 32}  # FLUNG: steps per 128-token block
+# ZAYA: stage = weights of the decode path (speed = int8, quality = fp16); sampling as Zyphra recommends
+ZAYA_STUFEN = {"quality": "quality", "hd": "quality", "fp16": "quality", "speed": "speed", "fast": "speed",
+               "superspeed": "speed", "int8": "speed"}
 
 
 def _chat_ende(t, ereignis):
@@ -1589,7 +1597,7 @@ def _openai_fehler(status, text, art="invalid_request_error"):
 
 @app.get("/v1/models")
 async def v1_modelle():
-    daten = [{"id": mid, "object": "model", "created": 0, "owned_by": "black-forest-labs",
+    daten = [{"id": mid, "object": "model", "created": 0, "owned_by": m.get("anbieter", "renaissance"),
               "ready": modelle.bereit(mid, CFG)}
              for mid, m in modelle.MODELLE.items() if m["aufgabe"] == "text"]
     return {"object": "list", "data": daten}
@@ -1597,19 +1605,27 @@ async def v1_modelle():
 
 @app.post("/v1/chat/completions")
 async def v1_chat(req: Request):
-    """OpenAI-compatible chat (FLUNG 8B). Extra fields: "steps" (64 default, 32 faster) or "stage"
-    ("quality" = 64, "speed" = 32); "preview": true adds chunks with "renaissance_preview" (the block being denoised,
-    about 6 per second) to the stream. Streaming sends one content chunk per finished 128-token block."""
+    """OpenAI-compatible chat (FLUNG 8B, ZAYA1.5 8B).
+    FLUNG: extra fields "steps" (64 default, 32 faster) or "stage" ("quality" = 64, "speed" = 32); "preview": true adds
+    chunks with "renaissance_preview" (the block being denoised, about 6 per second) to the stream. Streaming sends
+    one content chunk per finished 128-token block.
+    ZAYA: "stage" "speed" (int8 weights, default) or "quality" (fp16); "thinking": true (also "enable_thinking",
+    "chat_template_kwargs": {"enable_thinking": true} or a "reasoning_effort" other than "none") lets the model think
+    first; the thinking streams as "reasoning_content" and comes back in message.reasoning_content. Defaults
+    temperature 0.6, top_p 0.95, max_tokens 4096; streaming about ten chunks per second."""
     try:
         body = await req.json()
     except ValueError:
         return _openai_fehler(400, "JSON body expected")
     mid = TEXT_ALIAS.get(str(body.get("model") or "flung-8b").strip().lower())
     if mid is None:
-        return _openai_fehler(404, f"model {body.get('model')!r} not found; available: flung-8b", "not_found_error")
+        verfuegbar = ", ".join(m for m, k in modelle.MODELLE.items() if k["aufgabe"] == "text")
+        return _openai_fehler(404, f"model {body.get('model')!r} not found; available: {verfuegbar}",
+                              "not_found_error")
     if not modelle.bereit(mid, CFG):
-        return _openai_fehler(409, "FLUNG 8B is not downloaded yet. Download it in the GUI (Models tab) or with "
-                                   "POST /api/catalog/flung-8b/download.")
+        return _openai_fehler(409, f"{modelle.MODELLE[mid]['name']} is not downloaded yet. Download it in the GUI "
+                                   f"(Models tab) or with POST /api/catalog/{mid}/download.")
+    ist_zaya = mid == "zaya1.5-8b"
     try:
         nachrichten = []
         for m in body.get("messages") or []:
@@ -1635,10 +1651,20 @@ async def v1_chat(req: Request):
 
     try:
         stufe = str(body.get("stage") or "").strip().lower()
-        schritte = zahl("steps", int, TEXT_STUFEN.get(stufe, 64), 2, 128)
-        max_tokens = zahl("max_completion_tokens", int, None, 1, 16384) or zahl("max_tokens", int, 2048, 1, 16384)
-        temperatur = zahl("temperature", float, 0.3, 0.0, 2.0) or 0.05  # 0 (greedy in OpenAI) -> very low
-        top_p = zahl("top_p", float, 0.9, 0.01, 1.0)
+        if ist_zaya:
+            schritte, zstufe = 0, ZAYA_STUFEN.get(stufe, "speed")
+            max_tokens = zahl("max_completion_tokens", int, None, 1, 32768) or zahl("max_tokens", int, 4096, 1, 32768)
+            temperatur = zahl("temperature", float, 0.6, 0.0, 2.0)  # 0 = greedy
+            top_p = zahl("top_p", float, 0.95, 0.01, 1.0)
+            kw = body.get("chat_template_kwargs") or {}
+            aufwand = str(body.get("reasoning_effort") or "").strip().lower()
+            denken = bool(body.get("thinking") or body.get("enable_thinking") or kw.get("enable_thinking")
+                          or (aufwand and aufwand != "none"))
+        else:
+            schritte, zstufe, denken = zahl("steps", int, TEXT_STUFEN.get(stufe, 64), 2, 128), None, False
+            max_tokens = zahl("max_completion_tokens", int, None, 1, 16384) or zahl("max_tokens", int, 2048, 1, 16384)
+            temperatur = zahl("temperature", float, 0.3, 0.0, 2.0) or 0.05  # 0 (greedy in OpenAI) -> very low
+            top_p = zahl("top_p", float, 0.9, 0.01, 1.0)
         seed = zahl("seed", int, None, 0, 2**31 - 1)
     except (TypeError, ValueError) as e:
         return _openai_fehler(400, str(e))
@@ -1646,8 +1672,9 @@ async def v1_chat(req: Request):
     tid = uuid.uuid4().hex
     t = {"task_id": tid, "job_id": "chat", "key": tid, "lora_resolved": [], "ref_paths": [], "audio_path": None,
          "params": {"model": mid, "kind": "text", "messages": nachrichten, "steps": schritte, "max_tokens": max_tokens,
-                    "temperature": temperatur, "top_p": top_p, "seed": seed, "vorschau": bool(body.get("preview")) and stream,
-                    "prompt": nachrichten[-1]["content"][:120]},
+                    "temperature": temperatur, "top_p": top_p, "seed": seed,
+                    "vorschau": bool(body.get("preview")) and stream and not ist_zaya, "stage": zstufe,
+                    "thinking": denken, "prompt": nachrichten[-1]["content"][:120]},
          "status": "queued", "worker": None, "progress": None, "image_id": None, "error": None, "attempts": 0,
          "created": time.time(), "started": None, "finished": None}
     async with SPERRE:
@@ -1676,9 +1703,12 @@ async def v1_chat(req: Request):
         return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
     def renaissance(meta, mit_text=False):
-        r = {k: meta.get(k) for k in ("steps", "seed", "tok_s", "nfe_per_block", "seconds") if k in meta}
+        r = {k: meta.get(k) for k in ("steps", "seed", "tok_s", "nfe_per_block", "seconds", "stage", "thinking",
+                                      "prefill_s", "cached_tokens", "reasoning_tokens") if k in meta}
         if mit_text:
             r["text"] = meta.get("text", "")  # complete answer, for clients that want to check the streamed text
+            if meta.get("reasoning"):
+                r["reasoning"] = meta["reasoning"]
         return r
 
     if stream:
@@ -1702,6 +1732,8 @@ async def v1_chat(req: Request):
                         continue
                     if ev["typ"] == "text":
                         yield stueck({"content": ev["text"]})
+                    elif ev["typ"] == "reasoning":  # ZAYA thinking (field name as in DeepSeek/vLLM)
+                        yield stueck({"reasoning_content": ev["text"]})
                     elif ev["typ"] == "vorschau":  # Renaissance extension ("preview": true): block being denoised
                         yield stueck({}, renaissance_preview={"text": ev["text"], "step": ev.get("step"),
                                                               "total": ev.get("total")})
@@ -1731,12 +1763,15 @@ async def v1_chat(req: Request):
     try:
         while True:
             ev = await q.get()
-            if ev["typ"] == "vorschau":
+            if ev["typ"] in ("vorschau", "text", "reasoning"):
                 continue
             if ev["typ"] == "fertig":
                 m = ev["meta"]
+                nachricht = {"role": "assistant", "content": m.get("text", "")}
+                if m.get("reasoning"):
+                    nachricht["reasoning_content"] = m["reasoning"]
                 return {"id": cid, "object": "chat.completion", "created": erstellt, "model": mid,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": m.get("text", "")},
+                        "choices": [{"index": 0, "message": nachricht,
                                      "finish_reason": m.get("finish_reason", "stop")}],
                         "usage": nutzung(m), "renaissance": renaissance(m)}
             if ev["typ"] == "fehler":

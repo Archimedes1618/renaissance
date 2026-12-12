@@ -649,7 +649,7 @@ def main():
 
 
 PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "ideogram-4.6-dev", "wan22-ti2v-5b", "longcat-avatar-1.6",
-                    "flung-8b")
+                    "flung-8b", "zaya1.5-8b")
 PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
 
 
@@ -813,6 +813,8 @@ def _pipeline_lauf(auftrag, srv, partner):
             elif ev.get("event") in ("partial", "vorschau"):  # chat: finished block / denoising preview
                 if ev["event"] == "partial":
                     daten = {"text": ev.get("text", ""), "tokens": ev.get("tokens")}
+                    if ev.get("reasoning"):  # ZAYA with thinking: new reasoning text
+                        daten["reasoning"] = ev["reasoning"]
                 else:
                     daten = {"vorschau": ev.get("text", ""), "step": ev.get("step"), "total": ev.get("total")}
                 antw = srv.post("partial", {"task_id": tid, **daten}, timeout=10) or {}

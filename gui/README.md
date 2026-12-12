@@ -21,10 +21,16 @@ Always start it as a normal user, never as administrator.
   - **Running a job:** it goes to the server as a job. Progress shows the phase (prompt, model, denoising, decoding,
     video sections) and the elapsed time. Images appear in the tab, and videos play there with sound.
   - **Cancel** ends the running job.
-- **Chat:** FLUNG 8B, Black Forest Labs' language flow model, through the server's OpenAI-compatible endpoint.
-  Answers stream in blocks of 128 tokens. "Show denoising" shows the next block while FLUNG denoises it, step by
-  step. Stage Quality (64 steps) or Speed (32 steps), a token limit, an optional system prompt, Stop and New chat.
-  The first answer after a server start loads the model (about 45 s).
+- **Chat:** the chat models through the server's OpenAI-compatible endpoint, chosen at the top of the tab; the
+  conversation stays when you switch. A token limit, an optional system prompt, Stop and New chat.
+  - **FLUNG 8B**, Black Forest Labs' language flow model: answers stream in blocks of 128 tokens. "Show denoising"
+    shows the next block while FLUNG denoises it, step by step. Stage Quality (64 steps) or Speed (32 steps). The
+    first answer after a server start loads the model (about 45 s).
+  - **ZAYA1.5 8B**, Zyphra's mixture-of-experts reasoning model, on our own decode path: answers stream token by
+    token. Stage Speed (int8 weights, about 190 tokens/s) or Quality (fp16, about 145 tokens/s). "Think first" lets
+    it reason before it answers; the reasoning shows live above the input and stays with the answer ("Show thinking
+    in the chat" shows it in full). Follow-up questions only compute the new part of the conversation. The first
+    answer loads the model (about 60 s from a SATA disk).
 - **Jobs:** all jobs with cancel, resume and remove. Jobs survive a server restart.
 - **LoRAs:** all LoRA ids from the configured folders, with search and "Copy id".
 - **Models:** the state of every model.

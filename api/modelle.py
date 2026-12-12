@@ -80,6 +80,14 @@ QUELLEN = {
         "pflicht": ["model.safetensors", "modeling_flung.py", "generation_flung.py", "configuration_flung.py",
                     "tokenizer.json"],
     },
+    "zaya1.5-8b-diffusion": {
+        "repo": "Zyphra/ZAYA1.5-8B-Diffusion", "gated": False, "lizenz": "Apache-2.0",
+        # the diffusion draft heads (draft-heads.safetensors, 1.3 GB) are only used by Zyphra's vLLM: not needed
+        "dateien": ["model-*.safetensors", "model.safetensors.index.json", "config.json", "generation_config.json",
+                    "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "README.md"],
+        "pflicht": ["model.safetensors.index.json", "model-00001-of-00041.safetensors",
+                    "model-00041-of-00041.safetensors", "config.json", "tokenizer.json", "chat_template.jinja"],
+    },
     "longcat-video-base": {
         "repo": "meituan-longcat/LongCat-Video", "gated": False, "lizenz": "MIT",
         "dateien": ["text_encoder/*", "tokenizer/*", "vae/*"],
@@ -133,7 +141,14 @@ MODELLE = {
         "name": "FLUNG 8B", "aufgabe": "text", "quellen": ["flung-8b"],
         "beschreibung": "Language flow model by Black Forest Labs: writes 128 tokens at a time by denoising. Chat "
                         "through the OpenAI-compatible endpoint /v1/chat/completions. Non-commercial licence.",
-        "schritte": 64, "guidance": 1.0, "loras": False, "referenzen": False,
+        "schritte": 64, "guidance": 1.0, "loras": False, "referenzen": False, "anbieter": "black-forest-labs",
+    },
+    "zaya1.5-8b": {
+        "name": "ZAYA1.5 8B", "aufgabe": "text", "quellen": ["zaya1.5-8b-diffusion"],
+        "beschreibung": "Mixture-of-experts reasoning model by Zyphra (8.8B parameters, 1.3B active per token), "
+                        "on our own gfx906 decode path: about 190 tokens/s with int8 weights (speed), 145 in fp16 "
+                        "(quality). Optional thinking. Chat through /v1/chat/completions. Apache 2.0.",
+        "schritte": 0, "guidance": 1.0, "loras": False, "referenzen": False, "anbieter": "zyphra",
     },
 }
 
@@ -199,7 +214,7 @@ def katalog(cfg=None):
 
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
-               "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1}
+               "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7}
 
 
 def pfade(mid, cfg=None):

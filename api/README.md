@@ -388,7 +388,7 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 - **Command line, without the server:**
   `venv-zluda\Scripts\python.exe api\modelle.py status` and `... download <model>`.
 
-### Chat: FLUNG 8B, OpenAI-compatible (since 09.12.2026)
+### Chat: FLUNG 8B and ZAYA1.5 8B, OpenAI-compatible (since 09.12.2026, ZAYA since 12.12.2026)
 
 FLUNG 8B by Black Forest Labs is a language flow model: it writes 128 tokens at a time by denoising instead of one
 token at a time. It runs through an OpenAI-compatible endpoint, so chat front ends and scripts that speak the OpenAI
@@ -415,9 +415,31 @@ API work unchanged (base URL `http://<host>:8888/v1`, API key = `api_key` from `
   (about 25-30 tok/s) than short factual answers.
 - FLUNG 8B is licensed CC BY-NC 4.0 (non-commercial). Download it in the GUI (Models tab, "Chat").
 
+**ZAYA1.5 8B** (`"model": "zaya1.5-8b"`, also `zaya`) is Zyphra's mixture-of-experts reasoning model (8.8B parameters,
+1.3B active per token, Apache 2.0). It runs on our own decode path (`scripts\zaya.py`, `scripts\zaya_schnell.py`)
+instead of transformers, which manages only about 4 tokens/s on a MI60. The checkpoint's speculative "diffusion"
+mode needs Zyphra's vLLM and is not used; the answers are those of the autoregressive mode.
+
+- **Fields:** `stage` `speed` (int8 weights, default, about 190 tok/s on short contexts) or `quality` (fp16, about
+  145 tok/s); `thinking: true` (also `enable_thinking`, `chat_template_kwargs.enable_thinking`, or a
+  `reasoning_effort` other than `none`) lets it reason first. Defaults as Zyphra recommends: `temperature` 0.6,
+  `top_p` 0.95 (`temperature` 0 = greedy); `max_tokens` 4096, at most 32768.
+- **Thinking** streams as `delta.reasoning_content` (field name as in DeepSeek and vLLM) and comes back in
+  `message.reasoning_content`; `content` holds only the answer. Thinking often takes several thousand tokens.
+- **Streaming** sends about ten chunks per second. `renaissance` carries stage, seed, tok/s, prefill time,
+  `reasoning_tokens` and `cached_tokens`.
+- **Cache:** the K/V cache of the last conversation stays on the card. If a request continues it (a follow-up
+  question), only the new part is computed; the prompt otherwise runs token by token (about 4-5 ms per token).
+- **Running:** loads into a pipeline process like FLUNG (about 60 s from a SATA disk; 26 GB on the card with int8
+  weights, 18 GB in fp16). Context up to 32768 tokens; at long contexts decoding slows to about 110-125 tok/s.
+- **Quality** (GSM8K-200, int8, thinking, sampling): 91.5 % with up to 16000 tokens per answer (MESSWERTE 4.15).
+- The decode path ignores the 1.3 GB draft heads; the catalogue downloads only the model itself (17.7 GB).
+
 ```powershell
 $key = (Get-Content api\config.json -Raw | ConvertFrom-Json).api_key
 $body = '{"model":"flung-8b","messages":[{"role":"user","content":"What is 17 * 23?"}]}'
+Invoke-RestMethod http://127.0.0.1:8888/v1/chat/completions -Method Post -Headers @{Authorization="Bearer $key"} -ContentType application/json -Body $body
+$body = '{"model":"zaya1.5-8b","thinking":true,"messages":[{"role":"user","content":"What is 17 * 23?"}]}'
 Invoke-RestMethod http://127.0.0.1:8888/v1/chat/completions -Method Post -Headers @{Authorization="Bearer $key"} -ContentType application/json -Body $body
 ```
 

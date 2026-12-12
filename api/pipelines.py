@@ -1,5 +1,5 @@
 r"""Pipelines for the models beyond FLUX.2 klein 4B (08.12.2026): FLUX.2 klein 9B, FLUX 3 Image Klein, Wan 2.2
-TI2V 5B and LongCat-Video-Avatar 1.6.
+TI2V 5B and LongCat-Video-Avatar 1.6, and the chat models FLUNG 8B and ZAYA1.5 8B.
 
 The API worker (api\worker.py) runs these jobs in a separate process on its own card, in service mode:
     python pipelines.py --dienst          one JSON job per line on stdin, "ende" to stop
@@ -819,9 +819,38 @@ def flung_text(t):
     return {**t.get("meta", {}), **r, "kind": "text"}
 
 
+def zaya_text(t):
+    """Chat mit ZAYA1.5 8B (scripts\\zaya.py, eigener Decode-Pfad). Das Modell bleibt im Prozess geladen, der K/V-Cache
+    der letzten Unterhaltung auch (Folgefragen rechnen nur den neuen Teil vor). Ereignisse "partial" mit neuem
+    Antworttext und neuem Nachdenken (reasoning) etwa zehnmal je Sekunde; Abbruch zwischen zwei Token."""
+    import zaya
+
+    z = ZUSTAND.get("zaya1.5-8b")
+    if z is None:
+        fortschritt(0, 1, "load")
+        z = ZUSTAND["zaya1.5-8b"] = zaya.Zaya(karte(2.0), modelle.pfade("zaya1.5-8b")["zaya1.5-8b-diffusion"])
+    tid = t.get("task_id")
+
+    def bei_text(neu, neu_denken, n_tokens):
+        melde(event="partial", text=neu, reasoning=neu_denken, tokens=n_tokens)
+
+    fortschritt(0, 1, "text")
+    temperatur = t.get("temperature")
+    try:
+        r = z.antworte(t["messages"], max_tokens=int(t.get("max_tokens") or 4096), seed=t.get("seed"),
+                       temperature=0.6 if temperatur is None else float(temperatur),
+                       top_p=float(t.get("top_p") or 0.95), denken=bool(t.get("thinking")),
+                       stufe=t.get("stage") or "speed", bei_text=bei_text, abbrechen=lambda: tid in ABBRUCH)
+    except zaya.Abbruch:
+        raise RuntimeError("cancelled") from None
+    finally:
+        ABBRUCH.discard(tid)
+    return {**t.get("meta", {}), **r, "kind": "text"}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
-             "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text}
+             "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
