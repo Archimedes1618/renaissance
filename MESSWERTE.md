@@ -965,6 +965,7 @@ GSM8K-200 (gierig, `scripts\zaya_bench.py`, Ergebnisse `output\zaya_bench_*.json
 | int8, ohne Denken, 1536 Token (nur 107 Aufgaben, abgebrochen) | 81/107 (fp16 auf denselben: 84) | 33 (fp16: 24) | 179 tok/s |
 | **int8, mit Denken, 4096 Token** | **168/200 = 84 %** | 34 (davon 4 richtig) | 173 tok/s, Mittel 1589 Token |
 | **int8, mit Denken, 4096 Token, Sampling T 0,6 / top_p 0,95** | **170/200 = 85 %** | 28 (davon 3 richtig) | 162 tok/s, Mittel 1597 Token |
+| **dto., die 28 abgeschnittenen mit 16000 Token nachgerechnet** | **183/200 = 91,5 %** | 7 | Nachlauf 123 tok/s |
 
 Mit Denken sind 164 der 166 fertigen Antworten richtig (98,8 %); die Fehler kommen fast nur von Antworten, die die
 Grenze erreichen. Diese prüfen endlos nach („But we must check …“), meist bei mehrdeutig formulierten Aufgaben.
@@ -972,6 +973,10 @@ Sampling (`ZayaSchnell.ziehen`: Temperatur, top_p über die 256 wahrscheinlichst
 Softmax, Gumbel-Max, Seed je Aufgabe) ändert daran wenig: 85 % statt 84 %, 28 statt 34 an der Grenze, 167/172 der
 fertigen richtig; 9 Aufgaben nur mit Sampling richtig, 7 nur gierig. Kosten 0,6 ms je Token (davon `torch.topk` über
 262k Token 0,32 ms): 175 statt 195 tok/s bei kurzem Kontext.
+Nachlauf mit 16000 Token (`FT_ZAYA_NACHLAUF`, gleicher Seed, also gleicher Anfang): von den 28 Aufgaben werden 21
+fertig (4221–15552 Token, Median ~7500), 15 davon richtig; 7 erreichen auch 16000 (z. B. gsm7, weil das Modell
+„How load does it take“ als Tippfehler hin und her deutet). Keine vorher richtige Aufgabe wird falsch. Bei so
+langem Kontext sinkt der Decode auf ~110–125 tok/s (Attention wächst mit, ~0,65 GB K/V je Token bei 16k).
 fp16 mit Denken ist nicht gemessen; int8 gegen fp16 ohne Denken liegt im Rauschen (3 Aufgaben Unterschied auf 107,
 aber int8 erreicht öfter die Grenze). Auch ohne Denken argumentiert das Modell ausführlich (Mittel 384 Token bei 512).
 

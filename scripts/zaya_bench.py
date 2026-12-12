@@ -27,6 +27,14 @@ DENKEN = os.environ.get("FT_ZAYA_DENKEN") == "1"  # Chat-Vorlage mit enable_thin
 TEMP = float(os.environ.get("FT_ZAYA_TEMP", "0"))  # 0 = gierig; Zyphra empfiehlt 0,6 mit top_p 0,95
 TOP_P = float(os.environ.get("FT_ZAYA_TOPP", "0.95"))
 ZUSATZ = ("_denken" if DENKEN else "") + (f"_t{TEMP:g}" if TEMP > 0 else "")
+# Nachlauf: nur die Aufgaben einer frueheren Ergebnisdatei, die dort die Grenze erreicht haben, mit neuer Grenze
+NACHLAUF = os.environ.get("FT_ZAYA_NACHLAUF", "")
+if NACHLAUF:
+    _alt = [json.loads(z) for z in open(NACHLAUF, encoding="utf-8")]
+    NUR = {z["id"] for z in _alt if z["tokens"] >= max(z2["tokens"] for z2 in _alt)}
+    ZUSATZ += f"_lang{MAX_NEU}"
+else:
+    NUR = None
 EOS = {1, 106}
 
 
@@ -40,7 +48,7 @@ def lauf(d, tok, modus, gsm):
     with open(ziel, "a", encoding="utf-8") as f:
         for i, r in enumerate(gsm):
             aid = f"gsm{i}"
-            if aid in fertig:
+            if aid in fertig or (NUR is not None and aid not in NUR):
                 continue
             ids = zp.prompt_ids(tok, r["question"] + GSM_ANHANG, DENKEN)[0].tolist()
             d.reset()
@@ -63,7 +71,7 @@ def lauf(d, tok, modus, gsm):
                      "richtig": pred is not None and abs(pred - gold) < 1e-6}
             f.write(json.dumps(zeile, ensure_ascii=False) + "\n")
             f.flush()
-            if i % 20 == 0:
+            if i % 20 == 0 or NUR is not None:
                 zp.log(f"{modus} {aid}: {len(toks)} Tok, richtig {zeile['richtig']}")
     zp.log(f"{modus}{ZUSATZ} fertig in {time.time() - t_start:.0f} s, Decode {n_tok / max(t_dec, 1e-9):.1f} tok/s")
 
