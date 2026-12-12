@@ -6,7 +6,7 @@ Image generation, video, talking avatars and LoRA training on GPUs that today's 
 The gfx906 cards (Instinct MI50/MI60, 32 GB HBM2) are cheap on the second-hand market and still have plenty of
 memory bandwidth, but current PyTorch and ROCm releases have dropped them. Renaissance runs CUDA PyTorch on them
 under Windows through [ZLUDA](https://github.com/lshqqytiger/ZLUDA). On top of that it adds its own gfx906 kernels:
-flash attention, int8 GEMMs over rocBLAS and fused layers. With these, the cards run models released in late 2026
+flash attention, int8 GEMMs and fused layers. With these, the cards run models released in late 2026
 two to three times faster than the project's own starting point, which already used a gfx906 flash kernel.
 
 > **Status:** a working research setup by one developer, tested on one machine (2× MI60, Windows 11). Server, GUI
@@ -46,6 +46,11 @@ blocks. The same projection gives 112 s for `superspeed`, 3 % above the 109 s me
 ² Ideogram: at 2048 px the baseline was not measured; `hd` takes 430 s there. `quality` runs like `hd`, because the
 fp16 and int8 weight sets do not fit on one card together.
 
+The table and charts predate the project's own int8 GEMM (12 Dec 2026), which takes a further 2–7 % off every
+`speed` and `superspeed` pass at bit-identical output. Measured so far: FLUX.2 klein base 4B + LoRA at 1024 px,
+`superspeed`, 50.6 s → 46.9 s with a pixel-identical image. The other rows have not been re-measured as whole runs
+([MESSWERTE.md](MESSWERTE.md), section 4.16).
+
 Reports with all numbers, settings and image comparisons (German):
 [presets and FLUX.2 4B](docs/zusammenfassung_presets.md) ·
 [FLUX.2 klein 9B](docs/klein9b_messung.md) ·
@@ -81,8 +86,11 @@ hair. The reports show side-by-side comparisons.
   gfx906 kernel of [La Ruota](https://github.com/2S-2Solution/la-ruota) (BSD-3). On one MI60 at video sequence
   lengths (27k tokens): 13.9 TF fp16 and 17.1 TF with int8 Q·Kᵀ, against 7.1 TF for the original kernel and
   4.7 TF for PyTorch's attention.
-- **W8A8 over rocBLAS**: per-token int8 activations and per-channel int8 weights, run through `rocblas_gemm_ex`
-  with packed int8x4. Reaches 34–38 TOPS on one MI60, against 9–10 TF for fp16 GEMMs.
+- **W8A8 with an int8 GEMM of our own**: per-token int8 activations and per-channel int8 weights. The image and
+  video models run them through our own `v_dot4_i32_i8` kernel, which does the rescale, bias, gate and residual in
+  its epilogue; the result is bit-identical to `rocblas_gemm_ex` with packed int8x4, which the chat models still
+  use. About 39 TOPS on one MI60 including quantisation, rotation and rescale (36 over rocBLAS), against 9–10 TF
+  for fp16 GEMMs. Both GEMMs sit at about 82 % of what `sdot4` can deliver on this card.
 - **Fused kernels**: QK norm + RoPE, LayerNorm + modulation + quantisation, dequant + gate + residual, and the Wan
   counterparts. They remove most of the elementwise PyTorch work between GEMMs.
 - **Numerics for fp16 hardware**: gfx906 has no bf16 units. The residual stream stays in fp32 where models trained

@@ -22,6 +22,11 @@ Unter Last mit Power-Limit laufen die Karten mit ~1,33 GHz (aus der sdot4-Spitze
 
 Quelle: `scripts\int4_gemm_probe.py`, `scripts\rocblas_int8_probe.py`, `output\int4_gemm_probe.txt`.
 
+Nachmessung 12.12.2026 auf einer MI60 (`scripts\w8a8_gemm.py`, Teil `spitze`: nur dots auf Registern, 64 Akkumulatoren
+je Lane, zwei Wellen je SIMD, kein Speicherverkehr): `sdot4` **47,6–48,1 TOPS**, `sdot8` 96,9–97,4 TOPS, also
+~1,46 GHz. rocBLAS int8 (39,3–39,5 TOPS im Mittel über 24 Fälle) liegt damit bei ~82 % der Befehlsspitze, der eigene
+int8-GEMM aus 4.16 gleichauf (38,8–39,9).
+
 ## 2. Attention-Kernel (D=128, 24 Köpfe, fp16, nur Vorwärts)
 
 S = Sequenzlänge: 4608 = Lauf-Sheet 1024 px, 8704 = Aktions-Sheet 1024 px mit Referenz, 16896 = Lauf-Sheet 2048 px.
@@ -1019,6 +1024,76 @@ langem Kontext sinkt der Decode auf ~110–125 tok/s (Attention wächst mit, ~0,
 fp16 mit Denken ist nicht gemessen; int8 gegen fp16 ohne Denken liegt im Rauschen (3 Aufgaben Unterschied auf 107,
 aber int8 erreicht öfter die Grenze). Auch ohne Denken argumentiert das Modell ausführlich (Mittel 384 Token bei 512).
 
+### 4.16 Eigener int8-GEMM mit Epilog im Kernel (12.12.2026)
+
+Die int8-Linears der Bild-/Video-DiTs (FLUX.2 4B/9B, FLUX 3, Ideogram 4.6, Wan, LongCat) rechnen seit 12.12.2026
+über einen eigenen Kernel (`scripts\w8a8_gemm.py`, `v_dot4_i32_i8`) statt `rocblas_gemm_ex` + Dequant-Kernel. Die
+int8-Gewichte liegen dafür im Paneel-Layout (`w8a8.Paneele` an der Stelle von `modul._w8`, gleicher Speicher,
+`w8a8.paneele_einbauen` an den Ladestellen); Rückskalierung (fp16/fp32, Bias) und in den Fusionskerneln Gate +
+Residual laufen im Epilog des GEMM, ohne int32-Zwischenbild. `FT_W8_PANEELE=0` schaltet ab. FLUNG und ZAYA bleiben
+bei rocBLAS (wenige Zeilen je GEMM).
+
+**Bestandsaufnahme des bisherigen Wegs** (24 Fälle: 12 Formen × M 4096/8192, Summe der Einzelzeiten): GEMM 91,1 %,
+Dequant 5,5 %, Quantisierung mit Rotation 3,3 % (Rotation allein 1,0 %). rocBLAS liegt bei ~82 % der Befehlsspitze
+(Abschnitt 1): am reinen GEMM ist nichts mehr zu holen, der Gewinn kommt aus dem Epilog.
+
+Zeiten in ms, M = 8192, Median aus 10 Läufen (TOPS in Klammern); letzte Spalte rocBLAS + `w8_dequant` gegen fp16 im
+Kernel, jeweils ohne Quantisierung:
+
+| Form K → N | rocBLAS int8 | `w8_dequant` | eigen int32 | eigen fp16 | Gewinn |
+|---|---|---|---|---|---|
+| 3072 → 9216 (FLUX.2, Wan) | 11,59 (40,0) | 0,99 | 11,55 (40,2) | 11,32 | 1,11× |
+| 3072 → 3072 | 3,76 (41,1) | 0,38 | 4,00 (38,7) | 3,93 | 1,05× |
+| 9216 → 3072 | 11,63 (39,9) | 0,38 | 11,38 (40,8) | 11,31 | 1,06× |
+| 3072 → 14336 (Wan) | 18,12 (39,8) | 1,51 | 17,83 (40,5) | 17,64 | 1,11× |
+| 14336 → 3072 (Wan) | 18,01 (40,1) | 0,40 | 17,54 (41,1) | 17,27 | 1,07× |
+| 4608 → 13824 (Ideogram) | 25,76 (40,5) | 1,44 | 25,41 (41,1) | 25,01 | 1,09× |
+| 4608 → 24576 (Ideogram) | 46,73 (39,7) | 2,71 | 45,78 (40,5) | 44,49 | 1,11× |
+| 12288 → 4608 (Ideogram) | 23,66 (39,2) | 0,55 | 23,18 (40,0) | 23,21 | 1,04× |
+| **Summe aller 24 Fälle** | 282,4 (39,5) | 17,2 | 279,7 (39,9) | 275,4 (40,5) | **1,09×** |
+
+- Mit Quantisierung und Rotation (ganzer Linear-Weg, Summe der 24 Fälle): 310,2 → 287,6 ms (36,0 → 38,8 TOPS, 1,08×).
+- Ausgangsschichten mit Residual (rocBLAS + `dequant_gate_res` bzw. `res_i8` gegen Residual-Epilog): 138,2 → 129,5 ms
+  (1,07×; K ≤ 9216: 1,05–1,20×, K = 12288: 0,99–1,05×).
+- **Wenige Zeilen:** Die Kachel hat 256 Zeilen. M = 128: 0,70–0,98×, M = 1–8 (Sprachmodell-Decode): 0,45–0,77×;
+  ab M = 512 1,09–1,76×. Darum nur für die DiTs.
+- **Zeilenabstand:** Bei K Vielfaches von 4096 fallen alle Zeilen einer Kachel des int8-Bilds der Aktivierungen auf
+  dieselben Cache-Sätze. Mit Abstand K + 64 Bytes (`w8a8.paneel_abstand`): 4096 → 2048 28,6/34,7 → 39,4/39,7 TOPS,
+  12288 → 3072 37,0/38,8 → 40,2/40,9 (M 4096/8192). rocBLAS zeigt dasselbe (4096 → 2048, M 8192: 27,1 → 37,0).
+
+**Ganze Durchläufe**, Zeilenlayout (rocBLAS) und Paneele abwechselnd im selben Prozess, Zufallseingaben, Ausgabe
+bitweise verglichen (`api\test_w8a8_paneele.py`):
+
+| Modell | speed | superspeed | Ausgabe |
+|---|---|---|---|
+| FLUX.2 klein base 4B, 1024 px (ms je Durchlauf) | 1708 → 1627 (−4,7 %) | 1312 → 1225 (−6,6 %) | bitgleich |
+| FLUX.2 klein base 4B, 1024 px mit Referenz | 4804 → 4617 (−3,9 %) | 3230 → 3068 (−5,0 %) | bitgleich |
+| FLUX.2 klein base 4B, 2048 px | 15313 → 15022 (−1,9 %) | 9168 → 8856 (−3,4 %) | bitgleich |
+| FLUX 3 Klein, 1024 px, 240 Text-Token | 1624 → 1521 (−6,3 %) | 1527 → 1422 (−6,9 %) | bitgleich |
+| FLUX 3 Klein, 1024 px, 80 / 560 Text-Token | −4,7 % / −5,6 % | −5,0 % / −6,1 % | bitgleich |
+| Ideogram 4.6, 1024 px (L 4396) | 3298 → 3185 (−3,4 %) | 3003 → 2879 (−4,1 %) | bitgleich |
+| Wan-5B-Block, 720p, 33 Frames (Zufallsgewichte) | 131,5 → 125,1 (−4,9 %) | 120,3 → 113,8 (−5,4 %) | bitgleich |
+| Wan-5B-Block, 720p, 81 Frames | 494,4 → 481,9 (−2,5 %) | 425,6 → 410,7 (−3,5 %) | bitgleich |
+| Wan-5B-Block, Bild-zu-Video, 33 Frames | – | 121,2 → 116,6 (−3,8 %) | bitgleich |
+| LongCat-Avatar-Block, 480p (L 37 536, LoRA) | 2649 → 2555 (−3,5 %) | 2355 → 2255 (−4,2 %) | bitgleich |
+
+**Ganzes Bild** über `worker.erzeuge` (FLUX.2 klein base 4B, LoRA v4ext2-Endstand gemergt, Zauberer-Lauf-Sheet
+1024 px, 20 Schritte, je zweimal im Wechsel): Entrauschen speed 54,1 → **50,4 s** (−6,8 %), superspeed 50,6 →
+**46,9 s** (−7,3 %); die PNGs sind Pixel für Pixel gleich, auch nach erneutem LoRA-Merge im Paneel-Layout.
+
+Exaktheit: int32 exakt gegen fp64 und gleich zu rocBLAS (auch krumme Ränder, M = 1); fp16/fp32-Ausgabe mit und ohne
+Bias bitgleich zu `w8_dequant` bzw. der PyTorch-Rechnung; Residual bitgleich zu `dequant_gate_res` und `res_i8`;
+zwölf Rechenwege für zwölf Formen im Einheitentest. Nicht gelaufen: FLUX.2 klein 9B (gleicher Code wie 4B), ganze
+Wan-/LongCat-Videos.
+
+Nebenbefund: Eigene Testskripte müssen die rocBLAS-Atomics abschalten wie der Worker (`rocblas_ohne_atomics`). Sonst
+streut das PyTorch-GEMM in `flash_turbo._media_gedreht` bei head_dim 256 von Lauf zu Lauf (rel. 5e-8), die
+Turbo-Attention damit um 3e-6 und die DiT-Ausgabe von Ideogram superspeed um ~3 % (Zufallseingaben). Mit Atomics
+aus ist alles bitgleich; der Server war nie betroffen.
+
+Quelle: `scripts\w8a8_gemm.py` (Selbsttest, `spitze`, `bestand`, `residual`, `msweep`, `abstand`),
+`output\w8a8_gemm.txt`, `api\test_w8a8_paneele.py`, `api\test_output\w8a8_paneele\ergebnis_*.txt`.
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).
@@ -1049,6 +1124,7 @@ Farben weichen ab (kräftiges statt olives Grün). Quelle: `test_output\xl64_nac
 | VAE fp16 gegen fp32 | 60–75 dB | mit bloßem Auge gleich |
 | fp32-Precision gegen mixed (2048 px) | Layout gleich | Rechengenauigkeit entscheidet das Layout nicht |
 | Reproduzierbarkeit (rocBLAS ohne Atomics) | pixelgleich | auch zwischen den Karten |
+| W8A8 eigener GEMM gegen rocBLAS (4.16) | bitgleich | PNG pixelgleich, DiT-Ausgabe aller Modelle bitweise gleich |
 
 ## 7. DiT-Zeitaufteilung je Durchlauf (29.11.2026, Flash „alt“)
 
