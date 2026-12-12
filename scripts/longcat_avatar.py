@@ -170,6 +170,9 @@ def fp32_ausgaenge(modell, gemm_bytes=256 * 2**20, muster=FP32_AUSGANG):
                 x2 = x2.float()
             if not x2.is_contiguous():
                 x2 = x2.contiguous()
+            if isinstance(mod._w8, w8a8.Paneele):  # eigener GEMM: fp32 im Epilog, kein int32-Zwischenbild
+                y = w8a8.linear_fp32(x2, mod._w8, mod._sw, mod.bias, getattr(mod, "_had", False))
+                return y.view(*x.shape[:-1], mod.out_features)
             n = x2.shape[0]
             zeilen = max(256, gemm_bytes // (4 * mod.out_features) // 256 * 256)
             y = torch.empty(n, mod.out_features, device=x.device, dtype=torch.float32)

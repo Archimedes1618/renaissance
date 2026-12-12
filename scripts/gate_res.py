@@ -9,6 +9,8 @@ Hier in einem Kernel, direkt in x (in-place):
   int8 (speed/superspeed, quality nach dem Umschalten): x += float(gate) * float(fp16(acc * sx * sw))
   fp16 (hd, quality-Anfang):                           x += float(gate) * float(y)
 Gleiche Rundungspunkte wie PyTorch (fp16-Rundung von y, Produkt und Summe getrennt in fp32, ohne FMA): bitgleich.
+Liegt der int8-Satz als Paneele vor (w8a8.paneele_einbauen, 12.12.2026), laufen Dequant + Gate + Residual im Epilog
+des eigenen GEMM (w8a8.residual), ebenfalls bitgleich.
 
     import gate_res
     x = gate_res.anwenden(x, gate, linear, eingang)   # None = nicht anwendbar, dann PyTorch-Weg
@@ -90,9 +92,8 @@ __device__ inline float blockmax(float m, float* red) {
 
 /* eine Zeile je Workgroup: Eingang [A (CA Spalten) | swiglu(M[:, :F], M[:, F:])] -> int8 X8 (K/4 dword), SX.
    K = CA + F, Vielfaches von 1024, hoechstens 12288 (12 Vierergruppen je Thread im Register). */
-extern "C" __global__ __launch_bounds__(256)
-void swiglu_quant(const f16* __restrict__ A, i64 lda, int CA, const f16* __restrict__ M, i64 ldm, int F,
-                  unsigned int* __restrict__ X8, float* __restrict__ SX, int had) {
+__device__ inline void swiglu_quant_z(const f16* __restrict__ A, i64 lda, int CA, const f16* __restrict__ M, i64 ldm,
+                                      int F, unsigned int* __restrict__ X8, float* __restrict__ SX, int had, int ldq) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const int K = CA + F, nj = K / 1024;
@@ -112,11 +113,22 @@ void swiglu_quant(const f16* __restrict__ A, i64 lda, int CA, const f16* __restr
     }
     m = blockmax(m, red);
     const float inv = m > 0.0f ? 127.0f / m : 0.0f;
-    unsigned int* d = X8 + row * (K / 4);
+    unsigned int* d = X8 + row * (i64)ldq;
     #pragma unroll
     for (int j = 0; j < 12; ++j)
         if (j < nj) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
     if (threadIdx.x == 0) SX[row] = m / 127.0f;
+}
+extern "C" __global__ __launch_bounds__(256)
+void swiglu_quant(const f16* __restrict__ A, i64 lda, int CA, const f16* __restrict__ M, i64 ldm, int F,
+                  unsigned int* __restrict__ X8, float* __restrict__ SX, int had) {
+    swiglu_quant_z(A, lda, CA, M, ldm, F, X8, SX, had, (CA + F) / 4);
+}
+/* dasselbe mit eigenem Zeilenabstand ldq (dword) des int8-Bilds (eigener GEMM, w8a8.paneel_abstand) */
+extern "C" __global__ __launch_bounds__(256)
+void swiglu_quant_ld(const f16* __restrict__ A, i64 lda, int CA, const f16* __restrict__ M, i64 ldm, int F,
+                     unsigned int* __restrict__ X8, float* __restrict__ SX, int had, int ldq) {
+    swiglu_quant_z(A, lda, CA, M, ldm, F, X8, SX, had, ldq);
 }
 
 /* fp16-Weg (hd): O [N, CA+F] = [A | swiglu(M[:, :F], M[:, F:])], 4 Elemente je Thread */
@@ -169,7 +181,7 @@ def _init():
         codice = _fa.compila(QUELLE, 128)
         mod = vp()
         assert hip.hipModuleLoadData(ctypes.byref(mod), codice) == 0
-        for n in ("dequant_gate_res", "gate_res", "swiglu_quant", "swiglu_cat"):
+        for n in ("dequant_gate_res", "gate_res", "swiglu_quant", "swiglu_quant_ld", "swiglu_cat"):
             f = vp()
             assert hip.hipModuleGetFunction(ctypes.byref(f), mod, n.encode()) == 0
             _k[n] = f
@@ -198,6 +210,10 @@ def anwenden(x, gate, linear, eingang):
     roh = w8a8.int8_eingang(linear, eingang)
     if roh is not None:
         x2d, w8, sw, had = roh
+        if isinstance(w8, w8a8.Paneele):  # eigener GEMM: Dequant + Gate + Residual im Epilog
+            x8, sx = w8a8.quant_akt(x2d, had, w8a8.paneel_abstand(w8, x2d.shape[1]))
+            w8a8.residual(x8, sx, w8, sw, x2, gate=g)
+            return x
         y32, sx = w8a8.gemm_int8(x2d, w8, had)
         _lancia("dequant_gate_res", total, [vp(y32.data_ptr()), vp(sx.data_ptr()), vp(sw.data_ptr()), vp(g.data_ptr()),
                                             ctypes.c_int(C), ctypes.c_longlong(total), vp(x2.data_ptr())])
@@ -209,6 +225,22 @@ def anwenden(x, gate, linear, eingang):
     _lancia("gate_res", total, [vp(y.data_ptr()), vp(g.data_ptr()), ctypes.c_int(C), ctypes.c_longlong(total),
                                 vp(x2.data_ptr())])
     return x
+
+
+def swiglu_quant(pa, n, K, had, device, abstand=0):
+    """Kernel swiglu_quant: pa = [A, lda, CA, M, ldm, F] (ctypes) -> (int8 [n, K], Skalen [n]). abstand (Bytes): das
+    int8-Bild mit Zeilenabstand K + abstand, zurueck kommt die Sicht [:, :K] (nur fuer den eigenen GEMM)."""
+    x8 = torch.empty(n, K + abstand, device=device, dtype=torch.int8)
+    sx = torch.empty(-(-n // 256) * 256, device=device, dtype=torch.float32)[:n]
+    args = pa + [vp(x8.data_ptr()), vp(sx.data_ptr()), ctypes.c_int(1 if had else 0)]
+    if abstand:
+        args.append(ctypes.c_int((K + abstand) // 4))
+    a = (vp * len(args))(*[ctypes.cast(ctypes.byref(v), vp) for v in args])
+    rc = _k["hip"].hipModuleLaunchKernel(_k["swiglu_quant_ld" if abstand else "swiglu_quant"], n, 1, 1, 256, 1, 1, 0,
+                                         vp(torch.cuda.current_stream().cuda_stream), a, None)
+    if rc != 0:
+        raise RuntimeError(f"swiglu_quant: rc={rc}")
+    return (x8[:, :K] if abstand else x8), sx
 
 
 def anwenden_swiglu(x, gate, linear, attn, mlp):
@@ -235,16 +267,12 @@ def anwenden_swiglu(x, gate, linear, attn, mlp):
     wg = w8a8.int8_gewichte(linear, K)
     if wg is not None and K <= 12288:
         w8, sw = wg
-        x8 = torch.empty(n, K, device=x.device, dtype=torch.int8)
-        sx = torch.empty(n, device=x.device, dtype=torch.float32)
-        args = pa + [vp(x8.data_ptr()), vp(sx.data_ptr()), ctypes.c_int(1 if getattr(linear, "_had", False) else 0)]
-        a = (vp * len(args))(*[ctypes.cast(ctypes.byref(v), vp) for v in args])
-        rc = _k["hip"].hipModuleLaunchKernel(_k["swiglu_quant"], n, 1, 1, 256, 1, 1, 0,
-                                             vp(torch.cuda.current_stream().cuda_stream), a, None)
-        if rc != 0:
-            raise RuntimeError(f"swiglu_quant: rc={rc}")
-        y32 = w8a8.gemm_i8(x8, w8)
+        x8, sx = swiglu_quant(pa, n, K, getattr(linear, "_had", False), x.device, w8a8.paneel_abstand(w8, K))
         x2 = x.view(-1, C)
+        if isinstance(w8, w8a8.Paneele):  # eigener GEMM: Dequant + Gate + Residual im Epilog
+            w8a8.residual(x8, sx, w8, sw, x2, gate=g)
+            return x
+        y32 = w8a8.gemm_i8(x8, w8)
         total = x2.numel()
         _lancia("dequant_gate_res", total, [vp(y32.data_ptr()), vp(sx.data_ptr()), vp(sw.data_ptr()), vp(g.data_ptr()),
                                             ctypes.c_int(C), ctypes.c_longlong(total), vp(x2.data_ptr())])

@@ -242,6 +242,7 @@ def flux2_9b(t):
         satz = _satz(stufe)
         if satz in ("int8", "beide"):
             w8a8.einbauen(modell, danach_fp16=True, had=HADAMARD)
+            w8a8.paneele_einbauen(modell)  # own int8 GEMM (scripts\w8a8_gemm.py); FT_W8_PANEELE=0 turns it off
         if satz == "int8":
             for mod in modell.modules():
                 if getattr(mod, "_w8_eingebaut", False):
@@ -292,6 +293,7 @@ def flux3_klein(t):
         satz = _satz(stufe)
         if satz in ("int8", "beide"):
             w8a8.einbauen(modell, danach_fp16=True, praefixe=f3.BLOCK_PRAEFIXE, had=HADAMARD)
+            w8a8.paneele_einbauen(modell)  # own int8 GEMM (scripts\w8a8_gemm.py)
             if satz == "int8":
                 for m in modell.modules():
                     if getattr(m, "_w8_eingebaut", False):
@@ -396,6 +398,7 @@ def ideogram46(t):
                 if getattr(m, "_w8_eingebaut", False):
                     m.weight.data = torch.empty(0, dtype=torch.float16, device=device)
         ig.w13_verbinden(modell)
+        w8a8.paneele_einbauen(modell)  # own int8 GEMM (scripts\w8a8_gemm.py); after joining w1|w3
         frei()
         z.update(modell=modell, satz=satz)
     if z.get("ae") is None:
@@ -526,6 +529,7 @@ def wan22(t):
     fortschritt(0, schritte, "load")
     modell = wd.dit_laden(ordner, device, torch.float32)
     w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",), had=HADAMARD)
+    w8a8.paneele_einbauen(modell)  # own int8 GEMM (scripts\w8a8_gemm.py)
     frei()
     n16 = min(schritte - 1, max(1, round(schritte * anteil))) if anteil and schritte > 1 else 0
     flash_gfx906.waehle(flash)
@@ -607,6 +611,7 @@ def wan22_partner(t):
     wd.GOLD = False
     modell = wd.dit_laden(ordner, device, torch.float32)
     w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",), had=HADAMARD)
+    w8a8.paneele_einbauen(modell)  # own int8 GEMM (scripts\w8a8_gemm.py)
     frei()
     flash_gfx906.waehle(flash)
     wd.FUSION = True
@@ -714,6 +719,7 @@ def longcat_avatar(t):
         frei()
         fortschritt(2, gesamt, "load")
     dit, _ = la.dit_laden(os.path.join(av, "base_model"), device, cp_split_hw=(1, 2) if cp else (1, 1), had=HADAMARD)
+    w8a8.paneele_einbauen(dit)  # own int8 GEMM (scripts\w8a8_gemm.py)
     la.fp32_ausgaenge(dit)
     la.speicher_sparen(dit)
     la.loras_laden(dit, av, mix_steps=4, mix_alpha=1.0)

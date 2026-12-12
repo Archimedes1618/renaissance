@@ -301,6 +301,7 @@ class LoraSchalter:
         # sie zurueck) und kein LoRA-Satz als aktiv
         self.gemergt = set(namen)
         self.aktiv_sig = None
+        paneele = any(isinstance(getattr(m, "_w8", None), w8a8.Paneele) for m in self.modell.modules())
         with torch.no_grad(), safe_open(self.dit_pfad, framework="pt", device="cpu") as f:
             for name in namen:
                 m = self.module[name]
@@ -316,6 +317,8 @@ class LoraSchalter:
                     m._w8, m._sw = w8a8.quant_gewicht(w8a8.had_rot(w32) if getattr(m, "_had", False) else w32)
                 m.weight.data.copy_(w32.to(m.weight.dtype))
                 del w32
+        if paneele:  # neu quantisierte Saetze wieder ins Paneel-Layout (eigener GEMM, scripts\w8a8_gemm.py)
+            w8a8.paneele_einbauen(self.modell)
         if w8a8.GLATT_SCHICHTEN:  # SmoothQuant-Satz stammt aus den alten Gewichten: freigeben, bei Bedarf neu
             w8a8.glaetten_frei(self.modell)
         self.gemergt = {n for n in deltas if deltas[n]}
@@ -476,8 +479,11 @@ def main():
                 had = HADAMARD_AN
                 n_w8 = w8a8.einbauen(modell_v, danach_fp16=True, had=had)
                 n_had = sum(1 for m in modell_v.modules() if getattr(m, "_had", False))
+                # eigener int8-GEMM (seit 12.12.2026, scripts\w8a8_gemm.py): int8-Saetze als Paneele, Rueckskalierung
+                # und Gate + Residual im Epilog - bitgleich zu rocBLAS, 3-7 % je Durchlauf; FT_W8_PANEELE=0 schaltet ab
+                n_pan = w8a8.paneele_einbauen(modell_v)
                 log(f"W8A8 (Turbo voll) vorbereitet: {n_w8} Linear-Schichten int8, davon {n_had} Hadamard-rotiert, "
-                    f"Gewichte fp16 ({time.time() - t1:.1f} s)")
+                    f"{n_pan} ueber den eigenen GEMM, Gewichte fp16 ({time.time() - t1:.1f} s)")
                 # SmoothQuant-Satz fuer speed/superspeed (+3,4 GB) nur bei Bedarf: erzeuge() legt ihn beim ersten
                 # solchen Auftrag an (~1 s, pixelgleich) und gibt ihn bei anderen Auftraegen und vor grossen
                 # VAE-Decodes wieder frei. Hier nur die Kalibrierdatei pruefen.

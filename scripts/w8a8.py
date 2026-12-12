@@ -21,6 +21,15 @@ verlieren so weniger Aufloesung (+1 bis +2 dB zu Gold).
 
     w8a8.glaetten_laden(modell, "kalibrierung.pt")   # nach einbauen(); Satz wird sofort quantisiert
     w8a8.GLATT = True          # je Auftrag: geglaetteten Satz statt des normalen verwenden
+
+Eigener GEMM (seit 12.12.2026, scripts\\w8a8_gemm.py, Messwerte output\\w8a8_gemm.txt): Schichten, deren int8-Satz als
+Paneele vorliegt (paneele_einbauen), rechnen ueber den eigenen Kernel statt rocBLAS; Rueckskalierung (fp16/fp32,
+Bias) und in den Fusionskerneln auch Gate + Residual laufen im Epilog des GEMM, ohne int32-Zwischenbild. Bitgleich
+zum rocBLAS-Weg, 3-7 % je Durchlauf. Die Paneele ersetzen das Zeilenlayout (gleicher Speicher). Nur fuer die
+Bild-/Video-DiTs (viele Zeilen je GEMM); unter 256 Zeilen ist rocBLAS schneller, Sprachmodelle bleiben dabei.
+FT_W8_PANEELE=0 schaltet ab (dann rechnet alles wie zuvor).
+
+    w8a8.paneele_einbauen(modell)   # nach einbauen() und nach dem Verketten von Gewichten; liefert die Anzahl
 """
 import ctypes
 import os
@@ -94,11 +103,12 @@ __device__ inline f4 lade16(const f16* p) {
 __device__ inline f4 lade(const float* p) { return lade32(p); }
 __device__ inline f4 lade(const f16* p) { return lade16(p); }
 /*FWHT128*/
-/* eine Zeile je Workgroup (256 Threads): X[row, 0..K) -> X8 (K/4 dword), SX[row]. had: jede 128er-Gruppe vor der
-   Quantisierung Hadamard-rotiert (K Vielfaches von 128; ohne had genuegt K Vielfaches von 4). */
+/* eine Zeile je Workgroup (256 Threads): X[row, 0..K) -> X8 (K/4 dword, Zeilenabstand ldq dword), SX[row]. had:
+   jede 128er-Gruppe vor der Quantisierung Hadamard-rotiert (K Vielfaches von 128; ohne had genuegt K Vielfaches
+   von 4). */
 template <typename T>
 __device__ inline void quant_zeile(const T* __restrict__ X, int K, i64 ldx, unsigned int* __restrict__ X8,
-                                   float* __restrict__ SX, int had) {
+                                   float* __restrict__ SX, int had, int ldq) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const T* x = X + row * ldx;
@@ -112,7 +122,7 @@ __device__ inline void quant_zeile(const T* __restrict__ X, int K, i64 ldx, unsi
     }
     m = blockmax(m, red);
     const float inv = m > 0.0f ? 127.0f / m : 0.0f;
-    unsigned int* d = X8 + row * (K / 4);
+    unsigned int* d = X8 + row * (i64)ldq;
     for (int k0 = 0; k0 < K; k0 += 1024) {
         const int k = k0 + 4 * threadIdx.x;
         f4 v = k < K ? lade(x + k) : null;
@@ -122,9 +132,22 @@ __device__ inline void quant_zeile(const T* __restrict__ X, int K, i64 ldx, unsi
     if (threadIdx.x == 0) SX[row] = m / 127.0f;
 }
 extern "C" __global__ __launch_bounds__(256)
-void w8_quant_f32(const float* X, int K, i64 ldx, unsigned int* X8, float* SX, int had) { quant_zeile(X, K, ldx, X8, SX, had); }
+void w8_quant_f32(const float* X, int K, i64 ldx, unsigned int* X8, float* SX, int had) {
+    quant_zeile(X, K, ldx, X8, SX, had, K / 4);
+}
 extern "C" __global__ __launch_bounds__(256)
-void w8_quant_f16(const f16* X, int K, i64 ldx, unsigned int* X8, float* SX, int had) { quant_zeile(X, K, ldx, X8, SX, had); }
+void w8_quant_f16(const f16* X, int K, i64 ldx, unsigned int* X8, float* SX, int had) {
+    quant_zeile(X, K, ldx, X8, SX, had, K / 4);
+}
+/* dasselbe mit eigenem Zeilenabstand des int8-Bilds (eigener GEMM: K Vielfaches von 4096 braucht K/4 + 16) */
+extern "C" __global__ __launch_bounds__(256)
+void w8_quant_f32_ld(const float* X, int K, i64 ldx, unsigned int* X8, float* SX, int had, int ldq) {
+    quant_zeile(X, K, ldx, X8, SX, had, ldq);
+}
+extern "C" __global__ __launch_bounds__(256)
+void w8_quant_f16_ld(const f16* X, int K, i64 ldx, unsigned int* X8, float* SX, int had, int ldq) {
+    quant_zeile(X, K, ldx, X8, SX, had, ldq);
+}
 
 /* Y[i] = Y32[i] * SX[row] * SW[col] (+ B[col]) als fp16, 4 Elemente je Thread; M (Spalten) Vielfaches von 4 */
 extern "C" __global__ __launch_bounds__(256)
@@ -163,7 +186,7 @@ def _init():
         codice = _fa.compila(QUELLE, 128)
         mod = vp()
         assert hip.hipModuleLoadData(ctypes.byref(mod), codice) == 0
-        for n in ("w8_quant_f32", "w8_quant_f16", "w8_dequant"):
+        for n in ("w8_quant_f32", "w8_quant_f16", "w8_quant_f32_ld", "w8_quant_f16_ld", "w8_dequant"):
             f = vp()
             assert hip.hipModuleGetFunction(ctypes.byref(f), mod, n.encode()) == 0
             _k[n] = f
@@ -186,18 +209,25 @@ def _lancia(nome, bloecke, args):
         raise RuntimeError(f"{nome}: rc={rc}")
 
 
-def quant_akt(x2d, had=False):
+def quant_akt(x2d, had=False, abstand=0):
     """x2d [N, K] fp32/fp16, Zeilen dicht -> (int8 [N, K], Skalen [N] fp32). had: vorher je 128 Werte
-    Hadamard-rotiert (wie had_rot, im selben Kernel; K Vielfaches von 128)."""
+    Hadamard-rotiert (wie had_rot, im selben Kernel; K Vielfaches von 128).
+    abstand (Bytes, Vielfaches von 16): das int8-Bild liegt mit Zeilenabstand K + abstand im Speicher, zurueck kommt
+    die Sicht [:, :K] - nur fuer den eigenen GEMM (paneel_abstand), rocBLAS braucht dichte Zeilen. Der Speicher der
+    Skalen reicht bis zum naechsten Vielfachen von 256 Zeilen (der eigene GEMM liest dort ohne Randpruefung)."""
     if had and x2d.shape[1] % HAD_N:
         raise ValueError(f"quant_akt: Hadamard braucht K Vielfaches von {HAD_N} (K={x2d.shape[1]})")
     _init()
     n, k = x2d.shape
-    x8 = torch.empty(n, k, device=x2d.device, dtype=torch.int8)
-    sx = torch.empty(n, device=x2d.device, dtype=torch.float32)
+    x8 = torch.empty(n, k + abstand, device=x2d.device, dtype=torch.int8)
+    sx = torch.empty(-(-n // 256) * 256, device=x2d.device, dtype=torch.float32)[:n]
     nome = "w8_quant_f32" if x2d.dtype == torch.float32 else "w8_quant_f16"
-    _lancia(nome, n, [vp(x2d.data_ptr()), ctypes.c_int(k), ctypes.c_longlong(x2d.stride(0)), vp(x8.data_ptr()),
-                      vp(sx.data_ptr()), ctypes.c_int(1 if had else 0)])
+    args = [vp(x2d.data_ptr()), ctypes.c_int(k), ctypes.c_longlong(x2d.stride(0)), vp(x8.data_ptr()),
+            vp(sx.data_ptr()), ctypes.c_int(1 if had else 0)]
+    if abstand:
+        _lancia(nome + "_ld", n, args + [ctypes.c_int((k + abstand) // 4)])
+        return x8[:, :k], sx
+    _lancia(nome, n, args)
     return x8, sx
 
 
@@ -246,6 +276,140 @@ def _glatt(modul):
     return GLATT and hasattr(modul, "_w8s") and not getattr(modul, "_had", False)
 
 
+# --- Eigener int8-GEMM (12.12.2026, scripts\w8a8_gemm.py) ------------------------------------------------------------
+# Gewichte im Paneel-Layout (je 16 Zeilen K-weise verschraenkt) statt zeilenweise: gemm_i8, linear_vorquant,
+# linear_int8, linear_fp32 und residual nehmen dann den eigenen Kernel. Ein Objekt der Klasse Paneele steht an der
+# Stelle des int8-Tensors (modul._w8) und kennt dessen Form; alles, was nur weiterreicht, bleibt unveraendert.
+PANEELE_AN = os.environ.get("FT_W8_PANEELE", "1") == "1"
+
+
+class Paneele:
+    """int8-Gewicht [N, K] im Layout des eigenen GEMM. pan: int32 [(ceil(N/16) * K/4 + 4), 16] (w8a8_gemm.paneele)."""
+
+    def __init__(self, pan, n, k):
+        self.pan, self.shape, self.device, self.dtype = pan, (n, k), pan.device, torch.int8
+
+    @staticmethod
+    def passt(n, k):
+        return k % 64 == 0 and n % 16 == 0
+
+    @staticmethod
+    def aus_zeilen(w8):
+        import w8a8_gemm
+        return Paneele(w8a8_gemm.paneele(w8), w8.shape[0], w8.shape[1])
+
+    @staticmethod
+    def verketten(teile):
+        """Mehrere Paneel-Saetze gleicher Breite untereinander (jedes N Vielfaches von 16)."""
+        import w8a8_gemm
+        k = teile[0].shape[1]
+        if any(t.shape[1] != k or t.shape[0] % 16 for t in teile):
+            raise ValueError("Paneele.verketten: Breiten verschieden oder N kein Vielfaches von 16")
+        koerper = [t.pan[:t.shape[0] // 16 * (k // 4)] for t in teile]
+        polster = torch.zeros(w8a8_gemm.POLSTER, 16, dtype=torch.int32, device=teile[0].pan.device)
+        return Paneele(torch.cat(koerper + [polster]).contiguous(), sum(t.shape[0] for t in teile), k)
+
+    def zeilen(self):
+        """Zurueck ins Zeilenlayout: int8 [N, K] (exakt)."""
+        n, k = self.shape
+        npan, kd = -(-n // 16), k // 4
+        z = self.pan[:npan * kd].view(npan, kd, 16).permute(0, 2, 1).reshape(npan * 16, kd)[:n]
+        return z.contiguous().view(torch.int8)
+
+    def numel(self):
+        return self.shape[0] * self.shape[1]
+
+    def __getitem__(self, s):
+        """Zeilenbereich als Sicht (Anfang Vielfaches von 16, Ende Vielfaches von 16 oder das Ende des Satzes)."""
+        import w8a8_gemm
+        n, k = self.shape
+        if not isinstance(s, slice) or s.step not in (None, 1):
+            raise TypeError("Paneele: nur Zeilenbereiche [a:b]")
+        a, b, _ = s.indices(n)
+        if a % 16 or (b % 16 and b != n) or b <= a:
+            raise ValueError(f"Paneele: Zeilenbereich [{a}:{b}] liegt nicht auf Paneelgrenzen")
+        kd = k // 4
+        return Paneele(self.pan[a // 16 * kd: -(-b // 16) * kd + w8a8_gemm.POLSTER], b - a, k)
+
+
+def paneel_abstand(w8, k):
+    """Zusaetzlicher Zeilenabstand (Bytes) fuer das int8-Bild der Aktivierungen vor dem eigenen GEMM: bei K
+    Vielfaches von 4096 fallen sonst alle Zeilen einer Kachel auf dieselben Cache-Saetze (28-37 statt 39-41 TOPS)."""
+    return 64 if isinstance(w8, Paneele) and k % 4096 == 0 else 0
+
+
+def paneele_einbauen(modell):
+    """int8-Saetze (modul._w8) ins Paneel-Layout umstellen, wo die Form passt (K Vielfaches von 64, N Vielfaches
+    von 16); das Zeilenlayout wird dabei frei (gleicher Speicher). Sichten auf einen gemeinsamen Tensor (verkettete
+    Gewichte) bleiben Sichten. Nach einbauen(), hadamard_einbauen() und nach dem Verketten aufrufen; SmoothQuant-
+    Saetze (_w8s) bleiben zeilenweise. Liefert die Anzahl umgestellter Module (0 mit FT_W8_PANEELE=0)."""
+    if not PANEELE_AN:
+        return 0
+    gruppen = {}
+    for m in modell.modules():
+        w8 = getattr(m, "_w8", None)
+        if isinstance(w8, torch.Tensor) and w8.dtype == torch.int8 and w8.dim() == 2 and w8.is_cuda:
+            gruppen.setdefault(w8.untyped_storage().data_ptr(), []).append(m)
+    n = 0
+    with torch.no_grad():
+        for mods in gruppen.values():
+            mods.sort(key=lambda m: -m._w8.numel())
+            basis = mods[0]._w8
+            nb, k = basis.shape
+            a0 = basis.storage_offset() // k
+            bereiche = []
+            for m in mods:
+                w8 = m._w8
+                a = w8.storage_offset() // k - a0
+                if (not Paneele.passt(nb, k) or basis.storage_offset() % k or not basis.is_contiguous()
+                        or w8.shape[1] != k or not w8.is_contiguous() or w8.storage_offset() % k or a < 0 or a % 16
+                        or a + w8.shape[0] > nb or (w8.shape[0] % 16 and a + w8.shape[0] != nb)):
+                    bereiche = None
+                    break
+                bereiche.append((m, a, w8.shape[0]))
+            if bereiche is None:  # keine Sichten auf einen gemeinsamen, passenden Satz: jedes Modul fuer sich
+                del basis, w8
+                for m in mods:
+                    if Paneele.passt(*m._w8.shape):
+                        m._w8 = Paneele.aus_zeilen(m._w8.contiguous())
+                        n += 1
+                continue
+            pan = Paneele.aus_zeilen(basis)
+            del basis, w8
+            for m, a, zeilen in bereiche:
+                m._w8 = pan if (a == 0 and zeilen == nb) else pan[a:a + zeilen]
+                n += 1
+    torch.cuda.empty_cache()
+    return n
+
+
+def paneele_ausbauen(modell):
+    """Gegenstueck zu paneele_einbauen (Tests, Vergleich mit dem rocBLAS-Weg): zurueck ins Zeilenlayout."""
+    gruppen = {}
+    for m in modell.modules():
+        w8 = getattr(m, "_w8", None)
+        if isinstance(w8, Paneele):
+            gruppen.setdefault(w8.pan.untyped_storage().data_ptr(), []).append(m)
+    n = 0
+    for mods in gruppen.values():
+        mods.sort(key=lambda m: -m._w8.numel())
+        basis = mods[0]._w8
+        nb, k = basis.shape
+        o0 = basis.pan.storage_offset()
+        lage = [(m, (m._w8.pan.storage_offset() - o0) // (k // 4 * 16) * 16) for m in mods]
+        if all(m._w8.shape[1] == k and 0 <= a and a + m._w8.shape[0] <= nb for m, a in lage):
+            zeilen = basis.zeilen()
+            for m, a in lage:
+                m._w8 = zeilen if (a == 0 and m._w8.shape[0] == nb) else zeilen[a:a + m._w8.shape[0]]
+        else:  # Sichten ohne gemeinsamen Satz, der alle umfasst: jedes Modul fuer sich
+            for m, _ in lage:
+                m._w8 = m._w8.zeilen()
+        n += len(lage)
+        del basis, lage
+    torch.cuda.empty_cache()
+    return n
+
+
 def quant_gewicht(w):
     """w [out, in] -> (int8 [out, in], Skalen [out] fp32), je Ausgangskanal."""
     wf = w.detach().float()
@@ -258,12 +422,16 @@ def gemm_int8(x2d, w8, had=False):
     """(y32 [N, out] int32 = (int8 x2d) @ w8^T, Skalen sx [N]) - Quantisierung und GEMM ohne Rueckskalierung
     (fuer fusionierte Epiloge, scripts\\gate_res.py)."""
     _init()
-    x8, sx = quant_akt(x2d, had)
+    x8, sx = quant_akt(x2d, had, paneel_abstand(w8, x2d.shape[1]))
     return gemm_i8(x8, w8), sx
 
 
 def gemm_i8(x8, w8):
-    """y32 [N, out] int32 = x8 [N, K] int8 @ w8^T (rocBLAS, gepacktes int8x4)."""
+    """y32 [N, out] int32 = x8 [N, K] int8 @ w8^T (rocBLAS, gepacktes int8x4; Paneele: eigener Kernel, auch
+    exakt)."""
+    if isinstance(w8, Paneele):
+        import w8a8_gemm
+        return w8a8_gemm.gemm(x8, w8.pan, w8.shape[0])
     _init()
     n, k = x8.shape
     out = w8.shape[0]
@@ -310,6 +478,10 @@ def linear_int8(x2d, w8, sw, bias=None, had=False):
     _init()
     n, k = x2d.shape
     out = w8.shape[0]
+    if isinstance(w8, Paneele):  # eigener GEMM: fp16 (+ Bias) im Epilog, kein int32-Zwischenbild
+        import w8a8_gemm
+        x8, sx = quant_akt(x2d, had, paneel_abstand(w8, k))
+        return w8a8_gemm.gemm_fp16(x8, w8.pan, out, sx, sw, bias=None if bias is None else bias.detach().float())
     x8, sx = quant_akt(x2d, had)
     y32 = torch.empty(n, out, device=x2d.device, dtype=torch.int32)
     rb, h = _k["rb"], _k["handle"]
@@ -328,15 +500,45 @@ def linear_int8(x2d, w8, sw, bias=None, had=False):
     return y
 
 
-def linear_vorquant(x8, sx, w8, sw):
-    """Wie linear_int8 ohne Bias, Eingang schon quantisiert (x8 [N, K] int8, sx [N]): y [N, out] fp16."""
+def linear_vorquant(x8, sx, w8, sw, bias=None):
+    """Wie linear_int8, Eingang schon quantisiert (x8 [N, K] int8, sx [N]): y [N, out] fp16 = fp16(acc * sx * sw
+    (+ bias)). bias fp32 [out] dicht oder None. Paneele: im Epilog des eigenen GEMM."""
     n, out = x8.shape[0], w8.shape[0]
+    if isinstance(w8, Paneele):
+        import w8a8_gemm
+        return w8a8_gemm.gemm_fp16(x8, w8.pan, out, sx, sw, bias=bias)
     y32 = gemm_i8(x8, w8)
     y = torch.empty(n, out, device=x8.device, dtype=torch.float16)
     _lancia("w8_dequant", (n * out // 4 + 255) // 256,
-            [vp(y32.data_ptr()), vp(sx.data_ptr()), vp(sw.data_ptr()), vp(0), ctypes.c_int(out),
-             ctypes.c_longlong(n * out), vp(y.data_ptr())])
+            [vp(y32.data_ptr()), vp(sx.data_ptr()), vp(sw.data_ptr()), vp(bias.data_ptr() if bias is not None else 0),
+             ctypes.c_int(out), ctypes.c_longlong(n * out), vp(y.data_ptr())])
     return y
+
+
+def linear_fp32(x2d, w8, sw, bias=None, had=False):
+    """y [N, out] fp32 = (int8 x2d) @ w8^T * sx * sw (+ bias), ohne fp16-Zwischenschritt (Ausgaben, die den
+    fp16-Bereich sprengen koennen). Paneele: im Epilog des eigenen GEMM; sonst int32 ueber rocBLAS und drei
+    PyTorch-Schritte. Gleiche Rechnung und Reihenfolge in beiden Wegen."""
+    b = None if bias is None else bias.detach().float()
+    if isinstance(w8, Paneele):
+        import w8a8_gemm
+        x8, sx = quant_akt(x2d, had, paneel_abstand(w8, x2d.shape[1]))
+        return w8a8_gemm.gemm_fp16(x8, w8.pan, w8.shape[0], sx, sw, bias=b, dtype=torch.float32)
+    y32, sx = gemm_int8(x2d, w8, had)
+    y = torch.mul(y32, sx[:, None])
+    y.mul_(sw[None, :])
+    if b is not None:
+        y.add_(b[None, :])
+    return y
+
+
+def residual(x8, sx, w8, sw, x2, bias=None, gate=None):
+    """x2 [N, out] fp32 += (gate *) fp32(fp16(acc * sx * sw (+ bias))) im Epilog des eigenen GEMM (Dequant + Bias +
+    Gate + Residual, kein int32-Zwischenbild). Nur fuer Paneele; bias/gate [out] oder None (gate fp16 oder fp32)."""
+    import w8a8_gemm
+    if gate is not None and gate.dtype != torch.float32:
+        gate = gate.float()
+    return w8a8_gemm.gemm_res(x8, w8.pan, w8.shape[0], sx, sw, x2, bias=bias, gate=gate)
 
 
 def _neues_forward(modul):

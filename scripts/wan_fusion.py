@@ -19,6 +19,9 @@ Quantisierung im Register (w8a8.FWHT128), die Ausgangs-GEMMs ueber w8a8.gemm_int
 Rundungspunkte wie im PyTorch-Weg (fp16 nach jeder Linear-Schicht, Rest fp32, ohne FMA); nicht bitgleich wegen
 anderer Summationsreihenfolge (Mittelwert/Varianz/RMS) und tanhf/rsqrtf.
 
+Liegen die int8-Saetze als Paneele vor (w8a8.paneele_einbauen, 12.12.2026), rechnet der eigene GEMM
+(scripts\w8a8_gemm.py): fp16 + Bias bzw. Dequant + Bias + Gate + Residual im Epilog, bitgleich zu rocBLAS + res_i8.
+
     import wan_fusion
     x = wan_fusion.block(blk, x, e, cos, sin, ctx)   # None = nicht anwendbar (dann PyTorch-Weg)
 """
@@ -359,7 +362,12 @@ def _int8(m):
 def _qkv8(sa):
     """q/k/v-Gewichte einmal verketten; die Einzelgewichte werden Sichten darauf (kein zusaetzlicher Speicher)."""
     if not hasattr(sa, "_qkv8"):
-        w8 = torch.cat([sa.q._w8, sa.k._w8, sa.v._w8]).contiguous()
+        teile = [sa.q._w8, sa.k._w8, sa.v._w8]
+        if all(isinstance(w, w8a8.Paneele) for w in teile):
+            w8 = w8a8.Paneele.verketten(teile)
+        else:
+            w8 = torch.cat([w.zeilen() if isinstance(w, w8a8.Paneele) else w for w in teile]).contiguous()
+        del teile
         sw = torch.cat([sa.q._sw, sa.k._sw, sa.v._sw]).contiguous()
         b = torch.cat([sa.q.bias.detach().float(), sa.k.bias.detach().float(), sa.v.bias.detach().float()]).contiguous()
         C = sa.q.out_features
@@ -428,7 +436,7 @@ def block(blk, x, e, cos, sin, ctx):
     if i8:
         w8, sw, b = _qkv8(sa)
         h8, hs = ln_mod(6, 0, True, had(sa.q))
-        qkv = _dequant(w8a8.gemm_i8(h8, w8), hs, sw, b)  # [L, 3C] fp16
+        qkv = w8a8.linear_vorquant(h8, hs, w8, sw, b)  # [L, 3C] fp16
         q, k, v = qkv[:, :C], qkv[:, C:2 * C], qkv[:, 2 * C:]
     else:
         h = ln_mod(6, 0, False)
@@ -448,7 +456,7 @@ def block(blk, x, e, cos, sin, ctx):
     lq = _int8(ca.q)
     if lq is not None:
         h8, hs = ln_ab(x2, blk.norm3.eps, blk.norm3._w32, blk.norm3._b32, True, had(ca.q))
-        q = _dequant(w8a8.gemm_i8(h8, lq[0]), hs, lq[1], lq[2])
+        q = w8a8.linear_vorquant(h8, hs, lq[0], lq[1], lq[2])
     else:
         q = _linear(ca.q, ln_ab(x2, blk.norm3.eps, blk.norm3._w32, blk.norm3._b32, False))
     q = rms_rope(q, ca.norm_q.weight, ca.norm_q.eps)
@@ -462,9 +470,13 @@ def block(blk, x, e, cos, sin, ctx):
     if l0 is not None and l2 is not None and f0.out_features % 1024 == 0 and f0.out_features <= 16384:
         h8, hs = ln_mod(7, 3, True, had(f0))
         g8, gs = gelu_quant(w8a8.gemm_i8(h8, l0[0]), hs, l0[1], l0[2], had(f2))
-        y32 = w8a8.gemm_i8(g8, l2[0])
-        for r0, r1, ev in teile:
-            res_i8(x2[r0:r1], y32[r0:r1], gs[r0:r1], l2[1], l2[2], ev[5])
+        if isinstance(l2[0], w8a8.Paneele):  # eigener GEMM: Dequant + Bias + Gate + Residual im Epilog
+            for r0, r1, ev in teile:
+                w8a8.residual(g8[r0:r1], gs[r0:r1], l2[0], l2[1], x2[r0:r1], l2[2], ev[5])
+        else:
+            y32 = w8a8.gemm_i8(g8, l2[0])
+            for r0, r1, ev in teile:
+                res_i8(x2[r0:r1], y32[r0:r1], gs[r0:r1], l2[1], l2[2], ev[5])
     else:
         y = blk.ffn[1](_linear(f0, ln_mod(7, 3, False)))
         for r0, r1, ev in teile:
@@ -477,6 +489,10 @@ def _ausgang(m, eingang, x2, gate):
     l8 = _int8(m)
     if l8 is not None:
         e2 = eingang if eingang.is_contiguous() else eingang.contiguous()
+        if isinstance(l8[0], w8a8.Paneele):
+            x8, sx = w8a8.quant_akt(e2, getattr(m, "_had", False), w8a8.paneel_abstand(l8[0], e2.shape[1]))
+            w8a8.residual(x8, sx, l8[0], l8[1], x2, l8[2], gate)
+            return
         y32, sx = w8a8.gemm_int8(e2, l8[0], getattr(m, "_had", False))
         res_i8(x2, y32, sx, l8[1], l8[2], gate)
     else:

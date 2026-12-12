@@ -355,26 +355,18 @@ def w13_verbinden(modell: Ideogram46) -> int:
     return n
 
 
-def _swiglu_quant(y13: Tensor, had: bool):
-    """y13 fp16 [N, 2F] = [w1 | w3] -> int8 silu(w1) * w3 (gate_res.swiglu_quant, optional rotiert)."""
+def _swiglu_quant(y13: Tensor, had: bool, abstand: int = 0):
+    """y13 fp16 [N, 2F] = [w1 | w3] -> int8 silu(w1) * w3 (gate_res.swiglu_quant, optional rotiert). abstand: Bytes
+    zusaetzlicher Zeilenabstand des int8-Bilds fuer den eigenen GEMM (w8a8.paneel_abstand)."""
     import ctypes
 
     import gate_res
 
     gate_res._init()
-    n = y13.shape[0]
     vp = ctypes.c_void_p
-    x8 = torch.empty(n, FF, device=y13.device, dtype=torch.int8)
-    sx = torch.empty(n, device=y13.device, dtype=torch.float32)
-    args = [vp(y13.data_ptr()), ctypes.c_longlong(0), ctypes.c_int(0), vp(y13.data_ptr()),
-            ctypes.c_longlong(y13.stride(0)), ctypes.c_int(FF), vp(x8.data_ptr()), vp(sx.data_ptr()),
-            ctypes.c_int(1 if had else 0)]
-    a = (vp * len(args))(*[ctypes.cast(ctypes.byref(v), vp) for v in args])
-    rc = gate_res._k["hip"].hipModuleLaunchKernel(gate_res._k["swiglu_quant"], n, 1, 1, 256, 1, 1, 0,
-                                                  vp(torch.cuda.current_stream().cuda_stream), a, None)
-    if rc != 0:
-        raise RuntimeError(f"swiglu_quant: rc={rc}")
-    return x8, sx
+    pa = [vp(y13.data_ptr()), ctypes.c_longlong(0), ctypes.c_int(0), vp(y13.data_ptr()),
+          ctypes.c_longlong(y13.stride(0)), ctypes.c_int(FF)]
+    return gate_res.swiglu_quant(pa, y13.shape[0], FF, had, y13.device, abstand)
 
 
 def _swiglu_fp16(y13: Tensor) -> Tensor:
@@ -424,7 +416,7 @@ def block_fusioniert(b: Block, h: Tensor, cos: Tensor, sin: Tensor, s_msa, g_msa
     if i8:
         x8, sx = ik.rms_mod(h, b.ffn_norm1.weight, s_mlp, 1e-5, True, getattr(m.w13, "_had", False))
         y13 = w8a8.linear_vorquant(x8, sx, m.w13._w8, m.w13._sw)
-        g8, gs = _swiglu_quant(y13, getattr(m.w2, "_had", False))
+        g8, gs = _swiglu_quant(y13, getattr(m.w2, "_had", False), w8a8.paneel_abstand(m.w2._w8, FF))
         del y13
         y32 = w8a8.gemm_i8(g8, m.w2._w8)
         ik.nachnorm(h, b.ffn_norm2.weight, g_mlp, 1e-5, y32=y32, sx=gs, sw=m.w2._sw)
