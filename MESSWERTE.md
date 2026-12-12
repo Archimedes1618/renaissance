@@ -888,6 +888,93 @@ Messungen (eine MI60):
   720p/81 Frames ist die Attention selbst nicht dünn genug, um mit sparse nahe an superspeed zu bleiben.
   Längere Folgen (Wan 121 Frames, LongCat 37k Token) könnten dünner sein; nicht gemessen.
 
+### 4.15 ZAYA1.5-8B-Diffusion im normalen Modus (12.12.2026, eine MI60)
+
+Zyphra/ZAYA1.5-8B-Diffusion (Apache 2.0, 19,1 GB, `D:\models\zaya1.5-8b-diffusion`): MoE, 40 Schichten, je 16
+Experten (top-1, dazu ein Leer-Experte), CCA-Attention (8/2 Köpfe, hd 128, kleine Faltungen über q/k), Vokabular 262k.
+8,8 Mrd. Parameter, aktiv je Token 0,75 Mrd. plus 0,54 Mrd. Ausgabekopf. Geladen über transformers 5.17 (eingebautes
+`zaya`, kein `trust_remote_code`), fp16, 16,5 GiB. Der selbstspekulative „Diffusions“-Modus (Entwurfsköpfe) läuft nur
+in Zyphras vLLM-Images und ist hier nicht gemessen.
+
+**fp16-Falle:** In Schicht 0 haben die Keys eines Kopfes Vektornormen bis ~1,15·10⁵ (> fp16-Max 65504). In
+`ZayaQKNorm` wird die Norm in fp16 unendlich, der Key wird 0, die Ausgabe ist Unsinn. Mit QK-Norm in fp32 (übrige
+Werte bleiben fp16) stimmt fp16 mit bf16 überein (je Modul ~5 % rel., bf16-Rauschen; gleiche Top-Token).
+Außerdem muss transformers' `caching_allocator_warmup` aus (ein 16,5-GiB-Block, den ZLUDA ablehnt).
+
+**Antworten** (gierig, fp16 + QK-Norm fp32): Zugfrage 215 min, Fibonacci-Code, GSM8K-Beispiel 72 (auch mit Denken),
+alle richtig.
+
+**Tempo mit dem transformers-Code:** 3,7–4,2 tok/s (228–267 ms je Token), Prefill 44 Token 0,3–0,4 s.
+
+| Ursache | Messung |
+|---|---|
+| Kernelstarts | nicht der Engpass: 2,5 µs je `hipModuleLaunchKernel` (ctypes), 6,6–8,6 µs je kleiner torch-Operation |
+| rocBLAS bei M = 1 | Hauptengpass, siehe Tabelle unten |
+| Faltungen ohne cuDNN | `_slow_conv2d_forward` 10 Aufrufe je Schicht (grouped conv in Schleife) |
+| Experten-Schleife | `nonzero`/`where` synchronisieren je Schicht |
+| GEMV-Gerüst mit torch | nur die nötigen GEMVs (~360 Kernel) 34,8 ms je Token = 29 tok/s |
+
+GEMV fp16 (M = 1), rocBLAS über `F.linear` gegen einfachen eigenen Kernel (eine Wavefront je Zeile, 16-B-Lasten):
+
+| Form | rocBLAS | eigen |
+|---|---|---|
+| Ausgabekopf 262272×2048 | 5190 µs, 207 GB/s | 1282 µs, 838 GB/s |
+| Experte gate_up 4096×2048 | 103 µs, 163 GB/s | 31 µs, 538 GB/s |
+| Experte down 2048×2048 | 99 µs, 85 GB/s | 18 µs, 462 GB/s |
+| qkv 1536×2048 | 91 µs, 69 GB/s | 17 µs, 377 GB/s |
+| o_proj 2048×1024 | 134 µs, 31 GB/s | 8 µs, 504 GB/s |
+| Router down 256×2048 | 259 µs, 4 GB/s | 5 µs, 201 GB/s |
+
+**Abschätzung (nicht gemessen):** Ein eigener Decode-Pfad mit diesen GEMVs und ~10 Kerneln je Schicht käme auf
+~120 µs je Schicht + 1,3 ms Kopf ≈ 6 ms je Token, also ~150 tok/s in fp16; mit int8-Gewichten mehr. Bei langem Kontext
+kommt der K/V-Cache hinzu (40 KiB je Token). Der Diffusions-Modus (24 Positionen je Pass, im Mittel ~13 der 16
+Experten berührt, 3,2 Token je Pass) liest je Pass etwa 5x so viele Gewichte; bei einer Anfrage auf der MI60 ist davon
+kaum Gewinn zu erwarten.
+
+Quelle: `scripts\zaya_probe.py` (Teile `chat`, `zeiten`, `diag`, `spur`, `profil`, `geruest`, `bytes`; `FT_ZAYA_DTYPE=bf16`
+für die Referenz), `scripts\zaya_gemv_probe.py`.
+
+**Eigener Decode-Pfad `scripts\zaya_schnell.py` (12.12.2026):** ein Token je Schritt mit eigenen HIP-Kerneln
+(hipRTC, Start über ctypes mit einmal gebauten Argumenten), Zustand fest auf der Karte (K/V-Cache, Faltungs- und
+v-Ringpuffer, Position), keine Synchronisation bis zum Argmax. Je Schicht 14 Kernel: RMSNorm, qkv-GEMV, CCA-Faltung
+mit Residualpfaden, QK-Norm (fp32) + partielle RoPE + K/V schreiben, Flash-Decoding (Abschnitte zu 64 Keys) +
+Zusammenführung, o_proj mit Residual-Skalierung, RMSNorm, Router (down, fc1, fc2, Auswahl), Experte gate_up mit
+Index auf der Karte, Experte down mit Gewicht und Residual-Skalierung. Zwischenwerte fp32. Prefill vorerst Token für
+Token (~4–5 ms je Token). Optional `int8=True`: Gewichte von qkv, o_proj, Experten und Ausgabekopf int8 je Zeile
+(nur Gewichte, Aktivierungen fp16), +8,6 GB.
+
+| Stand | Decode (Kontext ~250) | Argmax gleich transformers fp16 |
+|---|---|---|
+| transformers fp16 | 3,7–4,2 tok/s | – |
+| erste Fassung | 98,7 tok/s (10,1 ms) | 547/548 |
+| Zeilen je Wavefront 1, Attention 8 Köpfe × 64 Keys | 114 tok/s | 199/199 |
+| Router in drei Kernel geteilt (ein Block war latenzgebunden, ~50 µs) | 148 tok/s (6,8 ms) | 199/199 |
+| **int8-Gewichte** | **195 tok/s (5,1 ms)** | 498/501 |
+
+Profil int8 (µs je Token, Summe 4,8 ms): Kopf 727 (~740 GB/s), Experte gate_up 666, Experte down 449, Attention 411,
+qkv 367, CCA-Faltung 341, Router 692 (drei Kernel), o_proj 283, Router-down 212, Rest (QK, Zusammenführung, zwei
+RMSNorm) ~600. Ab hier sind die kleinen Kernel (~3,5 µs Mindestdauer je Start) ein Viertel der Zeit; Fusion wäre
+der nächste Schritt.
+
+GSM8K-200 (gierig, `scripts\zaya_bench.py`, Ergebnisse `output\zaya_bench_*.jsonl`):
+
+| Lauf | richtig | an der Grenze | Decode |
+|---|---|---|---|
+| fp16, ohne Denken, 512 Token | 113/200 | 104 | 142 tok/s |
+| fp16, ohne Denken, 1536 Token | 152/200 = 76 % | 54 | 137 tok/s |
+| int8, ohne Denken, 1536 Token (nur 107 Aufgaben, abgebrochen) | 81/107 (fp16 auf denselben: 84) | 33 (fp16: 24) | 179 tok/s |
+| **int8, mit Denken, 4096 Token** | **168/200 = 84 %** | 34 (davon 4 richtig) | 173 tok/s, Mittel 1589 Token |
+| **int8, mit Denken, 4096 Token, Sampling T 0,6 / top_p 0,95** | **170/200 = 85 %** | 28 (davon 3 richtig) | 162 tok/s, Mittel 1597 Token |
+
+Mit Denken sind 164 der 166 fertigen Antworten richtig (98,8 %); die Fehler kommen fast nur von Antworten, die die
+Grenze erreichen. Diese prüfen endlos nach („But we must check …“), meist bei mehrdeutig formulierten Aufgaben.
+Sampling (`ZayaSchnell.ziehen`: Temperatur, top_p über die 256 wahrscheinlichsten Token, normiert gegen die volle
+Softmax, Gumbel-Max, Seed je Aufgabe) ändert daran wenig: 85 % statt 84 %, 28 statt 34 an der Grenze, 167/172 der
+fertigen richtig; 9 Aufgaben nur mit Sampling richtig, 7 nur gierig. Kosten 0,6 ms je Token (davon `torch.topk` über
+262k Token 0,32 ms): 175 statt 195 tok/s bei kurzem Kontext.
+fp16 mit Denken ist nicht gemessen; int8 gegen fp16 ohne Denken liegt im Rauschen (3 Aufgaben Unterschied auf 107,
+aber int8 erreicht öfter die Grenze). Auch ohne Denken argumentiert das Modell ausführlich (Mittel 384 Token bei 512).
+
 ## 5. Bildzeiten distilled (`klein-4b`, ohne CFG, Guidance wirkungslos)
 
 2048 px, LoRA v4ext/v4ext2-Endstand, Nachbau der RTX-Sheets (`api\test_nachbau_xl64.py`, `test_nachbau_auftraege.py`).
