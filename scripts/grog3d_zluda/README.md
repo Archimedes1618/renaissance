@@ -29,11 +29,11 @@ scripts\grog3d_zluda\lauf.ps1 -Karte 1 -Textur -Aus D:\models\grog3d\aus\room_vo
 |---|---|
 | Modelle laden | 72 s |
 | Geometrie (VGGT-Ω, SS-Flow, Geo-Flow, Shape-Decoder, Mesh) | 93 s |
-| Mesh-Reparatur (CPU) | 90 s |
+| Mesh-Reparatur mit Narrow-Band-Remesh | 101 s |
 | Textur-Modelle laden | 29 s |
-| Shape-Encoder + Textur-Flow | 36 s |
-| Backen (PBR dekodieren, UV, Rasterisieren) | 44 s |
-| **gesamt** | **381 s** |
+| Shape-Encoder + Textur-Flow | 43 s |
+| Backen (PBR dekodieren, UV, Rasterisieren) | 45 s |
+| **gesamt** | **401 s** |
 
 Speicherspitze 25,9 GB reserviert (Reparatur), Geometrie 20,3 GB. Ergebnis: Mesh mit 3,6 Mio. Faces und GLB mit
 391 000 Faces und 2048²-PBR-Textur. Geometrie von Lauf zu Lauf im Rauschen (Chamfer 0,21–0,22 % der Diagonale).
@@ -46,6 +46,11 @@ Beschleunigungen gegenüber dem ersten lauffähigen Stand (31 min nur Geometrie)
   530 ms statt 46 ms je Block); Linear-Gewichte fp16.
 - UV-Abwicklung in Gruppen-Atlanten auf 24 CPU-Prozessen (`shim\cumesh\uv_gruppen.py`, nach Metas
   `trellis2_cuda`-Verfahren): 6,5 s statt 1141 s für einen seriellen xatlas-Lauf.
+
+Narrow-Band-Remesh (`shim\cumesh\remeshing.py`, Dual Contouring wie CuMesh, Hash-Lookups über sortierte
+int64-Schlüssel): 512³, 4,3 Mio. Band-Voxel in 7,6 s; nach der Reparatur 3 937 offene Kanten statt 103 492 ohne
+Remesh, 0 nicht-mannigfaltige, Chamfer zum Rohmesh 0,190 % (ohne Remesh 0,179 %). `FT_GROG_REMESH=0` schaltet ab.
+`remesh_probe.py` führt die Reparatur allein aus.
 
 ## ZLUDA-Befunde
 
@@ -61,7 +66,6 @@ Beschleunigungen gegenüber dem ersten lauffähigen Stand (31 min nur Geometrie)
 
 ## Grenzen
 
-- Narrow-Band-Remesh (`cumesh.remeshing.remesh_narrow_band_dc`) ist nicht portiert, das Mesh wird durchgereicht.
 - Getestet ist die Einzelwürfel-Textur (`texture_single`), nicht die Kachel-Textur großer Szenen.
 - `shim\spconv_kern.py` (Sparse-Faltung als Kernel) bringt im echten Lauf nichts und ist aus
   (`FT_GROG_SPCONV_KERN=1`).

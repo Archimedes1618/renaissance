@@ -256,9 +256,22 @@ class cuBVH:  # noqa: N801  (Name wie in CuMesh)
             self._baum = cKDTree(self.v[self.f].mean(1).cpu().numpy())
         return self._baum
 
+    STUECK = int(os.environ.get("FT_GROG_BVH_STUECK", str(1 << 20)))
+
     @torch.no_grad()
     def unsigned_distance(self, points, return_uvw=False):
+        """In Stuecken zu STUECK Punkten (der Remesh fragt zig Millionen Punkte ab; grosse Kopien zwischen Karte
+        und Hauptspeicher sind unter ZLUDA heikel)."""
         t0 = time.time()
+        teile = [self._abfrage(points[i:i + self.STUECK]) for i in range(0, points.shape[0], self.STUECK)]
+        _t("naechster Punkt", t0)
+        if not teile:
+            leer = points.new_zeros(0)
+            return (leer, leer.long(), points.new_zeros(0, 3)) if return_uvw else (leer, leer.long())
+        d, f, uvw = (torch.cat(x) for x in zip(*teile))
+        return (d, f, uvw) if return_uvw else (d, f)
+
+    def _abfrage(self, points):
         _, kand = self.baum.query(points.detach().cpu().numpy(), k=self.K, workers=-1)
         kand = torch.as_tensor(kand, device=points.device).long()        # [P, K]
         best_d = torch.full((points.shape[0],), float("inf"), device=points.device)
@@ -273,10 +286,7 @@ class cuBVH:  # noqa: N801  (Name wie in CuMesh)
             best_d = torch.where(besser, d, best_d)
             best_f = torch.where(besser, fi, best_f)
             best_uvw = torch.where(besser[:, None], uvw, best_uvw)
-        _t("naechster Punkt", t0)
-        if return_uvw:
-            return best_d.sqrt(), best_f, best_uvw
-        return best_d.sqrt(), best_f
+        return best_d.sqrt(), best_f, best_uvw
 
 
 def _naechster_punkt(p, a, b, c):
