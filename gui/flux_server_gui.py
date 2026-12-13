@@ -531,6 +531,14 @@ class KartenWidget(QtWidgets.QFrame):
 
 
 # ------------------------------------------------------------------------------------------------ Einstellungen
+# Model per card at server start (api\\worker.py: "flux2" = the FLUX.2 4B model of the config, "none", FLUX.2 4B
+# variants and the pipeline models that stay resident)
+STARTMODELLE = [("FLUX.2 klein base 4B (default)", "flux2"), ("Nothing – load on the first job", "none"),
+                ("FLUX.2 klein 4B (distilled)", "flux2-klein-4b"), ("FLUX.2 klein 9B", "flux2-klein-9b"),
+                ("FLUX 3 Image Klein", "flux3-image-klein"), ("Ideogram 4.6 dev", "ideogram-4.6-dev"),
+                ("FLUNG 8B (chat)", "flung-8b"), ("ZAYA1.5 8B (chat)", "zaya1.5-8b")]
+
+
 class EinstellungenSeite(QtWidgets.QWidget):
     gespeichert = Signal(bool)  # True = danach neu starten
 
@@ -554,6 +562,34 @@ class EinstellungenSeite(QtWidgets.QWidget):
             self.karten[idx] = cb
             gl.addWidget(cb)
         gl.addStretch()
+        lay.addWidget(g)
+
+        # models on the cards (config.json "model_residency", read by api\\worker.py)
+        g = QtWidgets.QGroupBox("Models on the cards")
+        f = QtWidgets.QFormLayout(g)
+        self.halten = QtWidgets.QCheckBox("Keep models loaded after a job")
+        self.halten.setToolTip("On: the model stays on the card, the next job with it starts at once (default).\n"
+                               "Off: the card is freed after every image, video or 3D job (chat models stay until the "
+                               "idle timeout, otherwise every message would load the model again).")
+        f.addRow("After a job", self.halten)
+        self.leerlauf = QtWidgets.QSpinBox()
+        self.leerlauf.setRange(0, 7 * 24 * 3600)
+        self.leerlauf.setSingleStep(60)
+        self.leerlauf.setSuffix(" s")
+        self.leerlauf.setSpecialValueText("never")
+        self.leerlauf.setToolTip("Free the card after this many seconds without a job (0 = never).")
+        f.addRow("Unload when idle for", self.leerlauf)
+        self.startmodell = {}
+        for idx, bus, name in KARTEN:
+            cb = QtWidgets.QComboBox()
+            for text, wert in STARTMODELLE:
+                cb.addItem(text, wert)
+            cb.setToolTip("Loaded when the server starts. Jobs (GUI and API) always load the model they need; this "
+                          "only decides what is ready right away.")
+            self.startmodell[idx] = cb
+            f.addRow(f"Card {idx} at server start", cb)
+        f.addRow("", dim("Keep loaded and the idle time apply when you save; the start models at the next server "
+                         "start. Grog3D, Wan and LongCat load per job and are not kept."))
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("Server")
@@ -684,6 +720,12 @@ class EinstellungenSeite(QtWidgets.QWidget):
         self.port.setValue(int(cfg.get("port", 8888)))
         self.lora_cache.setValue(int(cfg.get("lora_cache_per_worker", 2)))
         self.reserve.setValue(float(cfg.get("vram_reserve_gb", 2.0)))
+        res = cfg.get("model_residency") or {}
+        self.halten.setChecked(bool(res.get("keep_loaded", True)))
+        self.leerlauf.setValue(int(float(res.get("idle_unload_s") or 0)))
+        start = res.get("startup") or {}
+        for idx, cb in self.startmodell.items():
+            cb.setCurrentIndex(max(0, cb.findData(str(start.get(str(idx), "flux2")))))
         self.ordner.clear()
         for d in cfg.get("lora_dirs", []):
             self.ordner.addItem(d)
@@ -711,6 +753,10 @@ class EinstellungenSeite(QtWidgets.QWidget):
                     "port": self.port.value(), "lora_cache_per_worker": self.lora_cache.value(),
                     "vram_reserve_gb": round(self.reserve.value(), 1),
                     "lora_dirs": [self.ordner.item(i).text() for i in range(self.ordner.count())]})
+        res = dict(cfg.get("model_residency") or {})
+        res.update({"keep_loaded": self.halten.isChecked(), "idle_unload_s": self.leerlauf.value(),
+                    "startup": {str(idx): cb.currentData() for idx, cb in self.startmodell.items()}})
+        cfg["model_residency"] = res
         dflt = dict(cfg.get("defaults", {}))
         g = self.groesse.currentData()
         dflt.update({"steps": self.steps.value(), "guidance": round(self.guidance.value(), 2), "width": g, "height": g})

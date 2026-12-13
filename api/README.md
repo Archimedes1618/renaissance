@@ -67,6 +67,7 @@ C:\flux-train\api\start_api.ps1
 | `defaults.ref_cache` | Standard für den Auftragsparameter `ref_cache` (fehlt = 0 = aus; erlaubt 2 oder 4, siehe unten) |
 | `defaults.ref_max_pixels` | Standard für `ref_max_pixels` (fehlt = 1048576 = 1 MP; `0` = ohne Grenze wie vor dem 09.12.2026, siehe unten) |
 | `vram_reserve_gb` | VRAM, das PyTorch nicht nutzen darf (Standard 2). Ohne Grenze lagert der AMD-Treiber bei vollem VRAM in den Arbeitsspeicher aus: System wird zäh, Ergebnis NaN |
+| `model_residency` | Modelle auf den Karten (seit 13.12.2026): `keep_loaded` (Standard `true`; `false` = Karte nach jedem Bild-, Video- oder 3D-Auftrag freigeben, Chat-Modelle bleiben bis zum Leerlauf-Timeout), `idle_unload_s` (Karte nach so vielen Sekunden ohne Auftrag freigeben, `0` = nie), `startup` (Modell je Kartennummer beim Worker-Start, z. B. `{"0": "ideogram-4.6-dev", "1": "none"}`; erlaubt: `none`, `flux2` = das FLUX.2-4B-Modell aus `model`, `flux2-klein-4b`, `flux2-klein-9b`, `flux3-image-klein`, `ideogram-4.6-dev`, `flung-8b`, `zaya1.5-8b`; fehlt eine Karte: `flux2` wie bisher). `keep_loaded` und `idle_unload_s` gelten ab dem Speichern, `startup` ab dem nächsten Serverstart. Aufträge laden immer, was sie brauchen; die Kartenzuordnung bevorzugt eine Karte, die das Modell schon geladen hat |
 
 Nach Änderungen den Server neu starten.
 

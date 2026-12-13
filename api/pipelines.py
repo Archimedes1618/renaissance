@@ -944,6 +944,8 @@ def ein_auftrag(t):
     _AKTUELL["id"] = t.get("task_id")
     try:
         meta = PIPELINES[t["model"]](t)
+        if t.get("task_id") == "vorladen" and torch.cuda.is_initialized():   # worker start: report this process's VRAM
+            meta = {**(meta or {}), "vram_gb": round(torch.cuda.memory_reserved() / 2**30, 1)}
         melde(event="done", meta=meta)
         return True
     except modelle.ModellFehlt as e:

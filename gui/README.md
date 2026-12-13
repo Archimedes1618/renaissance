@@ -51,6 +51,11 @@ Always start it as a normal user, never as administrator.
 - **Settings:** written to `api\config.json`. A `config.json.bak` is kept first, and the API key and unknown fields
   are preserved. The options are:
   - which cards to use,
+  - models on the cards: keep them loaded after a job (off: the card is freed after every image, video or 3D job;
+    chat models stay until the idle time), unload after a set idle time, and which model each card loads when the
+    server starts (nothing, FLUX.2 4B as before, or a favourite such as Ideogram or ZAYA). Keep loaded and the idle
+    time apply on Save; the start models at the next server start. Jobs from the GUI and the API always load what
+    they need,
   - precision, network reachability and port,
   - LoRA folders, LoRA cache and VRAM reserve,
   - FLUX.2 defaults.

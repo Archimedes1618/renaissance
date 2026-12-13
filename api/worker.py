@@ -555,8 +555,23 @@ def main():
         return v
 
     belegt = 0.0
-    if not flux2_fehlt:
-        flux2_laden(m["model_version"])
+    karte_nr = os.environ.get("HIP_VISIBLE_DEVICES", str(a.wid))
+    start = residenz(a.config)["startup"].get(karte_nr, "flux2")   # "flux2": the "model" block, as before 13.12.2026
+    start_version = m["model_version"] if start == "flux2" else FLUX2_START.get(start)
+    if start_version and start_version not in dit_pfade:
+        log(f"Startmodell {start} ist nicht eingerichtet - lade {m['model_version']}")
+        start_version = m["model_version"]
+    if start == "none":
+        log("Startmodell: keins (Modelle werden beim ersten Auftrag geladen)")
+    elif start in VORLADBAR:
+        srv.post("register", {"state": "warmup", "info": {"gpu": name, "pci_bus": bus, "pid": os.getpid()}})
+        t0 = time.time()
+        vram = pipeline_vorladen(start, a.wid)
+        if vram is not None:
+            belegt = vram   # reported by the pipeline process (ZLUDA's mem_get_info only sees this process)
+            log(f"Startmodell {start} geladen und aufgewaermt in {time.time() - t0:.0f} s, belegt {belegt:.1f} GB")
+    elif start_version and not flux2_fehlt:
+        flux2_laden(start_version)
         kodiere.text_embedder = F["te"]  # fuer den Notfallweg beim Dekodieren (Auslagern bei Speichermangel)
         belegt = torch.cuda.memory_allocated(device) / 2**30
         # Aufwaermen: ein Mini-Bild (256 px, 2 Schritte, mit Referenzbild) vor "ready". Fehlen Kernel im ZLUDA-Cache,
@@ -576,34 +591,7 @@ def main():
                                                       "vram_used_gb": round(belegt, 1), "precision": praezision,
                                                       "flux2_missing": flux2_fehlt}})
 
-    weg_seit = None
-    while True:
-        geladen = F.get("version") or PP.get("model")
-        try:
-            antw = srv.post("next", {"lora_cache": F["schalter"].cache_sigs() if F else [], "dit": geladen,
-                                     "lora_aktiv": F["schalter"].gemergte_sigs() if F else None,
-                                     "card_free": not F and not PP}, timeout=60)
-            weg_seit = None
-        except requests.RequestException as e:
-            weg_seit = weg_seit or time.time()
-            if time.time() - weg_seit > 120:
-                log("Server seit 2 min nicht erreichbar - Worker beendet sich")
-                return
-            log("Server nicht erreichbar:", e)
-            time.sleep(3)
-            continue
-        if antw.get("shutdown"):
-            log("Beenden auf Anweisung des Servers")
-            pipeline_stoppen()
-            return
-        if antw.get("release"):  # another worker borrows this card for a two-card job
-            log("Card lent to a two-card job: freeing everything on it")
-            flux2_freigeben()
-            pipeline_stoppen()
-            continue
-        auftrag = antw.get("task")
-        if not auftrag:
-            continue
+    def arbeite(auftrag):
         tid = auftrag["task_id"]
         wunsch = auftrag.get("model") or m["model_version"]
         try:
@@ -612,7 +600,7 @@ def main():
                 flux2_freigeben()
                 ergebnis = pipeline_lauf(auftrag, srv)
                 srv.post("done", {"task_id": tid, **ergebnis})
-                continue
+                return
             if wunsch not in dit_pfade:
                 raise RuntimeError(f"Model {wunsch!r} is not set up in the worker" if not flux2_fehlt
                                    else flux2_fehlt)
@@ -652,6 +640,137 @@ def main():
             if "HIP" in str(e) or "CUDA error" in str(e):
                 log("GPU-Fehler - Worker beendet sich, der Server startet ihn neu")
                 sys.exit(3)
+
+
+    weg_seit = None
+    aktiv_seit = time.time()   # last end of a job (idle timeout)
+
+    def entladen(grund):
+        if F or PP:
+            log(f"Karte freigegeben ({grund}): {F.get('version') or PP.get('model')}")
+            flux2_freigeben()
+            pipeline_stoppen()
+
+    while True:
+        res = residenz(a.config)
+        if res["idle_unload_s"] and (F or PP) and time.time() - aktiv_seit > res["idle_unload_s"]:
+            entladen(f"{res['idle_unload_s']:.0f} s ohne Auftrag")
+        geladen = F.get("version") or PP.get("model")
+        try:
+            antw = srv.post("next", {"lora_cache": F["schalter"].cache_sigs() if F else [], "dit": geladen,
+                                     "lora_aktiv": F["schalter"].gemergte_sigs() if F else None,
+                                     "card_free": not F and not PP}, timeout=60)
+            weg_seit = None
+        except requests.RequestException as e:
+            weg_seit = weg_seit or time.time()
+            if time.time() - weg_seit > 120:
+                log("Server seit 2 min nicht erreichbar - Worker beendet sich")
+                return
+            log("Server nicht erreichbar:", e)
+            time.sleep(3)
+            continue
+        if antw.get("shutdown"):
+            log("Beenden auf Anweisung des Servers")
+            pipeline_stoppen()
+            return
+        if antw.get("release"):  # another worker borrows this card for a two-card job
+            log("Card lent to a two-card job: freeing everything on it")
+            flux2_freigeben()
+            pipeline_stoppen()
+            continue
+        auftrag = antw.get("task")
+        if not auftrag:
+            continue
+        try:
+            arbeite(auftrag)
+        finally:
+            aktiv_seit = time.time()
+            # keep_loaded off: free the card after every image/video/3D job; chat models stay (else every message
+            # would load the model again) until the idle timeout
+            if not residenz(a.config)["keep_loaded"] and auftrag.get("kind") != "text":
+                entladen("keep_loaded aus")
+
+
+# --- models on the card (since 13.12.2026): settings "model_residency" in config.json -------------------------------
+# Read again whenever config.json changes (Settings tab: Save), so keep_loaded and idle_unload_s apply without a
+# restart; "startup" applies at the next worker start.
+VORLADBAR = {"flux2-klein-9b": "image", "flux3-image-klein": "image", "ideogram-4.6-dev": "image",
+             "flung-8b": "text", "zaya1.5-8b": "text"}   # pipeline models that stay resident and can be preloaded
+FLUX2_START = {"flux2-klein-base-4b": "klein-base-4b", "flux2-klein-4b": "klein-4b"}
+_RESIDENZ = {"mtime": None, "wert": {}}
+
+
+def residenz(cfg_pfad):
+    """{"keep_loaded": bool, "idle_unload_s": float, "startup": {card: model}} from config.json (cached by mtime)."""
+    try:
+        mt = os.path.getmtime(cfg_pfad)
+        if mt != _RESIDENZ["mtime"]:
+            with open(cfg_pfad, encoding="utf-8-sig") as f:
+                r = json.load(f).get("model_residency") or {}
+            _RESIDENZ["wert"] = {"keep_loaded": bool(r.get("keep_loaded", True)),
+                                 "idle_unload_s": max(0.0, float(r.get("idle_unload_s") or 0)),
+                                 "startup": {str(k): str(v) for k, v in (r.get("startup") or {}).items()}}
+            _RESIDENZ["mtime"] = mt
+    except (OSError, ValueError, TypeError) as e:
+        log(f"model_residency in config.json nicht lesbar ({e}) - Standard: geladen lassen, kein Leerlauf-Entladen")
+        _RESIDENZ["wert"] = {"keep_loaded": True, "idle_unload_s": 0.0, "startup": {}}
+        _RESIDENZ["mtime"] = None
+    return _RESIDENZ["wert"]
+
+
+def pipeline_vorladen(mid, wid, max_s=1800):
+    """Loads a resident pipeline model at worker start: starts its process and runs a tiny job (image 256 px,
+    2 steps; chat 1 token) whose result is discarded. Nothing goes to the server. Returns the VRAM (GB) the
+    pipeline process holds, or None on failure."""
+    import queue
+
+    if PP.get("model") != mid:
+        pipeline_stoppen()
+        _pipeline_starten(mid)
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    if VORLADBAR[mid] == "text":
+        t = {"task_id": "vorladen", "model": mid, "kind": "text", "messages": [{"role": "user", "content": "Hi"}],
+             "max_tokens": 1, "steps": 1, "stage": "speed", "meta": {}}
+    else:
+        t = {"task_id": "vorladen", "model": mid, "kind": "image", "prompt": "warmup", "negative_prompt": "",
+             "seed": 0, "width": 256, "height": 256, "steps": 2, "guidance": 1.0, "turbo": "speed",
+             "ref_images": [], "out_path": os.path.join(log_dir, f"vorladen_{wid}.png"), "meta": {}}
+    proc, zeilen = PP["proc"], PP["zeilen"]
+    try:
+        proc.stdin.write(json.dumps(t, ensure_ascii=True) + "\n")
+        proc.stdin.flush()
+    except OSError as e:
+        log(f"Vorladen {mid}: Prozess nicht erreichbar ({e})")
+        PP.clear()
+        return None
+    ende = time.time() + max_s
+    while time.time() < ende:
+        try:
+            z = zeilen.get(timeout=30)
+        except queue.Empty:
+            continue
+        if z is None:
+            log(f"Vorladen {mid}: Prozess beendet sich ohne Ergebnis")
+            PP.clear()
+            return None
+        if not z.strip().startswith("{"):
+            if z.strip():
+                log("pipeline:", z.rstrip())
+            continue
+        try:
+            ev = json.loads(z)
+        except ValueError:
+            continue
+        if ev.get("task_id") != "vorladen":
+            continue
+        if ev.get("event") == "done":
+            return float((ev.get("meta") or {}).get("vram_gb") or 0.0)
+        if ev.get("event") == "error":
+            log(f"Vorladen {mid} fehlgeschlagen: {ev.get('message')}")
+            return None
+    log(f"Vorladen {mid}: keine Antwort nach {max_s} s - Prozess beendet")
+    pipeline_stoppen()
+    return None
 
 
 PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "ideogram-4.6-dev", "wan22-ti2v-5b", "longcat-avatar-1.6",

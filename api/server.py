@@ -59,6 +59,12 @@ STANDARD_CONFIG = {
     "lora_cache_per_worker": 2,
     "vram_reserve_gb": 2.0,  # so viel VRAM bleibt fuer Treiber/ZLUDA frei; darueber gibt PyTorch OutOfMemoryError
     "max_upload_gb": 4,
+    # Models on the cards (since 13.12.2026, api\\worker.py residenz): keep_loaded = models stay on the card after a
+    # job (off: freed after every image/video/3D job; chat models stay until the idle timeout); idle_unload_s = free
+    # the card after this many seconds without a job (0 = never); startup = model per card index loaded at worker
+    # start ("none", "flux2-klein-base-4b", "flux2-klein-4b" or a preloadable model of api\\pipelines.py; missing card
+    # = the FLUX.2 4B model of the "model" block, as before). Jobs always load what they need, whatever is preloaded.
+    "model_residency": {"keep_loaded": True, "idle_unload_s": 0, "startup": {}},
     # Negativ-Prompt "" wie diffusers Flux2KleinPipeline (seit 29.11.2026; vorher " ", siehe api\README.md)
     "defaults": {"steps": 20, "guidance": 5.0, "width": 1024, "height": 1024, "negative_prompt": "", "vae": "fp16",
                  "ref_max_pixels": 1048576},
