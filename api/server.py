@@ -325,12 +325,14 @@ def _audio_speichern(daten):
 
 
 # Stages per model family: LongCat does not fit on one card with fp16 weights (hd/hdfast/quality)
-MEDIA_STUFEN = {"image": TURBO_STUFEN, "video": TURBO_STUFEN, "avatar": ("speed", "superspeed")}
-MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed"}
+MEDIA_STUFEN = {"image": TURBO_STUFEN, "video": TURBO_STUFEN, "avatar": ("speed", "superspeed"), "3d": ("standard",)}
+MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed", "3d": "standard"}
+ENDUNG = {"video": ".mp4", "avatar": ".mp4", "3d": ".glb"}  # result file per kind (default .png)
 
 
 def baue_media_tasks(body, job_id, mid):
-    """Jobs for the models of api\\pipelines.py (FLUX.2 klein 9B, FLUX 3, Wan 2.2, LongCat avatar): one task per seed."""
+    """Jobs for the models of api\\pipelines.py (FLUX.2 klein 9B, FLUX 3, Wan 2.2, LongCat avatar, Grog3D): one task
+    per seed."""
     kat = modelle.MODELLE[mid]
     art = kat["aufgabe"]
     if art == "text":
@@ -341,6 +343,8 @@ def baue_media_tasks(body, job_id, mid):
     prompt = body.get("prompt")
     if art == "avatar" and not (isinstance(prompt, str) and prompt.strip()):
         prompt = "A person is talking naturally, looking at the camera."
+    if art == "3d" and not (isinstance(prompt, str) and prompt.strip()):
+        prompt = "3D reconstruction from photos"
     if not isinstance(prompt, str) or not prompt.strip():
         raise HTTPException(400, "prompt missing")
     seeds = _als_liste(body.get("seeds")) or _als_liste(body.get("seed")) or [secrets.randbelow(2**32)]
@@ -401,6 +405,15 @@ def baue_media_tasks(body, job_id, mid):
             raise HTTPException(400, "Wan takes at most one start image (init_image) for image-to-video")
         if bilder:  # image-to-video: the image becomes the first frame (scaled and center-cropped to the size)
             refs.append(_ref_speichern(bilder[0]))
+    elif art == "3d":  # Grog3D: 1-16 photos -> GLB (api\\pipelines.py grog3d)
+        bilder = (_als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []) + \
+            (_als_liste(body.get("reference_images")) or [])
+        if not 1 <= len(bilder) <= 16:
+            raise HTTPException(400, "Grog3D needs 1 to 16 photos (reference_images)")
+        for b in bilder:
+            refs.append(_ref_speichern(b))
+        params["texture"] = body.get("texture") in (True, "true", "1", 1, "yes")
+        params["steps"] = 1000  # progress in thousandths of the whole run (the runner reports its stages)
     else:  # avatar
         bilder = (_als_liste(body.get("init_image")) or []) + (_als_liste(body.get("reference_images")) or [])
         if len(bilder) != 1:
@@ -418,7 +431,7 @@ def baue_media_tasks(body, job_id, mid):
     if body.get("two_cards") in (True, "true", "1", 1):
         karten = 2
     if karten == 2:
-        if art == "image":
+        if art in ("image", "3d"):
             raise HTTPException(400, "two cards are only used for video (Wan CFG) and avatar (LongCat context parallel)")
         if art == "video" and params["guidance"] == 1.0:
             raise HTTPException(400, "two cards only help Wan with guidance above 1 (the second card runs the "
@@ -995,7 +1008,7 @@ async def i_next(req: Request):
                 bid = uuid.uuid4().hex
                 tag = time.strftime("%Y-%m-%d")
                 art = t["params"].get("kind", "image")
-                out = os.path.join(CFG["output_dir"], tag, f"{bid}{'.mp4' if art in ('video', 'avatar') else '.png'}")
+                out = os.path.join(CFG["output_dir"], tag, f"{bid}{ENDUNG.get(art, '.png')}")
                 t.update(status="running", worker=wid, started=time.time(), image_id=None, pending_image=bid,
                          pending_path=out, progress={"step": 0, "total": t["params"]["steps"], "phase": "queued"})
                 w.update(state="busy", task=t["task_id"])
@@ -1380,12 +1393,12 @@ async def katalog_download_abbrechen(mid: str):
     return _download_antwort(mid)
 
 
-MEDIENTYP = {".png": "image/png", ".jpg": "image/jpeg", ".mp4": "video/mp4"}
+MEDIENTYP = {".png": "image/png", ".jpg": "image/jpeg", ".mp4": "video/mp4", ".glb": "model/gltf-binary"}
 
 
 @app.get("/api/files/{name}")
 async def medien_datei(name: str):
-    """Result files of all models: {id}.png, {id}.mp4 and the preview {id}.jpg of videos."""
+    """Result files of all models: {id}.png, {id}.mp4, {id}.glb and the preview {id}.jpg of videos and 3D scenes."""
     bid, endung = os.path.splitext(name)
     b = Z.bilder.get(bid)
     if not b:

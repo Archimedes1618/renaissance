@@ -15,6 +15,10 @@ Always start it as a normal user, never as administrator.
     An optional start image turns it into image-to-video (the image is scaled and cropped to the resolution).
   - **Avatar:** LongCat-Video-Avatar 1.6, from one photo and one audio clip (WAV, MP3, FLAC, OGG or M4A). The length
     follows the audio clip, and you can set an upper limit.
+  - **3D:** Grog3D, from 1–16 photos of the same room or object (Add photos …; the first photo sets the start
+    view). Texture on: PBR texture (about 4 min more). The result opens in a small WebGL viewer in the tab
+    (`viewer3d.html`, Qt WebEngine): drag to rotate, right drag or Shift to pan, wheel to zoom, double click for the
+    start view, T switches the texture off and on. "Open file" downloads the GLB.
   - **Use both cards** (video and avatar, when both cards are ticked in Settings): Wan computes the CFG passes on
     both cards at once (about 2× faster), LongCat splits every step (about 1.8× faster). The other card's worker
     lends its card for that job and shows the state `lent`.

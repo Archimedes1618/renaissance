@@ -324,6 +324,7 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 | `ideogram-4.6-dev` | image or edit | `width`, `height` (multiples of 16, up to 2048), `steps` (12); optional `init_image` (also `init_images` / `reference_images`, up to 4) = **edit**: the model edits the first image, the output takes its size and keeps the pixels the edit does not touch; `ref_max_pixels` (default from Settings, 1 MP; 0 = no cap) |
 | `wan22-ti2v-5b` | video (MP4, 24 fps) | `width`, `height` (multiples of 32, default 1280×704), `frames` (4k+1, 5–121) or `duration` (s), `steps` (50), `guidance` (5.0), `negative_prompt`, optional `init_image` = start image (image-to-video) |
 | `longcat-avatar-1.6` | avatar (MP4 with sound, 25 fps) | `init_image` (one photo), `audio` (Base64/data URL of WAV, MP3, FLAC, OGG or M4A), `max_seconds` (0 = whole clip) |
+| `grog3d` | 3D scene (GLB) | `reference_images` (also `init_images`): 1–16 photos of the same room or object, the first sets the start view; `texture` (`true`: PBR texture, about 4 min more); `turbo` = `standard`; no prompt needed |
 
 - **Stages** (`turbo`): `hd`, `hdfast`, `quality`, `speed`, `superspeed`.
   - Images and video: default `speed`.
@@ -378,6 +379,14 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 | `disk` | not enough free space |
 | `network` | no connection to huggingface.co |
 | `offline` | `HF_HUB_OFFLINE` is set |
+
+**Grog3D (photos → 3D, since 13.12.2026):** Meta's model runs from a local folder only (`model_paths`
+`"grog3d": "D:\\models\\grog3d"` with `code\` = git clone, `weights\` and its own `venv\`, set up as in
+`scripts\grog3d_zluda\README.md`). The pipeline process starts `scripts\grog3d_zluda\lauf.py` as a child process in
+that venv under ZLUDA and passes its stages on as progress (thousandths of the run, phase = stage name). The result is
+`/api/files/<id>.glb` (`model/gltf-binary`), the preview `/api/files/<id>.jpg` is the first photo; next to the GLB the
+folder `<id>_grog3d\` keeps the raw mesh (`single.ply`), the repaired mesh (`single_repaired.ply`) and the runner log.
+Models load per job (about 100 s); one card, about 3 min without and 7 min with texture for 4 photos.
 
 **Where models are found:**
 - **Hugging Face cache:** the default; another folder can be set with `hf_cache_dir` in `config.json`.

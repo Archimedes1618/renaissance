@@ -94,6 +94,15 @@ QUELLEN = {
         "pflicht": ["text_encoder/model.safetensors.index.json", "tokenizer/tokenizer.json",
                     "vae/diffusion_pytorch_model.safetensors"],
     },
+    # Grog3D (Meta): photos -> textured 3D mesh. Runs from a local folder only (model_paths "grog3d"): Meta's code
+    # (git clone in code\), the weights (weights\) and an own venv (venv\) with trimesh/scipy/xatlas, set up as in
+    # scripts\grog3d_zluda\README.md; a Hub download alone is not enough.
+    "grog3d": {
+        "repo": "facebook/grog3d", "gated": True, "lizenz": "FAIR Noncommercial Research License",
+        "dateien": ["*"],
+        "pflicht": ["code/grog3d/inference/pipeline.py", "weights/ss_flow.pt", "weights/geo_flow.pt",
+                    "weights/tex_flow.pt", "weights/vggt_omega_1b_512.pt", "venv/Scripts/python.exe"],
+    },
 }
 
 # --- models as the user sees them ---------------------------------------------------------------------------------
@@ -149,6 +158,13 @@ MODELLE = {
                         "on our own gfx906 decode path: about 220 tokens/s with int8 weights (speed), 160 in fp16 "
                         "(quality). Optional thinking. Chat through /v1/chat/completions. Apache 2.0.",
         "schritte": 0, "guidance": 1.0, "loras": False, "referenzen": False, "anbieter": "zyphra",
+    },
+    "grog3d": {
+        "name": "Grog3D (photos to 3D)", "aufgabe": "3d", "quellen": ["grog3d"],
+        "beschreibung": "Meta Grog3D: 1-16 photos of a room or object become a 3D mesh (GLB), optionally with PBR "
+                        "texture. About 3 min without and 7 min with texture on one card. Licence: FAIR "
+                        "Noncommercial Research License.",
+        "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": True,
     },
 }
 
@@ -214,7 +230,8 @@ def katalog(cfg=None):
 
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
-               "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7}
+               "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7,
+               "grog3d": 24.8}
 
 
 def pfade(mid, cfg=None):

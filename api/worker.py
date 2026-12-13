@@ -655,7 +655,7 @@ def main():
 
 
 PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "ideogram-4.6-dev", "wan22-ti2v-5b", "longcat-avatar-1.6",
-                    "flung-8b", "zaya1.5-8b")
+                    "flung-8b", "zaya1.5-8b", "grog3d")
 PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
 
 

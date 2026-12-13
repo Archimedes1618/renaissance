@@ -37,6 +37,35 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+# Fortschritt fuer den API-Server (FT_GROG_FORTSCHRITT=1): Zeilen "@@FORTSCHRITT <0..1> <Text>" auf stdout
+# (Texte englisch: die GUI zeigt sie als Phase).
+# Abschnitte (Anfang, Ende) als Anteil am ganzen Lauf; mit Textur bzw. nur Geometrie + Reparatur.
+FORTSCHRITT = os.environ.get("FT_GROG_FORTSCHRITT") == "1"
+ABSCHNITTE = {}
+ERWARTETE_AUFRUFE = {"SS-Flow (je Aufruf)": 22, "Geo-Flow (je Aufruf)": 21, "Textur-Flow (je Aufruf)": 18}
+TEXTE = {"SS-Flow (je Aufruf)": "Sparse structure (SS flow)", "Geo-Flow (je Aufruf)": "Geometry (geo flow)",
+         "Textur-Flow (je Aufruf)": "Texture (flow)"}
+
+
+def abschnitte_setzen(textur):
+    if textur:
+        t = {"laden": (0.0, 0.14), "szene": (0.14, 0.16), "SS-Flow (je Aufruf)": (0.16, 0.30),
+             "Geo-Flow (je Aufruf)": (0.30, 0.44), "mesh": (0.44, 0.46), "reparatur": (0.46, 0.66),
+             "textur_laden": (0.66, 0.72), "Textur-Flow (je Aufruf)": (0.72, 0.82), "backen": (0.82, 0.98)}
+    else:
+        t = {"laden": (0.0, 0.25), "szene": (0.25, 0.28), "SS-Flow (je Aufruf)": (0.28, 0.50),
+             "Geo-Flow (je Aufruf)": (0.50, 0.72), "mesh": (0.72, 0.75), "reparatur": (0.75, 0.98)}
+    ABSCHNITTE.clear()
+    ABSCHNITTE.update(t)
+
+
+def fortschritt(abschnitt, text, teil=0.0):
+    if not FORTSCHRITT or abschnitt not in ABSCHNITTE:
+        return
+    a, e = ABSCHNITTE[abschnitt]
+    print(f"@@FORTSCHRITT {a + (e - a) * min(1.0, max(0.0, teil)):.3f} {text}", flush=True)
+
+
 def gemessen(name, fn):
     def f(*a, **k):
         torch.cuda.synchronize()
@@ -46,6 +75,9 @@ def gemessen(name, fn):
         z = ZEITEN.setdefault(name, [0.0, 0])
         z[0] += time.time() - t0
         z[1] += 1
+        if name in ERWARTETE_AUFRUFE:
+            n = ERWARTETE_AUFRUFE[name]
+            fortschritt(name, f"{TEXTE[name]} {min(z[1], n)}/{n}", z[1] / n)
         return r
     return f
 
@@ -367,6 +399,7 @@ def textur_schritt(models, scene, result, args, pipeline, config):
 
         mesh = trimesh.load(os.path.join(args.aus, "single_repaired.ply"), process=False)
     else:
+        fortschritt("reparatur", "Repairing the mesh (CPU)")
         rec, mesh = mess("Reparatur (write)", lambda: write(result, args.aus, "single"))
     log(f"repariert: {len(mesh.faces)} Faces")
     from grog3d.utils import points as P
@@ -423,6 +456,7 @@ def textur_schritt(models, scene, result, args, pipeline, config):
     models.ss = models.geo = None   # die Geometrie-DiTs werden nicht mehr gebraucht
     models.vggt = None              # VGGT-Omega auch nicht (die Szene ist vorbereitet; die Kachel-Textur braeuchte ihn)
     torch.cuda.empty_cache()
+    fortschritt("textur_laden", "Loading texture models")
     tex = mess("Textur-Modelle laden", lambda: TextureModels(models.device))
     for mod in tex.flow.modules():
         if isinstance(mod, torch.nn.Linear):
@@ -438,6 +472,7 @@ def textur_schritt(models, scene, result, args, pipeline, config):
     shape_dec = B._vae(config.WEIGHTS["shape_decoder"])
     pbr_dec = B._vae(config.WEIGHTS["pbr_decoder"])
     glb = os.path.join(args.aus, "single_textured.glb")
+    fortschritt("backen", "Baking the texture (UV, raster)")
     szene = mess("Backen (bake_pieces)", lambda: B.bake_pieces(
         shape_dec, pbr_dec, [p.arrays(scene.frame) for p in pieces], "cumesh"))
     mess("GLB schreiben", lambda: szene.export(glb))
@@ -454,6 +489,8 @@ def main():
     ap.add_argument("--dtype", default=os.environ.get("FT_GROG_DTYPE", "float16"))
     ap.add_argument("--profil", action="store_true", help="nur je ein SS- und Geo-Aufruf mit Zeit- und Speicherprofil")
     ap.add_argument("--textur", action="store_true", help="dazu Reparatur, Textur-Flow und GLB-Backen")
+    ap.add_argument("--glb", action="store_true",
+                    help="ohne --textur: Mesh reparieren und als single.glb (ohne Textur) schreiben (API-Server)")
     ap.add_argument("--nur-textur", action="store_true",
                     help="Geometrie ueberspringen: Textur auf <aus>\\single_repaired.ply eines frueheren Laufs")
     args = ap.parse_args()
@@ -486,6 +523,8 @@ def main():
     from grog3d.inference import pipeline
 
     bilder = args.bilder or sorted(glob.glob(os.path.join(CODE, "assets", "example", "room", "*.jpg")))
+    abschnitte_setzen(args.textur)
+    fortschritt("laden", "Loading models")
     log(f"Geraet {torch.cuda.get_device_name(0)}, {len(bilder)} Bilder, Autocast {args.dtype}")
     t0 = time.time()
     models = pipeline.Models(torch.device("cuda"))
@@ -503,6 +542,7 @@ def main():
 
     torch.cuda.reset_peak_memory_stats()
     t1 = time.time()
+    fortschritt("szene", "Cameras and points (VGGT-Omega)")
     scene = pipeline.prepare_scene(models, bilder, gravity=False)
     t2 = time.time()
     log(f"Szene vorbereitet in {t2 - t1:.1f} s: {scene.num_views} Ansichten, {scene.cube_points.shape[0]} Punkte")
@@ -526,7 +566,19 @@ def main():
     import _attn
     from flex_gemm.ops import spconv
 
+    fortschritt("mesh", "Extracting the mesh")
     textur = textur_schritt(models, scene, result, args, pipeline, config) if args.textur else {}
+    if args.glb and not args.textur:   # API: repariertes Mesh als GLB ohne Textur
+        from grog3d.inference.run import write
+
+        fortschritt("reparatur", "Repairing the mesh (CPU)")
+        t4 = time.time()
+        _, repariert = write(result, args.aus, "single")
+        glb = os.path.join(args.aus, "single.glb")
+        trimesh.Trimesh(repariert.vertices, repariert.faces, process=False).export(glb)
+        textur = {"zeiten": {"Reparatur (write)": round(time.time() - t4, 2)},
+                  "repariert_faces": int(len(repariert.faces))}
+        log(f"GLB {glb}")
     erg = {"bilder": len(bilder), "dtype": args.dtype, "vorbereiten_s": round(t2 - t1, 2), "textur": textur,
            "rekonstruktion_s": round(t3 - t2, 2), "gesamt_s": round(t3 - t1, 2),
            "spitze_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2), **result.record,

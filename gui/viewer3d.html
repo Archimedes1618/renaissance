@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<!-- Small WebGL2 viewer for the GLB results of Grog3D (13.12.2026). No third-party code: reads the GLB itself
+     (meshes, node transforms, TEXCOORD_0, baseColorTexture), draws two-sided with a head light.
+     The GUI (gui\erstellen.py) loads this file with setHtml and a base URL of the API server and calls
+     zeige("<url of the .glb>"). Grog3D scenes are in the frame of the first camera (OpenCV: x right, y down,
+     z forward); the start view looks from that camera, so it matches the first photo. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; background: #16171b; overflow: hidden; font-family: Segoe UI, sans-serif; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #hinweis { position: absolute; left: 10px; bottom: 8px; color: #8a8f99; font-size: 12px; pointer-events: none; }
+  #status { position: absolute; left: 0; right: 0; top: 45%; text-align: center; color: #c9ccd3; font-size: 14px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="status">No 3D result yet</div>
+<div id="hinweis">Drag: rotate · Right drag or Shift: pan · Wheel: zoom · Double click: start view · T: texture on/off</div>
+<script>
+"use strict";
+const leinwand = document.getElementById("c");
+const statusEl = document.getElementById("status");
+const gl = leinwand.getContext("webgl2", { antialias: true });
+if (!gl) statusEl.textContent = "WebGL2 is not available in this window.";
+
+const VS = `#version 300 es
+in vec3 pos; in vec3 nor; in vec2 uv;
+uniform mat4 mvp; uniform mat4 mv;
+out vec3 n_v; out vec2 uv_v;
+void main() { n_v = mat3(mv) * nor; uv_v = uv; gl_Position = mvp * vec4(pos, 1.0); }`;
+const FS = `#version 300 es
+precision highp float;
+in vec3 n_v; in vec2 uv_v;
+uniform sampler2D tex; uniform bool hatTex; uniform vec4 farbe;
+out vec4 o;
+void main() {
+  vec3 n = normalize(n_v);
+  float licht = 0.35 + 0.65 * abs(n.z);           // head light, two-sided (scan meshes are not consistently oriented)
+  vec4 c = hatTex ? texture(tex, uv_v) * farbe : farbe;
+  o = vec4(c.rgb * licht, 1.0);
+}`;
+
+function shader(typ, quelle) {
+  const s = gl.createShader(typ); gl.shaderSource(s, quelle); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+let prog = null;
+if (gl) {
+  prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+  gl.bindAttribLocation(prog, 0, "pos"); gl.bindAttribLocation(prog, 1, "nor"); gl.bindAttribLocation(prog, 2, "uv");
+  gl.linkProgram(prog);
+}
+
+// --- small matrix helpers (column-major like WebGL)
+const M = {
+  ident() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; },
+  mul(a, b) { const r = new Array(16).fill(0);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k]; r[i * 4 + j] = s; } return r; },
+  trs(t, q, s) { t = t || [0,0,0]; q = q || [0,0,0,1]; s = s || [1,1,1];
+    const [x, y, z, w] = q;
+    return [(1 - 2*(y*y + z*z)) * s[0], 2*(x*y + z*w) * s[0], 2*(x*z - y*w) * s[0], 0,
+            2*(x*y - z*w) * s[1], (1 - 2*(x*x + z*z)) * s[1], 2*(y*z + x*w) * s[1], 0,
+            2*(x*z + y*w) * s[2], 2*(y*z - x*w) * s[2], (1 - 2*(x*x + y*y)) * s[2], 0,
+            t[0], t[1], t[2], 1]; },
+  perspektive(fov, asp, n, f) { const t = 1 / Math.tan(fov / 2);
+    return [t / asp,0,0,0, 0,t,0,0, 0,0,(f + n) / (n - f),-1, 0,0,2 * f * n / (n - f),0]; },
+  blick(auge, ziel, oben) {
+    const z = norm(sub(auge, ziel)), x = norm(kreuz(oben, z)), y = kreuz(z, x);
+    return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -dot(x,auge),-dot(y,auge),-dot(z,auge),1]; },
+};
+function sub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function add(a, b) { return [a[0]+b[0], a[1]+b[1], a[2]+b[2]]; }
+function mal(a, s) { return [a[0]*s, a[1]*s, a[2]*s]; }
+function dot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function kreuz(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function norm(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; }
+function drehe(v, achse, w) {   // Rodrigues
+  const k = norm(achse), c = Math.cos(w), s = Math.sin(w);
+  return add(add(mal(v, c), mal(kreuz(k, v), s)), mal(k, dot(k, v) * (1 - c)));
+}
+
+// --- GLB
+const KOMP = { 5120: Int8Array, 5121: Uint8Array, 5122: Int16Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
+const ANZ = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
+function accessor(j, bin, i) {
+  const a = j.accessors[i], bv = j.bufferViews[a.bufferView], T = KOMP[a.componentType], n = ANZ[a.type];
+  const off = (bv.byteOffset || 0) + (a.byteOffset || 0);
+  const stride = bv.byteStride || 0, el = n * T.BYTES_PER_ELEMENT;
+  if (!stride || stride === el) return new T(bin.buffer, bin.byteOffset + off, a.count * n);
+  const aus = new T(a.count * n);
+  for (let k = 0; k < a.count; k++) aus.set(new T(bin.buffer.slice(bin.byteOffset + off + k * stride,
+                                                    bin.byteOffset + off + k * stride + el)), k * n);
+  return aus;
+}
+async function ladeGlb(url) {
+  const r = await fetch(url); if (!r.ok) throw new Error("HTTP " + r.status);
+  const buf = await r.arrayBuffer(), dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x46546C67) throw new Error("not a GLB file");
+  let pos = 12, json = null, bin = null;
+  while (pos < buf.byteLength) {
+    const len = dv.getUint32(pos, true), typ = dv.getUint32(pos + 4, true);
+    if (typ === 0x4E4F534A) json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, pos + 8, len)));
+    else if (typ === 0x004E4942) bin = new Uint8Array(buf, pos + 8, len);
+    pos += 8 + len;
+  }
+  return { j: json, bin };
+}
+
+let teile = [], mitte = [0,0,0], groesse = 1, startAuge = [0,0,-1], texturAn = true;
+let auge, ziel, oben;
+
+async function bildTextur(j, bin, idx) {
+  const img = j.images[j.textures[idx].source], bv = j.bufferViews[img.bufferView];
+  const roh = new Uint8Array(bin.buffer, bin.byteOffset + (bv.byteOffset || 0), bv.byteLength);
+  const bmp = await createImageBitmap(new Blob([roh], { type: img.mimeType || "image/png" }), { imageOrientation: "none" });
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return t;
+}
+
+function normalen(p, idx) {
+  const n = new Float32Array(p.length);
+  for (let k = 0; k < idx.length; k += 3) {
+    const a = idx[k] * 3, b = idx[k + 1] * 3, c = idx[k + 2] * 3;
+    const e1 = [p[b]-p[a], p[b+1]-p[a+1], p[b+2]-p[a+2]], e2 = [p[c]-p[a], p[c+1]-p[a+1], p[c+2]-p[a+2]];
+    const f = kreuz(e1, e2);
+    for (const v of [a, b, c]) { n[v] += f[0]; n[v + 1] += f[1]; n[v + 2] += f[2]; }
+  }
+  return n;
+}
+
+async function aufbauen(j, bin) {
+  for (const t of teile) { lodBauen(t, 1); gl.deleteVertexArray(t.vao); for (const b of t.puffer) gl.deleteBuffer(b); if (t.tex) gl.deleteTexture(t.tex); }
+  teile = [];
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  const besuch = async (ni, eltern) => {
+    const nd = j.nodes[ni];
+    const m = M.mul(eltern, nd.matrix || M.trs(nd.translation, nd.rotation, nd.scale));
+    if (nd.mesh !== undefined) for (const pr of j.meshes[nd.mesh].primitives) {
+      if (pr.mode !== undefined && pr.mode !== 4) continue;
+      const p = accessor(j, bin, pr.attributes.POSITION);
+      const anzahl = p.length / 3;
+      const idx = pr.indices !== undefined ? accessor(j, bin, pr.indices)
+                                           : Uint32Array.from({ length: anzahl }, (_, k) => k);
+      const nor = pr.attributes.NORMAL !== undefined ? accessor(j, bin, pr.attributes.NORMAL) : normalen(p, idx);
+      const uv = pr.attributes.TEXCOORD_0 !== undefined ? accessor(j, bin, pr.attributes.TEXCOORD_0) : null;
+      for (let k = 0; k < p.length; k += 3) {
+        const x = p[k], y = p[k + 1], z = p[k + 2];
+        const w = [m[0]*x + m[4]*y + m[8]*z + m[12], m[1]*x + m[5]*y + m[9]*z + m[13], m[2]*x + m[6]*y + m[10]*z + m[14]];
+        for (let a = 0; a < 3; a++) { lo[a] = Math.min(lo[a], w[a]); hi[a] = Math.max(hi[a], w[a]); }
+      }
+      const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+      const puffer = [];
+      const attr = (ort, daten, n) => { const b = gl.createBuffer(); puffer.push(b);
+        gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, daten, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(ort); gl.vertexAttribPointer(ort, n, gl.FLOAT, false, 0, 0); };
+      attr(0, p, 3); attr(1, nor, 3);
+      if (uv) attr(2, uv, 2); else { gl.disableVertexAttribArray(2); gl.vertexAttrib2f(2, 0, 0); }
+      const ib = gl.createBuffer(); puffer.push(ib);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      const idx32 = idx instanceof Uint32Array ? idx : Uint32Array.from(idx);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx32, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+      let tex = null, farbe = [0.78, 0.78, 0.8, 1];
+      const mat = pr.material !== undefined ? j.materials[pr.material] : null;
+      const pbr = mat && mat.pbrMetallicRoughness;
+      if (pbr && pbr.baseColorFactor) farbe = pbr.baseColorFactor;
+      if (pbr && pbr.baseColorTexture && uv) tex = await bildTextur(j, bin, pbr.baseColorTexture.index);
+      teile.push({ vao, puffer, n: idx32.length, tex, farbe, m, idx: idx32, attrPuffer: puffer.slice(0, puffer.length - 1),
+                   hatUv: !!uv, lod: null });
+    }
+    for (const k of nd.children || []) await besuch(k, m);
+  };
+  const szene = j.scenes ? j.scenes[j.scene || 0] : { nodes: j.nodes.map((_, i) => i) };
+  for (const ni of szene.nodes) await besuch(ni, M.ident());
+  mitte = mal(add(lo, hi), 0.5);
+  groesse = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1;
+  startAuge = [mitte[0], mitte[1], lo[2] - 0.35 * (hi[2] - lo[2])];   // from the first camera's side
+  startansicht();
+}
+
+function startansicht() { auge = startAuge.slice(); ziel = mitte.slice(); oben = [0, -1, 0]; zeichnenVoll(); }
+
+// --- drawing: at most one frame per display refresh; while the view moves, a thinned mesh if a full frame is slow
+// (Qt WebEngine often falls back to software WebGL / SwiftShader, where 1 M triangles take seconds per frame)
+let angefordert = false, bewegt = false, ruheTimer = null, vollMs = 0, lodK = 1, renderer = "";
+function anfordern(inBewegung) {
+  bewegt = inBewegung;
+  if (inBewegung) { clearTimeout(ruheTimer); ruheTimer = setTimeout(() => { bewegt = false; anfordern(false); }, 250); }
+  if (angefordert) return;
+  angefordert = true;
+  requestAnimationFrame(() => { angefordert = false; zeichnen(bewegt && lodK > 1); });
+}
+function zeichnenVoll() {
+  zeichnen(false);
+  if (!teile.length) return;
+  // timing: reading one pixel waits for the frame (gl.finish does not block in Chromium)
+  const px = new Uint8Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  const t0 = performance.now(); zeichnen(false); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  vollMs = performance.now() - t0;
+  const k = vollMs > 30 ? Math.min(64, Math.ceil(vollMs / 20)) : 1;
+  if (k !== lodK) { lodK = k; for (const t of teile) lodBauen(t, k); }
+  infoZeigen();
+}
+function lodBauen(t, k) {
+  if (t.lod) { gl.deleteVertexArray(t.lod.vao); gl.deleteBuffer(t.lod.ib); t.lod = null; }
+  if (k <= 1) return;
+  const n = Math.floor(t.idx.length / 3 / k), aus = new Uint32Array(n * 3);
+  for (let i = 0; i < n; i++) { const q = i * k * 3; aus[i * 3] = t.idx[q]; aus[i * 3 + 1] = t.idx[q + 1]; aus[i * 3 + 2] = t.idx[q + 2]; }
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const [pb, nb, ub] = t.attrPuffer;
+  gl.bindBuffer(gl.ARRAY_BUFFER, pb); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+  if (t.hatUv && ub) { gl.bindBuffer(gl.ARRAY_BUFFER, ub); gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0); }
+  else { gl.disableVertexAttribArray(2); gl.vertexAttrib2f(2, 0, 0); }
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, aus, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  t.lod = { vao, ib, n: aus.length };
+}
+function infoZeigen() {
+  let faces = 0; for (const t of teile) faces += t.n / 3;
+  document.getElementById("hinweis").textContent =
+    `${faces.toLocaleString("en")} triangles${teile.some(t => t.tex) ? " · textured" : ""} · ${renderer} · ` +
+    `${vollMs.toFixed(0)} ms per frame${lodK > 1 ? ` (1/${lodK} while moving)` : ""} · ` +
+    "Drag: rotate · Right drag or Shift: pan · Wheel: zoom · Double click: start view · T: texture";
+}
+
+function zeichnen(lod) {
+  if (!gl) return;
+  const b = leinwand.clientWidth * devicePixelRatio, h = leinwand.clientHeight * devicePixelRatio;
+  if (leinwand.width !== b || leinwand.height !== h) { leinwand.width = b; leinwand.height = h; }
+  gl.viewport(0, 0, b, h);
+  gl.clearColor(0.086, 0.09, 0.106, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!teile.length) return;
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+  gl.useProgram(prog);
+  const abst = Math.hypot(...sub(auge, ziel));
+  const P = M.perspektive(55 * Math.PI / 180, b / Math.max(1, h), Math.max(1e-4, abst * 0.01), abst + groesse * 4);
+  const V = M.blick(auge, ziel, oben);
+  for (const t of teile) {
+    const mv = M.mul(V, t.m);
+    gl.uniformMatrix4fv(gl.getUniformLocation(prog, "mvp"), false, M.mul(P, mv));
+    gl.uniformMatrix4fv(gl.getUniformLocation(prog, "mv"), false, mv);
+    gl.uniform4fv(gl.getUniformLocation(prog, "farbe"), t.tex && texturAn ? [1, 1, 1, 1] : (t.tex ? [0.8, 0.8, 0.82, 1] : t.farbe));
+    gl.uniform1i(gl.getUniformLocation(prog, "hatTex"), t.tex && texturAn ? 1 : 0);
+    if (t.tex) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t.tex); gl.uniform1i(gl.getUniformLocation(prog, "tex"), 0); }
+    const nutzeLod = lod && t.lod;
+    gl.bindVertexArray(nutzeLod ? t.lod.vao : t.vao);
+    gl.drawElements(gl.TRIANGLES, nutzeLod ? t.lod.n : t.n, gl.UNSIGNED_INT, 0);
+  }
+  gl.bindVertexArray(null);
+}
+
+// --- mouse: orbit around ziel, pan, zoom
+let ziehen = null;
+leinwand.addEventListener("contextmenu", e => e.preventDefault());
+leinwand.addEventListener("pointerdown", e => {
+  ziehen = { x: e.clientX, y: e.clientY, schieben: e.button === 2 || e.shiftKey };
+  try { leinwand.setPointerCapture(e.pointerId); } catch (_) { /* not supported */ }
+  leinwand.focus();
+});
+const loslassen = () => { if (ziehen) { ziehen = null; anfordern(false); } };
+leinwand.addEventListener("pointerup", loslassen);
+leinwand.addEventListener("pointercancel", loslassen);
+leinwand.addEventListener("pointermove", e => {
+  if (!ziehen || !teile.length) return;
+  const dx = e.clientX - ziehen.x, dy = e.clientY - ziehen.y;
+  ziehen.x = e.clientX; ziehen.y = e.clientY;
+  const blick = sub(ziel, auge), rechts = norm(kreuz(blick, oben)), hoch = norm(kreuz(rechts, blick));
+  if (ziehen.schieben) {
+    const s = Math.hypot(...blick) / leinwand.clientHeight;
+    const v = add(mal(rechts, -dx * s), mal(hoch, dy * s));
+    auge = add(auge, v); ziel = add(ziel, v);
+  } else {
+    let r = sub(auge, ziel);
+    r = drehe(r, oben, -dx * 0.005);
+    const r2 = drehe(r, rechts, -dy * 0.005);
+    if (Math.abs(dot(norm(r2), norm(oben))) < 0.98) r = r2;
+    auge = add(ziel, r);
+  }
+  anfordern(true);
+});
+leinwand.addEventListener("wheel", e => {
+  e.preventDefault();
+  if (!teile.length) return;
+  const f = Math.exp(e.deltaY * 0.0012);
+  auge = add(ziel, mal(sub(auge, ziel), f));
+  anfordern(true);
+}, { passive: false });
+leinwand.addEventListener("dblclick", () => { if (teile.length) startansicht(); });
+window.addEventListener("keydown", e => { if (e.key === "t" || e.key === "T") { texturAn = !texturAn; anfordern(false); } });
+window.addEventListener("resize", () => anfordern(false));
+if (gl) {
+  const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+  renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  renderer = String(renderer).replace(/^ANGLE \((.*)\)$/, "$1").slice(0, 60);
+}
+
+async function zeige(url) {
+  if (!gl) return;
+  statusEl.style.display = ""; statusEl.textContent = "Loading 3D scene …";
+  try {
+    const { j, bin } = await ladeGlb(url);
+    lodK = 1;
+    await aufbauen(j, bin);
+    statusEl.style.display = "none";
+    infoZeigen();
+  } catch (err) {
+    statusEl.textContent = "Could not show the scene: " + err.message;
+  }
+}
+window.zeige = zeige;
+leinwand.tabIndex = 0;
+zeichnen(false);
+</script>
+</body>
+</html>

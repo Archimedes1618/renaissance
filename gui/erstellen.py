@@ -1,8 +1,9 @@
 """Create and Models tabs of the control GUI (08.12.2026).
 
 Create: one form for every model of the catalogue (api\\modelle.py) - images (FLUX.2 klein 4B/9B, FLUX 3), video
-(Wan 2.2) and talking avatars (LongCat-Video-Avatar 1.6). Jobs go through the API server (POST /api/jobs), progress
-and results come back from /api/jobs/{id}; images are shown, videos play in the tab.
+(Wan 2.2), talking avatars (LongCat-Video-Avatar 1.6) and 3D scenes from photos (Grog3D). Jobs go through the API
+server (POST /api/jobs), progress and results come back from /api/jobs/{id}; images are shown, videos play in the tab,
+3D scenes (GLB) open in a small WebGL viewer (gui\\viewer3d.html, Qt WebEngine).
 Models: state of every model, download from Hugging Face with progress (runs without the server), and plain
 messages when something is missing (licence not accepted, no login, disk full ...).
 """
@@ -16,6 +17,14 @@ import time
 import requests
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
+
+# Qt WebEngine (3D viewer) must be imported before the QApplication exists; this module is imported before it.
+try:
+    QtCore.QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    from PySide6 import QtWebEngineCore, QtWebEngineWidgets  # noqa: F401
+except Exception:  # noqa: BLE001 - without WebEngine the GLB opens in the browser (download)
+    QtWebEngineWidgets = None
+VIEWER_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "viewer3d.html")
 
 WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 API_DIR = os.path.join(WURZEL, "api")
@@ -164,7 +173,7 @@ class ModelsSeite(QtWidgets.QWidget):
             self.tabelle.setRowCount(len(self.katalog))
         for i, m in enumerate(self.katalog):
             d = self.downloads.get(m["id"])
-            werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar", "text": "Chat"}.get(m["task"], m["task"]),
+            werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar", "text": "Chat", "3d": "3D"}.get(m["task"], m["task"]),
                      f"~{m['download_gb']:.0f} GB" if m.get("download_gb") else "–",
                      ", ".join(sorted({q["license"] + (" · gated" if q["gated"] else "") for q in m["sources"]}))]
             for j, w in enumerate(werte):
@@ -329,6 +338,29 @@ class CreateSeite(QtWidgets.QWidget):
         self.max_s.setSuffix(" s")
         self.max_s.setSpecialValueText("whole clip")
         f.addRow("Max. length", self.max_s)
+        # 3D (Grog3D): 1-16 photos of the same scene, optional texture
+        fw = QtWidgets.QWidget()
+        fv = QtWidgets.QVBoxLayout(fw)
+        fv.setContentsMargins(0, 0, 0, 0)
+        self.fotos3d = QtWidgets.QListWidget()
+        self.fotos3d.setMaximumHeight(110)
+        self.fotos3d.setToolTip("Photos of the same room or object from different viewpoints (1-16). The first photo "
+                                "sets the start view of the result.")
+        fv.addWidget(self.fotos3d)
+        fh = QtWidgets.QHBoxLayout()
+        b = knopf("Add photos …")
+        b.clicked.connect(self._fotos_waehlen)
+        fh.addWidget(b)
+        b = knopf("Clear")
+        b.clicked.connect(self.fotos3d.clear)
+        fh.addWidget(b)
+        fh.addStretch()
+        fv.addLayout(fh)
+        self.fotos3d_zeile = fw
+        f.addRow("Photos", fw)
+        self.textur3d = QtWidgets.QCheckBox("Texture (PBR, about 4 min more)")
+        self.textur3d.setToolTip("Without: grey mesh (repaired). With: texture flow and bake to a 2048² PBR texture.")
+        f.addRow("Texture", self.textur3d)
         # video and avatar: both cards (Wan: CFG split, LongCat: context parallel)
         self.zwei = QtWidgets.QCheckBox("Use both cards")
         f.addRow("Cards", self.zwei)
@@ -397,6 +429,7 @@ class CreateSeite(QtWidgets.QWidget):
         self.stapel.addWidget(self.bild)
         self.player = None
         self.video_widget = None
+        self.viewer3d = None   # Qt WebEngine view, created on the first 3D result
         try:
             from PySide6 import QtMultimedia, QtMultimediaWidgets
             self.video_widget = QtMultimediaWidgets.QVideoWidget()
@@ -464,8 +497,19 @@ class CreateSeite(QtWidgets.QWidget):
     def _zeile(self, feld, sichtbar):
         self.form.setRowVisible(feld, sichtbar)
 
+    def _fotos_waehlen(self):
+        pfade, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "Choose photos", "",
+                                                          "Images (*.png *.jpg *.jpeg *.webp)")
+        for pf in pfade:
+            if self.fotos3d.count() < 16:
+                self.fotos3d.addItem(pf)
+
     def _sichtbarkeit(self, m):
         art = m["task"] if m else "image"
+        for feld in (self.fotos3d_zeile, self.textur3d):
+            self._zeile(feld, art == "3d")
+        self._zeile(self.prompt, art != "3d")
+        self._zeile(self.stufe, art != "3d")
         fl4 = bool(m) and m["id"] in FLUX2_4B
         for feld in (self.format, self.groesse, self.masse):
             self._zeile(feld, art == "image")
@@ -491,8 +535,8 @@ class CreateSeite(QtWidgets.QWidget):
         self._zeile(self.negativ, art == "video" or (m is not None and m["id"] == "flux2-klein-base-4b"))
         self._zeile(self.lora, fl4)
         self._zeile(self.referenz, art == "image" and m is not None and bool(m.get("references")))
-        self._zeile(self.schritte, art != "avatar")
-        self._zeile(self.guidance, art != "avatar" and (m is None or m["default_guidance"] != 1.0))
+        self._zeile(self.schritte, art not in ("avatar", "3d"))
+        self._zeile(self.guidance, art not in ("avatar", "3d") and (m is None or m["default_guidance"] != 1.0))
 
     def katalog_setzen(self, katalog):
         aktuell = self.modell.currentData()
@@ -579,6 +623,14 @@ class CreateSeite(QtWidgets.QWidget):
                     body["negative_prompt"] = self.negativ.text().strip()
                 if self.startbild.feld.text().strip():
                     body["init_image"] = self._b64(self.startbild.feld.text().strip(), "image/png")
+            elif m["task"] == "3d":
+                fotos = [self.fotos3d.item(i).text() for i in range(self.fotos3d.count())]
+                if not fotos:
+                    self.info.setText("Grog3D needs at least one photo (Add photos …).")
+                    return
+                body["turbo"] = "standard"
+                body["reference_images"] = [self._b64(pf, "image/png") for pf in fotos]
+                body["texture"] = self.textur3d.isChecked()
             else:
                 if not self.foto.feld.text().strip() or not self.audio.feld.text().strip():
                     self.info.setText("The avatar needs a photo and an audio clip.")
@@ -592,7 +644,7 @@ class CreateSeite(QtWidgets.QWidget):
         except OSError as e:
             self.info.setText(f"File not readable: {e}")
             return
-        if not body["prompt"] and m["task"] != "avatar":
+        if not body["prompt"] and m["task"] not in ("avatar", "3d"):
             self.info.setText("Please enter a prompt.")
             return
         self.b_los.setEnabled(False)
@@ -653,8 +705,10 @@ class CreateSeite(QtWidgets.QWidget):
                 if p.get("total"):
                     self.fortschritt.setRange(0, int(p["total"]))
                     self.fortschritt.setValue(int(p.get("step") or 0))
+                schritt = (f"{100 * (p.get('step') or 0) / p['total']:.0f} %" if self.job.get("kind") == "3d" and p.get("total")
+                           else f"{p.get('step', '')}/{p.get('total', '')}")
                 self.info.setText(f"{'Running' if t.get('status') == 'running' else 'Queued'} · {phase} "
-                                  f"{p.get('step', '')}/{p.get('total', '')} · {int(lauf // 60)} min {int(lauf % 60):02d} s")
+                                  f"{schritt} · {int(lauf // 60)} min {int(lauf % 60):02d} s")
                 return
             self.timer.stop()
             self.b_los.setEnabled(True)
@@ -678,9 +732,15 @@ class CreateSeite(QtWidgets.QWidget):
         text = f"Done after {int(lauf // 60)} min {int(lauf % 60):02d} s · seed {b.get('seed')}"
         if meta.get("video_seconds") or meta.get("frames"):
             text += f" · {meta.get('frames')} frames"
+        if b.get("kind") == "3d":
+            text += f" · {meta.get('views')} photos · {meta.get('faces') or '?'} faces" + \
+                    (" · textured" if meta.get("texture") else "")
         self.info.setText(text)
         self.ergebnis_url = self._url(b["url"])
-        if b.get("kind", "image") == "image":
+        self.b_play.setVisible(b.get("kind") in ("video", "avatar"))   # play/pause only for videos
+        if b.get("kind") == "3d":
+            self._zeige_3d(self.ergebnis_url)
+        elif b.get("kind", "image") == "image":
             def laden():
                 return requests.get(self.ergebnis_url, timeout=60).content
 
@@ -701,6 +761,32 @@ class CreateSeite(QtWidgets.QWidget):
             self.player.play()
         else:
             self._extern()
+
+    def _zeige_3d(self, url):
+        """GLB in the WebGL viewer (gui\\viewer3d.html); without Qt WebEngine it opens in the browser."""
+        if QtWebEngineWidgets is None:
+            self._extern()
+            return
+        if self.viewer3d is None:
+            self.viewer3d = QtWebEngineWidgets.QWebEngineView()
+            self.viewer3d.setMinimumSize(420, 420)
+            self.stapel.addWidget(self.viewer3d)
+            self.viewer3d.loadFinished.connect(self._viewer_bereit)
+            self._viewer_geladen = False
+        self.stapel.setCurrentWidget(self.viewer3d)
+        self._viewer_url = url
+        if not self._viewer_geladen:
+            with open(VIEWER_HTML, encoding="utf-8") as fh:
+                html = fh.read()
+            # base URL = API server: the page fetches the GLB from the same origin (/api/files/... needs no key)
+            self.viewer3d.setHtml(html, QtCore.QUrl(self._url("/")))
+        else:
+            self._viewer_bereit(True)
+
+    def _viewer_bereit(self, ok):
+        self._viewer_geladen = bool(ok)
+        if ok and getattr(self, "_viewer_url", None):
+            self.viewer3d.page().runJavaScript(f"zeige({json.dumps(self._viewer_url)})")
 
     def _skalieren(self):
         if self.pixmap and not self.pixmap.isNull():

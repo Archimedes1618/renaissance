@@ -854,9 +854,87 @@ def zaya_text(t):
     return {**t.get("meta", {}), **r, "kind": "text"}
 
 
+def grog3d(t):
+    """Grog3D (photos -> GLB): runs the proven runner scripts\\grog3d_zluda\\lauf.py as a child process in Grog3D's
+    own venv under ZLUDA (its CUDA extensions are replaced by shims there; this process never touches the card).
+    The runner reports "@@FORTSCHRITT <0..1> <text>" lines; models load per job (about 100 s of a run)."""
+    import shutil
+    import subprocess
+
+    wurzel = modelle.pfade("grog3d")["grog3d"]
+    python = os.path.join(wurzel, "venv", "Scripts", "python.exe")
+    lauf = os.path.join(SCRIPTS, "grog3d_zluda", "lauf.py")
+    bilder = list(t.get("ref_images") or [])
+    if not bilder:
+        raise RuntimeError("Grog3D needs at least one photo.")
+    ziel = t["out_path"]
+    ordner = os.path.splitext(ziel)[0] + "_grog3d"
+    os.makedirs(ordner, exist_ok=True)
+    textur = bool(t.get("texture"))
+    zluda = os.path.join(os.path.dirname(API), "zluda", "zluda.exe")
+    cmd = ([zluda, "--"] if os.environ.get("FT_ZLUDA") and os.path.exists(zluda) else []) + \
+        [python, lauf, "--aus", ordner, "--seed", str(int(t.get("seed") or 0)), "--bilder", *bilder,
+         "--textur" if textur else "--glb"]
+    env = {**os.environ, "FT_GROG_FORTSCHRITT": "1", "FT_GROG_CODE": os.path.join(wurzel, "code"),
+           "GROG3D_WEIGHTS": os.path.join(wurzel, "weights"), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
+           "DISABLE_ADDMM_CUDA_LT": "1"}   # as scripts\\grog3d_zluda\\lauf.ps1 (cublasLt is not supported under ZLUDA)
+    hip = env.get("HIP_PATH")
+    if hip:
+        env.setdefault("ROCBLAS_TENSILE_LIBPATH", os.path.join(hip, "bin", "rocblas", "library"))
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    t0 = time.time()
+    fortschritt(0, 1000, "Starting Grog3D")
+    letzte = []
+    with open(os.path.join(ordner, "lauf.log"), "w", encoding="utf-8") as logf:
+        # stdin=DEVNULL: the inherited stdin is the worker's pipe, on which dienst() blocks in a read; Windows
+        # serialises synchronous pipe handles, so the child's Python hung at start-up (13.12.2026, 0 s CPU)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8",
+                                errors="replace", env=env, cwd=os.path.dirname(lauf),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        for zeile in proc.stdout:
+            logf.write(zeile)
+            logf.flush()
+            zeile = zeile.rstrip()
+            if zeile.startswith("@@FORTSCHRITT "):
+                teile = zeile.split(" ", 2)
+                try:
+                    fortschritt(round(float(teile[1]) * 1000), 1000, teile[2] if len(teile) > 2 else "")
+                except ValueError:
+                    pass
+            elif zeile:
+                letzte = (letzte + [zeile])[-15:]
+        rc = proc.wait()
+    if rc != 0:
+        fehler = [z for z in letzte if "Error" in z or "error" in z] or letzte[-3:]
+        raise RuntimeError(f"Grog3D runner ended with code {rc}: " + " | ".join(fehler)[-600:]
+                           + f" (log: {os.path.join(ordner, 'lauf.log')})")
+    ergebnis = os.path.join(ordner, "single_textured.glb" if textur else "single.glb")
+    if not os.path.exists(ergebnis):
+        raise RuntimeError(f"Grog3D wrote no GLB (log: {os.path.join(ordner, 'lauf.log')})")
+    shutil.copyfile(ergebnis, ziel)
+    vorschau = os.path.splitext(ziel)[0] + ".jpg"   # preview: the first photo
+    with Image.open(bilder[0]) as b:
+        b.convert("RGB").save(vorschau, quality=90)
+    info = {}
+    try:
+        with open(os.path.join(ordner, "lauf.json"), encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        pass
+    fortschritt(1000, 1000, "done")
+    return {**t.get("meta", {}), "preview": vorschau, "views": len(bilder), "texture": textur,
+            "faces": (info.get("textur") or {}).get("repariert_faces"), "raw_faces": info.get("faces"),
+            "files": {"glb": ziel, "mesh_ply": os.path.join(ordner, "single.ply"),
+                      "repaired_ply": os.path.join(ordner, "single_repaired.ply")},
+            "timings": {"total_s": round(time.time() - t0, 2), "geometry_s": info.get("gesamt_s"),
+                        **((info.get("textur") or {}).get("zeiten") or {})}}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
-             "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text}
+             "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text,
+             "grog3d": grog3d}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
