@@ -1,4 +1,5 @@
-"""UV-Abwicklung in parallelen Gruppen-Atlanten (12./13.12.2026), nachgebaut nach Metas trellis2_cuda/csrc/uv_atlas.cpp.
+"""UV-Abwicklung in parallelen Gruppen-Atlanten (12./13.12.2026), Verfahren nach trellis2-cuda csrc/uv_atlas.cpp
+(Apache-2.0, Copyright 2026 Suvaditya Mukherjee; neu geschrieben, kein Code uebernommen).
 
 Ein einzelner serieller xatlas-Lauf ueber das ganze Bake-Mesh (391 000 Faces) brauchte 1141 s von 1177 s Backen; der
 Aufwand waechst stark ueberproportional (40 000 Faces: 5 s). Hier: Mesh raeumlich (Median der Schwerpunkte entlang der

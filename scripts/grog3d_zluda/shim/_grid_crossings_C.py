@@ -1,4 +1,9 @@
-"""Ersatz fuer grog3d.utils._grid_crossings_C (csrc/grid_crossings.cu): Kreuzungen der Gitterkanten mit einem
+"""LICENSE: derivative work of csrc/grid_crossings.cu of Meta Grog3D (Copyright (c) Meta Platforms, Inc. and
+affiliates; portions adapted there from TRELLIS.2, Copyright (c) Microsoft Corporation, MIT). This file is NOT
+under the Apache-2.0 license of this repository but under the FAIR Noncommercial Research License
+(scripts/grog3d_zluda/LICENSE-FAIR-Grog3D.txt): non-commercial research use only.
+
+Ersatz fuer grog3d.utils._grid_crossings_C (csrc/grid_crossings.cu): Kreuzungen der Gitterkanten mit einem
 Dreiecksnetz, in PyTorch vektorisiert. Gleiche Regeln wie der CUDA-Kernel:
 
 - je Dreieck und Kantenrichtung a (b = a+1, c = a+2 mod 3): Gitterlinien (I_b, I_c) im Bereich

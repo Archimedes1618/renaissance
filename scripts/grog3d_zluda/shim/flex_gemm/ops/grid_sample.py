@@ -1,4 +1,7 @@
-"""grid_sample_3d auf dünn besetzten Voxeln (wie FlexGEMMs grid_sample_torch: trilinear über die 8 Nachbarvoxel,
+"""Follows FlexGEMM's grid_sample_torch, MIT License, Copyright (c) 2025 Jianfeng Xiang
+(shim/LICENSE-MIT-FlexGEMM.txt).
+
+grid_sample_3d auf dünn besetzten Voxeln (wie FlexGEMMs grid_sample_torch: trilinear über die 8 Nachbarvoxel,
 fehlende mit Gewicht 0, Ergebnis durch die Summe der gültigen Gewichte geteilt; nearest über das Voxel des Punkts).
 Nachschlagen über sortierte Schlüssel und searchsorted statt Hashmap."""
 import torch

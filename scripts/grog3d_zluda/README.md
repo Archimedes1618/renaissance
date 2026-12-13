@@ -76,3 +76,12 @@ Remesh, 0 nicht-mannigfaltige, Chamfer zum Rohmesh 0,190 % (ohne Remesh 0,179 %)
 - `lauf_kern.py`, `pruefen.py`, `KERNEL.md`: Kernel-Arbeit am Perceiver und an der Sparse-Faltung.
 - `vergleich.py`: Chamfer-Abstand zweier Meshes. `block_probe.py`: Zeit eines dichten DiT-Blocks.
 - `*_probe.py`, `unique_zeit.py`: ZLUDA-Prüfungen gegen die CPU.
+
+## Lizenz
+
+Grog3D-Code und -Gewichte stehen unter Metas FAIR Noncommercial Research License und liegen nicht in diesem Repo.
+Von den Dateien hier ist **`shim\_grid_crossings_C.py`** eine Portierung von Grog3Ds `csrc/grid_crossings.cu` und
+steht deshalb unter der FAIR Noncommercial Research License (nur nicht-kommerzielle Forschung, Text in
+`LICENSE-FAIR-Grog3D.txt`), nicht unter Apache-2.0. `shim\cumesh\remeshing.py` (Port aus CuMesh) und
+`shim\flex_gemm\ops\grid_sample.py` (nach FlexGEMM) stehen unter MIT (`shim\LICENSE-MIT-*.txt`). Alles Übrige ist
+eigener Code unter Apache-2.0; Einzelheiten in `THIRD_PARTY.md`.

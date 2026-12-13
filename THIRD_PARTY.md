@@ -42,6 +42,16 @@ the model structure noted below), all measurement, test and evaluation scripts, 
 | `scripts\flux3_klein.py` | Re-implementation of the FLUX 3 Image Klein DiT from [black-forest-labs/flux-3-image-klein](https://github.com/black-forest-labs/flux-3-image-klein) (read only, no code copied), built from musubi-tuner's FLUX.2 blocks | Apache-2.0 | Mapping onto FLUX.2 single-stream blocks, all kernels |
 | `scripts\ideogram46.py`, `ideogram46_latent.py`, `ideogram_kernel.py`, Ideogram part of `api\pipelines.py` | Re-implementation of the Ideogram 4.6 dev pipeline from [ideogram-oss/ideogram4.6](https://github.com/ideogram-oss/ideogram4.6) (`modeling_ideogram4_6.py`, `pipeline_ideogram4_6.py`, `scheduler.py`, `snapback.py`; read only). Numerical values taken over: model sizes, sampler preset, position offsets, and the latent normalisation table in `ideogram46_latent.py` (from `latent_norm.py`). | Apache-2.0, Copyright Ideogram AI | The computation, fp32 residual and fp32 outputs before the post-norms, W8A8 with rotation, kernels (RMSNorm·scale→int8, post-norm+gate+residual, QK-RMSNorm+RoPE for head_dim 256), w1/w3 as one GEMM, flash attention for head_dim 256 |
 | `scripts\flung.py`, `flung_probe.py`, `flung_kernel.py`, `flung_bench.py`, FLUNG part of `api\pipelines.py` | Load and patch the reference code of [black-forest-labs/flung-8b](https://huggingface.co/black-forest-labs/flung-8b) (`modeling_flung.py`, `generation_flung.py`, downloaded with the model, not included here). The fused block and the fp32-residual block follow the structure of its `FlungBlock.forward`; the sampler stays BFL's. | CC BY-NC 4.0 (non-commercial, like the model) | fp32 residual stream, W8A8, kernels (QK-RMSNorm+RoPE for head_dim 64, LayerNorm+modulation+int8 and SwiGLU+int8 for width 3584), modulation tables, top-k nucleus, benchmark |
+| `scripts\grog3d_zluda\shim\_grid_crossings_C.py` | Port of `csrc/grid_crossings.cu` of Meta [Grog3D](https://github.com/facebookresearch/grog3d) (commit `0522624e62ed656937bc6124c1ad338ef4ed14f0`) to vectorised PyTorch; that file adapts parts of TRELLIS.2 (MIT, Microsoft) | **FAIR Noncommercial Research License** (non-commercial research only), Copyright Meta Platforms, Inc. and affiliates. This file is not Apache-2.0. License text: `scripts\grog3d_zluda\LICENSE-FAIR-Grog3D.txt` | Vectorisation in PyTorch, record layout as the kernel's loop order |
+| `scripts\grog3d_zluda\shim\cumesh\remeshing.py` | Port of `remesh_narrow_band_dc` of [CuMesh](https://github.com/JeffreyXiang/CuMesh) (`cumesh/remeshing.py`, `src/remesh/simple_dual_contour.cu`, as vendored in Grog3D) | MIT, Copyright (c) 2025 Jianfeng Xiang (`scripts\grog3d_zluda\shim\LICENSE-MIT-CuMesh.txt`) | Dual contouring and hash lookups in PyTorch (sorted int64 keys, `searchsorted`) |
+| `scripts\grog3d_zluda\shim\flex_gemm\ops\grid_sample.py` | Follows `grid_sample_torch` of [FlexGEMM](https://github.com/JeffreyXiang/FlexGEMM) (as vendored in Grog3D) | MIT, Copyright (c) 2025 Jianfeng Xiang (`scripts\grog3d_zluda\shim\LICENSE-MIT-FlexGEMM.txt`) | Lookup over sorted keys instead of a hash map, chunking |
+
+The other files under `scripts\grog3d_zluda\` are own code (Apache-2.0): the runner, the PyTorch replacements for the
+CUDA extensions that Grog3D imports (`flash_attn`, `xformers`, `flex_gemm` convolution, `cumesh` mesh repair, `nvdiffrast`
+rasteriser, `_fps_C`) written against their APIs, the perceiver kernel and the ZLUDA sort workaround (`shim\einzig.py`).
+The grouped UV atlas (`shim\cumesh\uv_gruppen.py`) re-implements the method of trellis2-cuda's `csrc/uv_atlas.cpp`
+(Apache-2.0, Copyright 2026 Suvaditya Mukherjee) without taking code over; `_fps_C.py` reproduces the behaviour of
+PyTorch3D's farthest point sampling (BSD-3-Clause) without its code.
 
 ### Test images
 
@@ -67,6 +77,7 @@ These are needed at run time but are **not** distributed with this repository. T
 | PyTorch, diffusers, transformers, safetensors and other Python packages | PyPI / download.pytorch.org, versions in `env\venv-zluda-freeze.txt` | their respective licenses |
 | PySide6 (control GUI) | PyPI | LGPL-3.0 |
 | Model weights: FLUX.2 klein 4B/9B, FLUX 3 Image Klein, FLUNG 8B, Ideogram 4.6 dev, Wan2.2-TI2V-5B, LongCat-Video and LongCat-Video-Avatar 1.6, Qwen3-4B text encoder | Hugging Face model pages of Black Forest Labs, Ideogram AI, Wan-AI, meituan-longcat and Qwen | see each model card; Black Forest Labs models have their own license terms that differ between models |
+| Grog3D code (`git clone` of facebookresearch/grog3d with its `third_party`) and weights ([facebook/grog3d](https://huggingface.co/facebook/grog3d)), used by `scripts\grog3d_zluda` and the API | Meta | FAIR Noncommercial Research License (code, Grog3D flows, VGGT-Omega); third_party parts keep theirs (TRELLIS.2 MIT, CuMesh MIT, FlexGEMM MIT, nvdiffrast NVIDIA Source Code License) |
 | GSM8K test and HumanEval (benchmark data for `scripts\flung_bench.py`, fetched into `output\bench_daten`) | [openai/gsm8k](https://huggingface.co/datasets/openai/gsm8k), [openai/openai_humaneval](https://huggingface.co/datasets/openai/openai_humaneval) | MIT |
 
 ## Credits
@@ -76,3 +87,5 @@ These are needed at run time but are **not** distributed with this repository. T
 - **lshqqytiger** and the ZLUDA authors.
 - **Black Forest Labs** (FLUX.2, FLUX 3, FLUNG), **Ideogram AI** (Ideogram 4.6 dev), **Alibaba Wan team** (Wan 2.2),
   **Meituan LongCat team** (LongCat-Video-Avatar), **Qwen team** for the models and their reference code.
+- **Meta FAIR** for Grog3D, **Jianfeng Xiang** for CuMesh and FlexGEMM, **Microsoft** for TRELLIS.2,
+  **Suvaditya Mukherjee** for trellis2-cuda.

@@ -1,6 +1,8 @@
 """remesh_narrow_band_dc in PyTorch (13.12.2026), nachgebaut nach CuMesh cumesh/remeshing.py und
 src/remesh/simple_dual_contour.cu.
 
+Port of CuMesh, MIT License, Copyright (c) 2025 Jianfeng Xiang (shim/LICENSE-MIT-CuMesh.txt).
+
 Ablauf wie bei CuMesh:
 1. Duenn besetztes Gitter um die Oberflaeche: von <= 32^3 ausgehend je Stufe verdoppeln und nur Voxel behalten,
    deren Mittelpunkt naeher als 0,87 Zellen an der Flaeche "UDF = eps" liegt (eps = band Voxel).
