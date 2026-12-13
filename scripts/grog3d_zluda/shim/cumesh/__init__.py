@@ -3,8 +3,9 @@ braucht. Vereinfachen ueber fast-simplification (Quadric Edge Collapse), UV-Abwi
 numpy/scipy/trimesh. Eingaben und Ausgaben als Torch-Tensoren auf der Karte wie bei CuMesh.
 
 Abweichungen von CuMesh (Ergebnis nicht bitgleich):
-- remeshing.remesh_narrow_band_dc ist ein Durchreicher (kein Dual-Contouring-Remesh), siehe dort;
-- fill_holes schliesst Randschleifen bis zum Umfang per Faecher um den Schwerpunkt (CuMesh: eigene Triangulierung);
+- remeshing.remesh_narrow_band_dc: Dual-Contouring-Remesh in PyTorch, siehe dort;
+- fill_holes schliesst Randschleifen bis zum Umfang per Faecher um den Schwerpunkt (CuMesh: eigene Triangulierung),
+  vektorisiert; unify_face_orientations wie CuMesh per Paritaet, vektorisiert (FT_GROG_CUMESH_ALT=1: alte Wege);
 - repair_non_manifold_edges entfernt an Kanten mit mehr als zwei Flaechen die ueberzaehligen Flaechen;
 - uv_unwrap: xatlas mit Standard-Packung statt CuMeshs Karten aus compute_charts.
 """
@@ -115,7 +116,7 @@ class CuMesh:
         self._kompakt()
         _t("kleine Komponenten", t0)
 
-    def unify_face_orientations(self, *a, **k):
+    def _unify_face_orientations_alt(self):
         t0 = time.time()
         import trimesh
 
@@ -124,8 +125,8 @@ class CuMesh:
         self.f = np.asarray(m.faces, np.int64)
         _t("Orientierung", t0)
 
-    def fill_holes(self, max_hole_perimeter=3e-2, *a, **k):
-        """Randschleifen (Kanten mit nur einer Flaeche) bis zum Umfang max_hole_perimeter per Faecher schliessen."""
+    def _fill_holes_alt(self, max_hole_perimeter=3e-2):
+        """Bisheriger Weg (Python-Schleifen), mit FT_GROG_CUMESH_ALT=1: Randschleifen bis zum Umfang per Faecher."""
         t0 = time.time()
         f = self.f
         he = np.stack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], 1).reshape(-1, 2)
@@ -173,6 +174,142 @@ class CuMesh:
             if neue_v:
                 self.v = np.concatenate([self.v, np.asarray(neue_v, np.float32)])
             self.f = np.concatenate([self.f, np.asarray(neue_f, np.int64)])
+        _t("Loecher", t0)
+
+    def unify_face_orientations(self, *a, **k):
+        """Einheitliche Orientierung je Zusammenhangskomponente wie CuMesh (Union-Find mit Paritaetsbit): Nachbarn ueber
+        Kanten mit genau zwei Flaechen; Bit = 1, wenn beide die Kante in derselben Richtung durchlaufen (eine muss
+        gedreht werden). Aufspannender Wald per Breitensuche ueber einen Hilfsknoten je Komponente, Paritaet zur Wurzel
+        per Pointer-Jumping, alles vektorisiert. Die erste Flaeche jeder Komponente behaelt ihre Richtung; Widersprueche
+        (nicht orientierbare Stellen) loest der Baum wie trimesh/CuMesh ohne Fehlermeldung auf. Rund 1 s statt 60-80 s."""
+        if os.environ.get("FT_GROG_CUMESH_ALT") == "1":
+            return self._unify_face_orientations_alt()
+        t0 = time.time()
+        import scipy.sparse as sp
+        from scipy.sparse.csgraph import breadth_first_order, connected_components
+
+        f = self.f
+        F = len(f)
+        if F == 0:
+            _t("Orientierung", t0)
+            return
+        nv = len(self.v) + 1
+        he_a = np.concatenate([f[:, 0], f[:, 1], f[:, 2]])
+        he_b = np.concatenate([f[:, 1], f[:, 2], f[:, 0]])
+        fi = np.tile(np.arange(F), 3)
+        lo, hi = np.minimum(he_a, he_b), np.maximum(he_a, he_b)
+        key = lo * nv + hi
+        vorwaerts = he_a < he_b                       # Richtung der Halbkante relativ zur sortierten Kante
+        o = np.argsort(key, kind="stable")
+        ks = key[o]
+        anfang = np.r_[True, ks[1:] != ks[:-1]]
+        gid = np.cumsum(anfang) - 1
+        zahl = np.bincount(gid)
+        paar = zahl[gid] == 2                          # Kanten mit genau zwei Flaechen
+        erst = o[anfang & paar]                        # erste Halbkante je Paar
+        zweit = o[np.r_[anfang[1:], True] & paar & ~anfang]
+        f1, f2 = fi[erst], fi[zweit]
+        w = (vorwaerts[erst] == vorwaerts[zweit]).astype(np.int8)   # gleiche Richtung -> eine drehen
+        ok = f1 != f2
+        f1, f2, w = f1[ok], f2[ok], w[ok]
+        g = sp.coo_matrix((np.ones(len(f1), np.int8), (f1, f2)), shape=(F, F)).tocsr()
+        ncomp, lab = connected_components(g, directed=False)
+        _, wurzel = np.unique(lab, return_index=True)   # erste Flaeche je Komponente
+        S = F                                           # Hilfsknoten
+        zeilen = np.r_[f1, f2, np.full(len(wurzel), S)]
+        spalten = np.r_[f2, f1, wurzel]
+        g2 = sp.coo_matrix((np.ones(len(zeilen), np.int8), (zeilen, spalten)), shape=(F + 1, F + 1)).tocsr()
+        _, vorg = breadth_first_order(g2, S, directed=True, return_predecessors=True)
+        vorg = vorg[:F]
+        # Bit der Baumkante (vorg[v], v): Nachschlagen ueber sortierte Flaechenpaar-Schluessel
+        pk = np.minimum(f1, f2) * (F + 1) + np.maximum(f1, f2)
+        po = np.argsort(pk)
+        pks, pws = pk[po], w[po]
+        echt = (vorg >= 0) & (vorg != S)
+        v_idx = np.nonzero(echt)[0]
+        q = np.minimum(vorg[v_idx], v_idx) * (F + 1) + np.maximum(vorg[v_idx], v_idx)
+        pos = np.searchsorted(pks, q)
+        X = np.zeros(F, np.int8)
+        X[v_idx] = pws[pos]
+        P = np.arange(F)
+        P[v_idx] = vorg[v_idx]
+        while True:                                     # Pointer-Jumping: Paritaet zur Wurzel
+            PP = P[P]
+            X = X ^ X[P]
+            if np.array_equal(PP, P):
+                break
+            P = PP
+        dreh = X.astype(bool)
+        if dreh.any():
+            f = f.copy()
+            f[dreh] = f[dreh][:, [0, 2, 1]]
+            self.f = f
+        _t("Orientierung", t0)
+
+    def fill_holes(self, max_hole_perimeter=3e-2, *a, **k):
+        """Randschleifen (Kanten mit nur einer Flaeche) bis zum Umfang max_hole_perimeter schliessen, vektorisiert:
+        3 Kanten -> ein Dreieck, sonst Faecher um den Schwerpunkt; Schleifen ueber Ecken mit mehreren Randkanten
+        bleiben offen (wie der bisherige Weg, _fill_holes_alt)."""
+        if os.environ.get("FT_GROG_CUMESH_ALT") == "1":
+            return self._fill_holes_alt(max_hole_perimeter)
+        t0 = time.time()
+        import scipy.sparse as sp
+        from scipy.sparse.csgraph import connected_components
+
+        f = self.f
+        nvert = len(self.v)
+        he = np.stack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], 1).reshape(-1, 2)
+        n = nvert + 1
+        k_fw = he[:, 0] * n + he[:, 1]
+        k_bw = np.sort(he[:, 1] * n + he[:, 0])
+        pos = np.searchsorted(k_bw, k_fw).clip(max=len(k_bw) - 1)
+        rand = he[k_bw[pos] != k_fw]                    # Halbkanten ohne Gegenkante
+        if len(rand) == 0:
+            _t("Loecher", t0)
+            return
+        a_, b_ = rand[:, 0], rand[:, 1]
+        aus = np.bincount(a_, minlength=nvert)
+        ein = np.bincount(b_, minlength=nvert)
+        gut = (aus == 1) & (ein == 1)
+        ke = gut[a_] & gut[b_]
+        a_, b_ = a_[ke], b_[ke]
+        if len(a_) == 0:
+            _t("Loecher", t0)
+            return
+        g = sp.coo_matrix((np.ones(len(a_), np.int8), (a_, b_)), shape=(nvert, nvert))
+        _, lab = connected_components(g, directed=False)
+        el = lab[a_]                                    # Schleife je Randkante
+        kanten = np.bincount(el)
+        ecken = np.bincount(lab[np.unique(np.r_[a_, b_])], minlength=len(kanten))
+        v64 = self.v.astype(np.float64)
+        laenge = np.linalg.norm(v64[b_] - v64[a_], axis=1)
+        umfang = np.bincount(el, weights=laenge, minlength=len(kanten))
+        zu = (kanten == ecken) & (kanten >= 3) & (umfang <= max_hole_perimeter)
+        neue_f = []
+        neue_v = np.zeros((0, 3), np.float32)
+        # 3 Kanten: ein Dreieck (a, naechst(b), b), entgegen der Randrichtung
+        drei = zu & (kanten == 3)
+        if drei.any():
+            nach = np.full(nvert, -1, np.int64)
+            nach[a_] = b_
+            sel = drei[el]
+            sa, sb = a_[sel], b_[sel]
+            erste = np.unique(el[sel], return_index=True)[1]
+            neue_f.append(np.stack([sa[erste], nach[sb[erste]], sb[erste]], 1))
+        mehr = zu & (kanten > 3)
+        if mehr.any():
+            sel = mehr[el]
+            sa, sb, sl = a_[sel], b_[sel], el[sel]
+            schleifen, lokal = np.unique(sl, return_inverse=True)
+            summe = np.zeros((len(schleifen), 3))
+            np.add.at(summe, lokal, v64[sa])
+            mitte = summe / np.bincount(lokal)[:, None]
+            mid = nvert + np.arange(len(schleifen))
+            neue_f.append(np.stack([sb, sa, mid[lokal]], 1))   # Rand a->b, neue Flaeche enthaelt b->a
+            neue_v = mitte.astype(np.float32)
+        if neue_f:
+            self.v = np.concatenate([self.v, neue_v]) if len(neue_v) else self.v
+            self.f = np.concatenate([self.f] + [x.astype(np.int64) for x in neue_f])
         _t("Loecher", t0)
 
     def simplify(self, target, verbose=False, *a, **k):
