@@ -387,7 +387,7 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 that venv under ZLUDA and passes its stages on as progress (thousandths of the run, phase = stage name). The result is
 `/api/files/<id>.glb` (`model/gltf-binary`), the preview `/api/files/<id>.jpg` is the first photo; next to the GLB the
 folder `<id>_grog3d\` keeps the raw mesh (`single.ply`), the repaired mesh (`single_repaired.ply`) and the runner log.
-Models load per job (about 100 s); one card, about 3 min without and 7 min with texture for 4 photos.
+Since 13.12.2026 the Grog3D process stays resident (`lauf.py --dienst`): the first job (or preloading at worker start, Settings) loads all models in about 2 min, later jobs only compute, about 1 min without and under 2 min with texture for 4 photos. About 16.6 GB stay on the card; if a job runs out of memory, the texture models leave the card and the job runs again (they then load per texture job). Log: `api\logs\grog3d_dienst.log`.
 
 **Where models are found:**
 - **Hugging Face cache:** the default; another folder can be set with `hf_cache_dir` in `config.json`.

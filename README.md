@@ -105,8 +105,8 @@ hair. The reports show side-by-side comparisons.
 - **ZAYA1.5 8B chat** (Zyphra's mixture-of-experts reasoning model) on our own decode path
   (`scripts\zaya_schnell.py`, 7 HIP kernels per layer instead of transformers and rocBLAS): about 220 tokens/s with
   int8 weights on one MI60 instead of 4, optional thinking, GSM8K-200 91.5 %.
-- **Grog3D (Meta) photos to 3D**: 1–16 photos become a textured 3D mesh (GLB) on one MI60, about 3 min without and
-  6.5 min with texture for 4 photos. Meta's CUDA extensions (flash_attn, xformers, FlexGEMM, CuMesh, nvdiffrast) are
+- **Grog3D (Meta) photos to 3D**: 1–16 photos become a textured 3D mesh (GLB) on one MI60, with the models resident
+  about 1 min without and under 2 min with texture for 4 photos. Meta's CUDA extensions (flash_attn, xformers, FlexGEMM, CuMesh, nvdiffrast) are
   replaced by PyTorch shims, plus a varlen cross-attention kernel for the point perceiver and a workaround for a ZLUDA
   bug: `torch.sort` returns wrong indices for 32-bit keys beyond ~4100 elements ([scripts/grog3d_zluda](scripts/grog3d_zluda/README.md)).
   In the GUI, the result opens in a small WebGL viewer.

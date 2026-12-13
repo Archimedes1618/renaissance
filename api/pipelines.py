@@ -854,16 +854,72 @@ def zaya_text(t):
     return {**t.get("meta", {}), **r, "kind": "text"}
 
 
-def grog3d(t):
-    """Grog3D (photos -> GLB): runs the proven runner scripts\\grog3d_zluda\\lauf.py as a child process in Grog3D's
-    own venv under ZLUDA (its CUDA extensions are replaced by shims there; this process never touches the card).
-    The runner reports "@@FORTSCHRITT <0..1> <text>" lines; models load per job (about 100 s of a run)."""
-    import shutil
+def _grog3d_dienst():
+    """The resident Grog3D process (scripts\\grog3d_zluda\\lauf.py --dienst in Grog3D's venv under ZLUDA): loads all
+    models once and keeps them on the card; jobs go in as JSON lines. Started on the first job or by preloading."""
+    import queue
     import subprocess
+    import threading
 
+    z = ZUSTAND.get("grog3d")
+    if z and z["proc"].poll() is None:
+        return z
     wurzel = modelle.pfade("grog3d")["grog3d"]
     python = os.path.join(wurzel, "venv", "Scripts", "python.exe")
     lauf = os.path.join(SCRIPTS, "grog3d_zluda", "lauf.py")
+    zluda = os.path.join(os.path.dirname(API), "zluda", "zluda.exe")
+    cmd = ([zluda, "--"] if os.environ.get("FT_ZLUDA") and os.path.exists(zluda) else []) + [python, lauf, "--dienst"]
+    env = {**os.environ, "FT_GROG_FORTSCHRITT": "1", "FT_GROG_CODE": os.path.join(wurzel, "code"),
+           "GROG3D_WEIGHTS": os.path.join(wurzel, "weights"), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
+           "DISABLE_ADDMM_CUDA_LT": "1"}   # as scripts\grog3d_zluda\lauf.ps1 (cublasLt is not supported under ZLUDA)
+    hip = env.get("HIP_PATH")
+    if hip:
+        env.setdefault("ROCBLAS_TENSILE_LIBPATH", os.path.join(hip, "bin", "rocblas", "library"))
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    # stdin is our own pipe (jobs). Never let the child inherit this process's stdin: dienst() blocks in a read on
+    # it, and Windows serialises synchronous pipe handles, so the child's Python hung at start-up (13.12.2026).
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", env=env, cwd=os.path.dirname(lauf),
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    zeilen = queue.Queue()
+
+    def lesen():
+        for zeile in proc.stdout:
+            zeilen.put(zeile)
+        zeilen.put(None)
+
+    threading.Thread(target=lesen, daemon=True).start()
+    logpfad = os.path.join(API, "logs", "grog3d_dienst.log")
+    log = open(logpfad, "a", encoding="utf-8")
+    log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} Grog3D-Dienst gestartet (PID {proc.pid})\n")
+    t0 = time.time()
+    while True:
+        zeile = zeilen.get()
+        if zeile is None:
+            log.close()
+            raise RuntimeError(f"The Grog3D process ended while loading (exit code {proc.wait()}); see {logpfad}")
+        log.write(zeile)
+        log.flush()
+        if zeile.startswith("@@BEREIT"):
+            try:
+                bereit = json.loads(zeile[len("@@BEREIT"):].strip() or "{}")
+            except ValueError:
+                bereit = {}
+            break
+        if time.time() - t0 > 1800:
+            proc.kill()
+            raise RuntimeError(f"Grog3D did not get ready within 30 min; see {logpfad}")
+    z = ZUSTAND["grog3d"] = {"proc": proc, "zeilen": zeilen, "log": log, "vram_gb": bereit.get("vram_gb")}
+    return z
+
+
+def grog3d(t):
+    """Grog3D (photos -> GLB) through the resident Grog3D process: the first job (or preloading at worker start) loads
+    the models (about 100 s), later jobs only compute. The process reports "@@FORTSCHRITT <0..1> <text>" lines."""
+    import shutil
+
+    if t.get("task_id") == "vorladen":
+        return {"vram_gb": _grog3d_dienst().get("vram_gb")}
     bilder = list(t.get("ref_images") or [])
     if not bilder:
         raise RuntimeError("Grog3D needs at least one photo.")
@@ -871,30 +927,28 @@ def grog3d(t):
     ordner = os.path.splitext(ziel)[0] + "_grog3d"
     os.makedirs(ordner, exist_ok=True)
     textur = bool(t.get("texture"))
-    zluda = os.path.join(os.path.dirname(API), "zluda", "zluda.exe")
-    cmd = ([zluda, "--"] if os.environ.get("FT_ZLUDA") and os.path.exists(zluda) else []) + \
-        [python, lauf, "--aus", ordner, "--seed", str(int(t.get("seed") or 0)), "--bilder", *bilder,
-         "--textur" if textur else "--glb"]
-    env = {**os.environ, "FT_GROG_FORTSCHRITT": "1", "FT_GROG_CODE": os.path.join(wurzel, "code"),
-           "GROG3D_WEIGHTS": os.path.join(wurzel, "weights"), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
-           "DISABLE_ADDMM_CUDA_LT": "1"}   # as scripts\\grog3d_zluda\\lauf.ps1 (cublasLt is not supported under ZLUDA)
-    hip = env.get("HIP_PATH")
-    if hip:
-        env.setdefault("ROCBLAS_TENSILE_LIBPATH", os.path.join(hip, "bin", "rocblas", "library"))
-    env.pop("CUDA_VISIBLE_DEVICES", None)
     t0 = time.time()
+    if not (ZUSTAND.get("grog3d") and ZUSTAND["grog3d"]["proc"].poll() is None):
+        fortschritt(0, 1000, "Loading Grog3D (first job; stays loaded)")
+    z = _grog3d_dienst()
     fortschritt(0, 1000, "Starting Grog3D")
-    letzte = []
+    job = {"bilder": bilder, "aus": ordner, "seed": int(t.get("seed") or 0), "textur": textur}
+    try:
+        z["proc"].stdin.write(json.dumps(job, ensure_ascii=True) + "\n")
+        z["proc"].stdin.flush()
+    except OSError as e:
+        ZUSTAND.pop("grog3d", None)
+        raise RuntimeError(f"The Grog3D process is not reachable ({e}).") from e
+    info, fehler, letzte = None, None, []
     with open(os.path.join(ordner, "lauf.log"), "w", encoding="utf-8") as logf:
-        # stdin=DEVNULL: the inherited stdin is the worker's pipe, on which dienst() blocks in a read; Windows
-        # serialises synchronous pipe handles, so the child's Python hung at start-up (13.12.2026, 0 s CPU)
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8",
-                                errors="replace", env=env, cwd=os.path.dirname(lauf),
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        for zeile in proc.stdout:
+        while info is None and fehler is None:
+            zeile = z["zeilen"].get()
+            if zeile is None:
+                ZUSTAND.pop("grog3d", None)
+                raise RuntimeError("The Grog3D process ended during the job: " + " | ".join(letzte[-3:])[-600:]
+                                   + f" (log: {os.path.join(ordner, 'lauf.log')})")
             logf.write(zeile)
-            logf.flush()
+            z["log"].write(zeile)
             zeile = zeile.rstrip()
             if zeile.startswith("@@FORTSCHRITT "):
                 teile = zeile.split(" ", 2)
@@ -902,13 +956,23 @@ def grog3d(t):
                     fortschritt(round(float(teile[1]) * 1000), 1000, teile[2] if len(teile) > 2 else "")
                 except ValueError:
                     pass
+            elif zeile.startswith("@@FERTIG "):
+                info = json.loads(zeile[len("@@FERTIG "):])
+            elif zeile.startswith("@@FEHLER "):
+                fehler = zeile[len("@@FEHLER "):]
             elif zeile:
                 letzte = (letzte + [zeile])[-15:]
-        rc = proc.wait()
-    if rc != 0:
-        fehler = [z for z in letzte if "Error" in z or "error" in z] or letzte[-3:]
-        raise RuntimeError(f"Grog3D runner ended with code {rc}: " + " | ".join(fehler)[-600:]
-                           + f" (log: {os.path.join(ordner, 'lauf.log')})")
+        z["log"].flush()
+    if fehler:
+        if "OutOfMemory" in fehler:   # start clean next time: end the resident process, its memory may be fragmented
+            try:
+                z["proc"].stdin.write("ende\n")
+                z["proc"].stdin.flush()
+                z["proc"].wait(60)
+            except Exception:  # noqa: BLE001
+                z["proc"].kill()
+            ZUSTAND.pop("grog3d", None)
+        raise RuntimeError(f"Grog3D: {fehler} (log: {os.path.join(ordner, 'lauf.log')})")
     ergebnis = os.path.join(ordner, "single_textured.glb" if textur else "single.glb")
     if not os.path.exists(ergebnis):
         raise RuntimeError(f"Grog3D wrote no GLB (log: {os.path.join(ordner, 'lauf.log')})")
@@ -916,12 +980,6 @@ def grog3d(t):
     vorschau = os.path.splitext(ziel)[0] + ".jpg"   # preview: the first photo
     with Image.open(bilder[0]) as b:
         b.convert("RGB").save(vorschau, quality=90)
-    info = {}
-    try:
-        with open(os.path.join(ordner, "lauf.json"), encoding="utf-8") as f:
-            info = json.load(f)
-    except (OSError, ValueError):
-        pass
     fortschritt(1000, 1000, "done")
     return {**t.get("meta", {}), "preview": vorschau, "views": len(bilder), "texture": textur,
             "faces": (info.get("textur") or {}).get("repariert_faces"), "raw_faces": info.get("faces"),
@@ -929,7 +987,6 @@ def grog3d(t):
                       "repaired_ply": os.path.join(ordner, "single_repaired.ply")},
             "timings": {"total_s": round(time.time() - t0, 2), "geometry_s": info.get("gesamt_s"),
                         **((info.get("textur") or {}).get("zeiten") or {})}}
-
 
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
@@ -944,7 +1001,8 @@ def ein_auftrag(t):
     _AKTUELL["id"] = t.get("task_id")
     try:
         meta = PIPELINES[t["model"]](t)
-        if t.get("task_id") == "vorladen" and torch.cuda.is_initialized():   # worker start: report this process's VRAM
+        if t.get("task_id") == "vorladen" and torch.cuda.is_initialized() and not (meta or {}).get("vram_gb"):
+            # worker start: report this process's VRAM (Grog3D reports its own child process)
             meta = {**(meta or {}), "vram_gb": round(torch.cuda.memory_reserved() / 2**30, 1)}
         melde(event="done", meta=meta)
         return True

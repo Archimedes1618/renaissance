@@ -162,8 +162,9 @@ MODELLE = {
     "grog3d": {
         "name": "Grog3D (photos to 3D)", "aufgabe": "3d", "quellen": ["grog3d"],
         "beschreibung": "Meta Grog3D: 1-16 photos of a room or object become a 3D mesh (GLB), optionally with PBR "
-                        "texture. About 3 min without and 7 min with texture on one card. Licence: FAIR "
-                        "Noncommercial Research License.",
+                        "texture. The first job loads the models (about 2 min, they stay loaded); after that about "
+                        "1 min without and 2 min with texture for 4 photos. Licence: FAIR Noncommercial Research "
+                        "License.",
         "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": True,
     },
 }

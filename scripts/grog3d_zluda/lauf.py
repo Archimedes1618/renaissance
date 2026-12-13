@@ -8,6 +8,7 @@ Start (Umgebung wie scripts\auf_karte.ps1, aber mit dem Grog3D-venv):
     scripts\grog3d_zluda\lauf.ps1 -Karte 0 [-Bilder "D:\...\a.jpg","..."] [-Aus D:\models\grog3d\aus\room]
 """
 import argparse
+import gc
 import glob
 import json
 import os
@@ -373,6 +374,41 @@ def fps_sicher(P):
     return _fps_candidates
 
 
+RESIDENT = {}   # Dienstmodus (--dienst): Modelle bleiben zwischen Auftraegen auf der Karte
+
+
+def textur_modelle(device):
+    """Shape-Encoder und Textur-Flow (Linear-Gewichte fp16 wie bei den Geometrie-Flows)."""
+    from grog3d.inference.texture import TextureModels
+
+    tex = TextureModels(device)
+    for mod in tex.flow.modules():
+        if isinstance(mod, torch.nn.Linear):
+            mod.half()
+    torch.cuda.empty_cache()
+    tex.flow.forward = gemessen("Textur-Flow (je Aufruf)", tex.flow.forward)
+    return tex
+
+
+def dekoder_laden():
+    """Shape- und PBR-Dekoder fuers Backen."""
+    from grog3d import config
+    from grog3d.inference import bake as B
+
+    return B._vae(config.WEIGHTS["shape_decoder"]), B._vae(config.WEIGHTS["pbr_decoder"])
+
+
+def caches_leeren():
+    """Perceiver-Zwischenspeicher aller Modelle leeren (Schluessel = Adresse und Form der Eingabe: ueber Auftraege
+    hinweg koennte ein neuer Auftrag dieselbe Adresse bekommen; ausserdem haelt der Cache Grafikspeicher)."""
+    from grog3d.models import point_conditioning as pc
+
+    for m in list(RESIDENT.get("module", [])):
+        for mod in m.modules():
+            if isinstance(mod, pc.VoxelPointResidual) and hasattr(mod, "_cache"):
+                del mod._cache
+
+
 def textur_schritt(models, scene, result, args, pipeline, config):
     """Wie grog3d.inference.run mit --texture (Einzelwuerfel): Reparatur (write), Textur-Flow (texture_single) und
     Backen in diesem Prozess statt im Unterprozess (dort fehlten die Ersatzmodule)."""
@@ -453,24 +489,26 @@ def textur_schritt(models, scene, result, args, pipeline, config):
         T.point_inputs = protokolliert("point_inputs (Punkte packen, FPS)", T.point_inputs)
         T._protokoll = True
     del VX
-    models.ss = models.geo = None   # die Geometrie-DiTs werden nicht mehr gebraucht
-    models.vggt = None              # VGGT-Omega auch nicht (die Szene ist vorbereitet; die Kachel-Textur braeuchte ihn)
-    torch.cuda.empty_cache()
+    if not RESIDENT:
+        models.ss = models.geo = None   # die Geometrie-DiTs werden nicht mehr gebraucht
+        models.vggt = None              # VGGT-Omega auch nicht (Szene vorbereitet; die Kachel-Textur braeuchte ihn)
+        gc.collect()                    # die gemessen()-Huellen bilden Zyklen: ohne gc bliebe der Speicher belegt
+        torch.cuda.empty_cache()
     fortschritt("textur_laden", "Loading texture models")
-    tex = mess("Textur-Modelle laden", lambda: TextureModels(models.device))
-    for mod in tex.flow.modules():
-        if isinstance(mod, torch.nn.Linear):
-            mod.half()
-    torch.cuda.empty_cache()
-    tex.flow.forward = gemessen("Textur-Flow (je Aufruf)", tex.flow.forward)
+    if "tex" in RESIDENT:
+        tex = RESIDENT["tex"]
+        zeiten["Textur-Modelle laden"] = 0.0
+    else:
+        tex = mess("Textur-Modelle laden", lambda: textur_modelle(models.device))
     if os.environ.get("FT_GROG_ENC_PROFIL") == "1":
         encoder_profil(tex.encoder)
     pieces = mess("Textur-Flow (texture_single)", lambda: texture_single(
         models, tex, scene, np.asarray(mesh.vertices), np.asarray(mesh.faces), args.seed))
-    del tex
+    if "tex" not in RESIDENT:
+        del tex
+    caches_leeren()
     torch.cuda.empty_cache()
-    shape_dec = B._vae(config.WEIGHTS["shape_decoder"])
-    pbr_dec = B._vae(config.WEIGHTS["pbr_decoder"])
+    shape_dec, pbr_dec = RESIDENT.get("dekoder") or dekoder_laden()
     glb = os.path.join(args.aus, "single_textured.glb")
     fortschritt("backen", "Baking the texture (UV, raster)")
     szene = mess("Backen (bake_pieces)", lambda: B.bake_pieces(
@@ -481,20 +519,8 @@ def textur_schritt(models, scene, result, args, pipeline, config):
             "stuecke": [p.record for p in pieces]}
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bilder", nargs="*", default=None)
-    ap.add_argument("--aus", default=r"D:\models\grog3d\aus\room")
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--dtype", default=os.environ.get("FT_GROG_DTYPE", "float16"))
-    ap.add_argument("--profil", action="store_true", help="nur je ein SS- und Geo-Aufruf mit Zeit- und Speicherprofil")
-    ap.add_argument("--textur", action="store_true", help="dazu Reparatur, Textur-Flow und GLB-Backen")
-    ap.add_argument("--glb", action="store_true",
-                    help="ohne --textur: Mesh reparieren und als single.glb (ohne Textur) schreiben (API-Server)")
-    ap.add_argument("--nur-textur", action="store_true",
-                    help="Geometrie ueberspringen: Textur auf <aus>\\single_repaired.ply eines frueheren Laufs")
-    args = ap.parse_args()
-
+def einrichten(dtype):
+    """Einmal je Prozess: Speichergrenze, Sortier-Reparatur, Perceiver-Block, DINOv3-Alias, Autocast-Typ."""
     # Obergrenze fuer den Grafikspeicher: ohne sie ueberzieht PyTorch unter ZLUDA die Karte ohne Fehlermeldung, und
     # Windows lagert schlagartig in den Hauptspeicher aus (12.12.2026 zweimal, Rechner hing). Wie lauf_kern.py.
     if not getattr(torch.cuda, "_grog_grenze", False):
@@ -511,7 +537,7 @@ def main():
         import perceiver_kern   # Norm und k/v-Projektion der Punkte stueckweise (W4A4-Session)
 
         perceiver_kern.block_einbauen()
-    torch.cuda.is_bf16_supported = lambda *a, **k: args.dtype == "bfloat16"   # VGGT-Omega waehlt danach
+    torch.cuda.is_bf16_supported = lambda *a, **k: dtype == "bfloat16"   # VGGT-Omega waehlt danach
     # Grog3D ist fuer transformers 4.57 geschrieben (model.layer); in 5.x liegen die Schichten unter model.model.layer
     from transformers.models.dinov3_vit import modeling_dinov3_vit as _dino
 
@@ -519,27 +545,34 @@ def main():
         _dino.DINOv3ViTModel.layer = property(lambda self: self.model.layer)
     from grog3d import config
 
-    config.AUTOCAST_DTYPE = args.dtype
+    config.AUTOCAST_DTYPE = dtype
     from grog3d.inference import pipeline
 
-    bilder = args.bilder or sorted(glob.glob(os.path.join(CODE, "assets", "example", "room", "*.jpg")))
-    abschnitte_setzen(args.textur)
-    fortschritt("laden", "Loading models")
-    log(f"Geraet {torch.cuda.get_device_name(0)}, {len(bilder)} Bilder, Autocast {args.dtype}")
+    return pipeline, config
+
+
+def modelle_laden(pipeline):
+    """Alle Geometrie-Netze auf die Karte, beschleunigt und mit Zeitmessung."""
     t0 = time.time()
     models = pipeline.Models(torch.device("cuda"))
     log(f"Modelle geladen in {time.time() - t0:.1f} s, belegt {torch.cuda.memory_allocated() / 2**30:.2f} GB")
-
     beschleunigen(models)
     log(f"nach fp16-Linear: belegt {torch.cuda.memory_allocated() / 2**30:.2f} GB")
     # __call__ wird ueber die Klasse aufgeloest: daher die Klassenmethoden umhuellen
     for cls_obj, name in ((type(models.vggt), "VGGT-Omega"), (type(models.dino), "DINOv3")):
-        cls_obj.__call__ = gemessen(name, cls_obj.__call__)
+        if not getattr(cls_obj.__call__, "_gemessen", False):
+            cls_obj.__call__ = gemessen(name, cls_obj.__call__)
+            cls_obj.__call__._gemessen = True
     models.ss.forward = gemessen("SS-Flow (je Aufruf)", models.ss.forward)
     models.geo.forward = gemessen("Geo-Flow (je Aufruf)", models.geo.forward)
     models.ss_decoder.forward = gemessen("SS-Decoder", models.ss_decoder.forward)
     models.shape_decoder.forward = gemessen("Shape-Decoder + Mesh", models.shape_decoder.forward)
+    return models
 
+
+def auftrag(models, pipeline, config, args, bilder):
+    """Ein Lauf: Szene, Geometrie, Mesh; mit args.textur Reparatur, Textur und Backen; mit args.glb Reparatur und GLB
+    ohne Textur. Schreibt lauf.json in args.aus und gibt dessen Inhalt zurueck."""
     torch.cuda.reset_peak_memory_stats()
     t1 = time.time()
     fortschritt("szene", "Cameras and points (VGGT-Omega)")
@@ -548,13 +581,13 @@ def main():
     log(f"Szene vorbereitet in {t2 - t1:.1f} s: {scene.num_views} Ansichten, {scene.cube_points.shape[0]} Punkte")
     if args.profil:
         profil(models, scene, pipeline, config)
-        return
+        return {}
     if args.nur_textur:
         erg = textur_schritt(models, scene, None, args, pipeline, config)
         with open(os.path.join(args.aus, "textur.json"), "w", encoding="utf-8") as f:
             json.dump(erg, f, indent=1)
         log(json.dumps(erg, indent=1))
-        return
+        return erg
     result = pipeline.reconstruct_single(models, scene, args.seed)
     t3 = time.time()
     mesh = result.mesh()
@@ -567,6 +600,10 @@ def main():
     from flex_gemm.ops import spconv
 
     fortschritt("mesh", "Extracting the mesh")
+    caches_leeren()
+    if RESIDENT:   # resident models leave little room: hand the geometry phase's cached blocks back before the repair
+        gc.collect()
+        torch.cuda.empty_cache()
     textur = textur_schritt(models, scene, result, args, pipeline, config) if args.textur else {}
     if args.glb and not args.textur:   # API: repariertes Mesh als GLB ohne Textur
         from grog3d.inference.run import write
@@ -584,11 +621,106 @@ def main():
            "spitze_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2), **result.record,
            "vertices": int(len(mesh.vertices)),
            "stufen": {k: {"s": round(v[0], 2), "aufrufe": v[1]} for k, v in ZEITEN.items()},
-           "attention": dict(_attn.STATISTIK), "spconv": dict(spconv.STATISTIK)}
+           "attention": dict(_attn.STATISTIK), "spconv": dict(spconv.STATISTIK),
+           "resident": bool(RESIDENT)}
     with open(os.path.join(args.aus, "lauf.json"), "w", encoding="utf-8") as f:
         json.dump(erg, f, indent=1)
     log(f"Mesh {ziel}: {len(mesh.vertices)} Vertices, {len(mesh.faces)} Faces")
     log(json.dumps(erg, indent=1))
+    return erg
+
+
+def dienst(args):
+    r"""Dienstmodus fuer den API-Server (api\pipelines.py grog3d): Modelle einmal laden, dann je Zeile auf stdin einen
+    Auftrag {"bilder": [...], "aus": ordner, "seed": n, "textur": bool}; Antwort "@@FERTIG <json>" oder
+    "@@FEHLER <text>", Fortschritt wie sonst ("@@FORTSCHRITT"). Ende bei leerer Eingabe (stdin geschlossen) oder
+    "ende". Mit FT_GROG_TEXTUR_RESIDENT=1 (Standard) bleiben auch Textur-Modelle und Dekoder auf der Karte."""
+    import traceback
+    from types import SimpleNamespace
+
+    import cumesh
+
+    pipeline, config = einrichten(args.dtype)
+    t0 = time.time()
+    models = modelle_laden(pipeline)
+    RESIDENT["models"] = models
+    RESIDENT["module"] = [models.ss, models.geo]
+    if os.environ.get("FT_GROG_TEXTUR_RESIDENT", "1") == "1":
+        RESIDENT["tex"] = textur_modelle(models.device)
+        RESIDENT["module"].append(RESIDENT["tex"].flow)
+        RESIDENT["dekoder"] = dekoder_laden()
+    torch.cuda.empty_cache()
+    log(f"Dienst bereit in {time.time() - t0:.1f} s, belegt {torch.cuda.memory_allocated() / 2**30:.2f} GB")
+    print(f"@@BEREIT {json.dumps({'s': round(time.time() - t0, 1), 'vram_gb': round(torch.cuda.memory_reserved() / 2**30, 1)})}",
+          flush=True)
+    for zeile in sys.stdin:
+        zeile = zeile.strip().lstrip("\ufeff")
+        if not zeile:
+            continue
+        if zeile == "ende":
+            break
+        try:
+            j = json.loads(zeile)
+            a = SimpleNamespace(aus=j["aus"], seed=int(j.get("seed") or 0), dtype=args.dtype, profil=False,
+                                textur=bool(j.get("textur")), glb=not j.get("textur"), nur_textur=False)
+            ZEITEN.clear()
+            cumesh.ZEITEN.clear()
+            abschnitte_setzen(a.textur)
+            fortschritt("laden", "Models are loaded")
+            try:
+                erg = auftrag(models, pipeline, config, a, list(j["bilder"]))
+            except torch.cuda.OutOfMemoryError:
+                if "tex" not in RESIDENT:
+                    raise
+                # too little room with everything resident: drop the texture models and decoders (they then load per
+                # texture job, about 28 s), keep the geometry models, and run the job once more
+                log("Speicher knapp: Textur-Modelle und Dekoder verlassen die Karte, Auftrag wird wiederholt")
+                RESIDENT.pop("dekoder", None)
+                tex = RESIDENT.pop("tex")
+                RESIDENT["module"] = [m for m in RESIDENT["module"] if m is not tex.flow]
+                del tex
+                caches_leeren()
+                gc.collect()
+                torch.cuda.empty_cache()
+                ZEITEN.clear()
+                cumesh.ZEITEN.clear()
+                erg = auftrag(models, pipeline, config, a, list(j["bilder"]))
+                erg["textur_resident"] = False
+            print(f"@@FERTIG {json.dumps(erg, default=str)}", flush=True)
+        except Exception as e:  # noqa: BLE001 - Fehler melden, Dienst bleibt
+            traceback.print_exc(file=sys.stdout)
+            print(f"@@FEHLER {type(e).__name__}: {str(e)[:500]}", flush=True)
+        finally:
+            caches_leeren()
+            gc.collect()
+            torch.cuda.empty_cache()
+            log(f"nach dem Auftrag: {speicher()}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bilder", nargs="*", default=None)
+    ap.add_argument("--aus", default=r"D:\models\grog3d\aus\room")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--dtype", default=os.environ.get("FT_GROG_DTYPE", "float16"))
+    ap.add_argument("--profil", action="store_true", help="nur je ein SS- und Geo-Aufruf mit Zeit- und Speicherprofil")
+    ap.add_argument("--textur", action="store_true", help="dazu Reparatur, Textur-Flow und GLB-Backen")
+    ap.add_argument("--glb", action="store_true",
+                    help="ohne --textur: Mesh reparieren und als single.glb (ohne Textur) schreiben (API-Server)")
+    ap.add_argument("--nur-textur", action="store_true",
+                    help="Geometrie ueberspringen: Textur auf <aus>\\single_repaired.ply eines frueheren Laufs")
+    ap.add_argument("--dienst", action="store_true",
+                    help="Dienstmodus: Modelle bleiben geladen, Auftraege als JSON-Zeilen auf stdin (API-Server)")
+    args = ap.parse_args()
+    if args.dienst:
+        return dienst(args)
+    pipeline, config = einrichten(args.dtype)
+    bilder = args.bilder or sorted(glob.glob(os.path.join(CODE, "assets", "example", "room", "*.jpg")))
+    abschnitte_setzen(args.textur)
+    fortschritt("laden", "Loading models")
+    log(f"Geraet {torch.cuda.get_device_name(0)}, {len(bilder)} Bilder, Autocast {args.dtype}")
+    models = modelle_laden(pipeline)
+    auftrag(models, pipeline, config, args, bilder)
 
 
 if __name__ == "__main__":

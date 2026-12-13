@@ -695,7 +695,7 @@ def main():
 # Read again whenever config.json changes (Settings tab: Save), so keep_loaded and idle_unload_s apply without a
 # restart; "startup" applies at the next worker start.
 VORLADBAR = {"flux2-klein-9b": "image", "flux3-image-klein": "image", "ideogram-4.6-dev": "image",
-             "flung-8b": "text", "zaya1.5-8b": "text"}   # pipeline models that stay resident and can be preloaded
+             "flung-8b": "text", "zaya1.5-8b": "text", "grog3d": "3d"}   # resident pipeline models (preloadable)
 FLUX2_START = {"flux2-klein-base-4b": "klein-base-4b", "flux2-klein-4b": "klein-4b"}
 _RESIDENZ = {"mtime": None, "wert": {}}
 
@@ -728,7 +728,9 @@ def pipeline_vorladen(mid, wid, max_s=1800):
         pipeline_stoppen()
         _pipeline_starten(mid)
     log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-    if VORLADBAR[mid] == "text":
+    if VORLADBAR[mid] == "3d":   # Grog3D: start the resident process, it loads all models and reports ready
+        t = {"task_id": "vorladen", "model": mid, "kind": "3d", "meta": {}}
+    elif VORLADBAR[mid] == "text":
         t = {"task_id": "vorladen", "model": mid, "kind": "text", "messages": [{"role": "user", "content": "Hi"}],
              "max_tokens": 1, "steps": 1, "stage": "speed", "meta": {}}
     else:

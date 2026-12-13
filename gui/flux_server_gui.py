@@ -536,7 +536,8 @@ class KartenWidget(QtWidgets.QFrame):
 STARTMODELLE = [("FLUX.2 klein base 4B (default)", "flux2"), ("Nothing – load on the first job", "none"),
                 ("FLUX.2 klein 4B (distilled)", "flux2-klein-4b"), ("FLUX.2 klein 9B", "flux2-klein-9b"),
                 ("FLUX 3 Image Klein", "flux3-image-klein"), ("Ideogram 4.6 dev", "ideogram-4.6-dev"),
-                ("FLUNG 8B (chat)", "flung-8b"), ("ZAYA1.5 8B (chat)", "zaya1.5-8b")]
+                ("FLUNG 8B (chat)", "flung-8b"), ("ZAYA1.5 8B (chat)", "zaya1.5-8b"),
+                ("Grog3D (photos to 3D)", "grog3d")]
 
 
 class EinstellungenSeite(QtWidgets.QWidget):
@@ -589,7 +590,7 @@ class EinstellungenSeite(QtWidgets.QWidget):
             self.startmodell[idx] = cb
             f.addRow(f"Card {idx} at server start", cb)
         f.addRow("", dim("Keep loaded and the idle time apply when you save; the start models at the next server "
-                         "start. Grog3D, Wan and LongCat load per job and are not kept."))
+                         "start. Wan and LongCat load per job and are not kept."))
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("Server")
