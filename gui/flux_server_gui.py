@@ -350,7 +350,8 @@ class Steuerung(QtCore.QObject):
         except requests.RequestException:
             pass
         spid = h.get("pid") or pid  # der echte Server; der Starter (pid) endet mit ihm
-        if not warte_auf_ende(spid, 45):
+        # 75 s: the server first lets the workers end their pipeline processes in order (up to 35 s)
+        if not warte_auf_ende(spid, 75):
             self.meldung.emit("The server does not respond - ending it (the workers end with it).")
             beende_hart(spid)
             warte_auf_ende(spid, 10)
@@ -538,7 +539,8 @@ STARTMODELLE = [("FLUX.2 klein base 4B (default)", "flux2"), ("Nothing – load 
                 ("FLUX 3 Image Klein", "flux3-image-klein"), ("Ideogram 4.6 dev", "ideogram-4.6-dev"),
                 ("FLUNG 8B (chat)", "flung-8b"), ("ZAYA1.5 8B (chat)", "zaya1.5-8b"),
                 ("Grog3D (photos to 3D)", "grog3d"), ("MOSS-SoundEffect v2 (text to sound)", "moss-sfx"),
-                ("ACE-Step 1.5 XL (text to music)", "ace-step"), ("Qwen3-TTS 1.7B (speech)", "qwen3-tts")]
+                ("ACE-Step 1.5 XL (text to music)", "ace-step"), ("Qwen3-TTS 1.7B (speech)", "qwen3-tts"),
+                ("FLiTo (image to 3D, research only)", "flito")]
 
 
 class EinstellungenSeite(QtWidgets.QWidget):

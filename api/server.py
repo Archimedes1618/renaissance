@@ -243,6 +243,11 @@ class Zustand:
 Z = Zustand()
 SPERRE = asyncio.Lock()
 NEUE_ARBEIT = None  # asyncio.Condition, im Lifespan angelegt
+# Orderly shutdown (control GUI): /internal/next answers "shutdown", each worker ends its pipeline process with "ende"
+# (worker.pipeline_stoppen) and exits; only what is still running after BEENDEN_WARTEN_S is killed as before. A card
+# stayed stuck at 100 % (46 W) after the old hard kill of a resident pipeline process (16.12.2026).
+BEENDEN = False
+BEENDEN_WARTEN_S = 35  # below the 75 s the control GUI waits before it kills the server
 WORKER = {}  # wid -> {state, info, last_seen, task, proc, ...}
 
 
@@ -264,6 +269,8 @@ def bild_antwort(bid):
         a["seconds"], a["sample_rate"] = m.get("seconds"), m.get("sample_rate")
     if m.get("preview"):
         a["preview_url"] = f"/api/files/{bid}.jpg"
+    if (m.get("files") or {}).get("gaussians_ply"):  # FLiTo: the 3D Gaussians as .ply
+        a["gaussians_url"] = f"/api/files/{bid}.ply"
     return a
 
 
@@ -433,6 +440,23 @@ def baue_media_tasks(body, job_id, mid):
             raise HTTPException(400, "Wan takes at most one start image (init_image) for image-to-video")
         if bilder:  # image-to-video: the image becomes the first frame (scaled and center-cropped to the size)
             refs.append(_ref_speichern(bilder[0]))
+    elif art == "3d" and mid == "flito":  # FLiTo: one image -> GLB (+ Gaussians PLY) (api\\pipelines.py flito)
+        bilder = (_als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []) + \
+            (_als_liste(body.get("reference_images")) or [])
+        if len(bilder) != 1:
+            raise HTTPException(400, "FLiTo takes exactly one image of the object (init_image); best on a plain green "
+                                     "background or as PNG with transparency")
+        refs.append(_ref_speichern(bilder[0]))
+        params["gaussians"] = body.get("gaussians") in (True, "true", "1", 1, "yes")  # also a .ply (~180 MB)
+        params["colour"] = body.get("colour", body.get("color", True)) not in (False, "false", "0", 0, "no")
+        art_mesh = str(body.get("mesh") or "sdf").strip().lower()
+        if art_mesh not in ("sdf", "sdf_pbr", "pbr"):
+            raise HTTPException(400, "mesh: sdf (default, vertex colours), sdf_pbr (the same mesh and colours plus "
+                                     "metallic and roughness per vertex from the PBR decoder) or pbr (Apple's preview "
+                                     "PBR mesh; can produce triangle soups at complex geometry)")
+        params["mesh"] = art_mesh
+        params["faces"] = zahl("faces", int, 1000000, 10000, 3000000)  # pbr: target face count (200,000 visibly crumples)
+        params["steps"] = 1000
     elif art == "3d":  # Grog3D: 1-16 photos -> GLB (api\\pipelines.py grog3d)
         bilder = (_als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []) + \
             (_als_liste(body.get("reference_images")) or [])
@@ -912,7 +936,7 @@ async def waechter():
     while True:
         await asyncio.sleep(5)
         for wid, w in list(WORKER.items()):
-            if w.get("state") == "disabled":
+            if w.get("state") == "disabled" or BEENDEN:  # no restarts while shutting down
                 continue
             proc = w.get("proc")
             tot = proc is not None and proc.poll() is not None
@@ -1070,6 +1094,9 @@ async def i_next(req: Request):
     w.update(last_seen=time.time(), state="ready", task=None, dit=d.get("dit"))
     ende = time.time() + 25
     while True:
+        if BEENDEN:  # server is shutting down: the worker stops its pipeline process and exits
+            w.update(state="stopping")
+            return {"task": None, "shutdown": True}
         async with SPERRE:
             _leihe_pruefen()
             t = None
@@ -1248,9 +1275,30 @@ async def admin_beenden(request: Request):
     if not CONTROL_TOKEN or host not in ("127.0.0.1", "::1") or not secrets.compare_digest(token, CONTROL_TOKEN):
         raise HTTPException(403, "Shutdown only by the control GUI on this computer")
     log.info("Beenden angefordert (Steuer-GUI)")
-    # wie Strg+C: uvicorn faehrt sauber herunter, lifespan beendet die Worker
-    asyncio.get_running_loop().call_later(0.3, signal.raise_signal, signal.SIGINT)
+    asyncio.create_task(_geordnet_beenden())
     return {"ok": True}
+
+
+async def _geordnet_beenden():
+    """Workers first stop their pipeline processes and exit on their own (BEENDEN -> /internal/next "shutdown"; a busy
+    worker gets it after its job), at most BEENDEN_WARTEN_S; then as Ctrl+C: uvicorn shuts down and the lifespan kills
+    whatever still runs."""
+    global BEENDEN
+    BEENDEN = True
+    if NEUE_ARBEIT is not None:
+        async with NEUE_ARBEIT:
+            NEUE_ARBEIT.notify_all()   # waiting long-polls answer at once
+    ende = time.time() + BEENDEN_WARTEN_S
+    while time.time() < ende:
+        laeuft = [wid for wid, w in WORKER.items() if w.get("proc") is not None and w["proc"].poll() is None]
+        if not laeuft:
+            log.info("Alle Worker geordnet beendet")
+            break
+        await asyncio.sleep(0.5)
+    else:
+        log.warning("Worker %s nach %d s noch aktiv - werden hart beendet", laeuft, BEENDEN_WARTEN_S)
+    # wie Strg+C: uvicorn faehrt herunter, lifespan beendet die restlichen Worker
+    asyncio.get_running_loop().call_later(0.3, signal.raise_signal, signal.SIGINT)
 
 
 @app.get("/api/inference/images/status")
@@ -1516,6 +1564,8 @@ async def medien_datei(name: str):
     pfad = b["path"]
     if endung.lower() == ".jpg" and (b.get("meta") or {}).get("preview"):
         pfad = b["meta"]["preview"]
+    elif endung.lower() == ".ply" and ((b.get("meta") or {}).get("files") or {}).get("gaussians_ply"):
+        pfad = b["meta"]["files"]["gaussians_ply"]
     elif endung.lower() != os.path.splitext(pfad)[1].lower():
         raise HTTPException(404, "file not found")
     if not os.path.exists(pfad):

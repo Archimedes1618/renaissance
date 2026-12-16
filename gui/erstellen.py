@@ -362,6 +362,18 @@ class CreateSeite(QtWidgets.QWidget):
         self.textur3d = QtWidgets.QCheckBox("Texture (PBR, about 4 min more)")
         self.textur3d.setToolTip("Without: grey mesh (repaired). With: texture flow and bake to a 2048² PBR texture.")
         f.addRow("Texture", self.textur3d)
+        # FLiTo: one image; optional 3D Gaussians as .ply next to the GLB
+        self.gauss3d = QtWidgets.QCheckBox("Also save the 3D Gaussians (.ply, about 200 MB)")
+        f.addRow("Gaussians", self.gauss3d)
+        self.pbr3d = QtWidgets.QComboBox()
+        for text, wert in (("Vertex colours (SDF mesh)", "sdf"), ("Vertex colours + metallic/roughness", "sdf_pbr"),
+                           ("PBR mesh (Apple's preview)", "pbr")):
+            self.pbr3d.addItem(text, wert)
+        self.pbr3d.setToolTip("Vertex colours: the detailed mesh coloured from the Gaussians. + metallic/roughness: the "
+                              "same mesh and colours with PBR values per vertex from the PBR decoder (about 25 s more; "
+                              "custom attributes _METALLIC/_ROUGHNESS, not shown by most viewers). PBR mesh: Apple's "
+                              "preview, 1 million faces, less colour detail, complex geometry can become triangle soup.")
+        f.addRow("Mesh", self.pbr3d)
         # audio (MOSS-SoundEffect): length of the sound
         self.laenge_audio = QtWidgets.QDoubleSpinBox()
         self.laenge_audio.setRange(0.1, 30.0)
@@ -589,8 +601,15 @@ class CreateSeite(QtWidgets.QWidget):
 
     def _sichtbarkeit(self, m):
         art = m["task"] if m else "image"
-        for feld in (self.fotos3d_zeile, self.textur3d):
-            self._zeile(feld, art == "3d")
+        flito = bool(m) and m["id"] == "flito"
+        self._zeile(self.fotos3d_zeile, art == "3d")
+        self._zeile(self.textur3d, art == "3d" and not flito)
+        self._zeile(self.gauss3d, art == "3d" and flito)
+        self._zeile(self.pbr3d, art == "3d" and flito)
+        self.fotos3d.setToolTip("FLiTo: one image of the object (the first in the list), frontal, best on a plain green "
+                                "background or as PNG with transparency. Research use only (Apple licence)." if flito else
+                                "Photos of the same room or object from different viewpoints (1-16). The first photo "
+                                "sets the start view of the result.")
         self._zeile(self.prompt, art != "3d")
         self._zeile(self.stufe, art != "3d")
         fl4 = bool(m) and m["id"] in FLUX2_4B
@@ -727,11 +746,16 @@ class CreateSeite(QtWidgets.QWidget):
             elif m["task"] == "3d":
                 fotos = [self.fotos3d.item(i).text() for i in range(self.fotos3d.count())]
                 if not fotos:
-                    self.info.setText("Grog3D needs at least one photo (Add photos …).")
+                    self.info.setText("Add a photo or image first (Add photos …).")
                     return
                 body["turbo"] = "standard"
-                body["reference_images"] = [self._b64(pf, "image/png") for pf in fotos]
-                body["texture"] = self.textur3d.isChecked()
+                if m["id"] == "flito":   # one image; research use only (Apple licence)
+                    body["init_image"] = self._b64(fotos[0], "image/png")
+                    body["gaussians"] = self.gauss3d.isChecked()
+                    body["mesh"] = self.pbr3d.currentData()
+                else:
+                    body["reference_images"] = [self._b64(pf, "image/png") for pf in fotos]
+                    body["texture"] = self.textur3d.isChecked()
             elif m["task"] == "speech":
                 tm = self.tts_modus.currentData()
                 body.update(mode=tm, language=self.tts_sprache.currentText(), normalize=self.normal_audio.isChecked())
@@ -871,7 +895,8 @@ class CreateSeite(QtWidgets.QWidget):
             text += f" · {meta.get('frames')} frames"
         if b.get("kind") == "3d":
             text += f" · {meta.get('views')} photos · {meta.get('faces') or '?'} faces" + \
-                    (" · textured" if meta.get("texture") else "")
+                    (" · textured" if meta.get("texture") else "") + \
+                    (" · research use only" if meta.get("model") == "flito" else "")
         if b.get("kind") in ("audio", "music", "speech"):
             text += f" · {meta.get('seconds')} s, {(meta.get('sample_rate') or 48000) // 1000} kHz WAV"
         if b.get("kind") == "music" and (meta.get("metas") or {}).get("bpm"):

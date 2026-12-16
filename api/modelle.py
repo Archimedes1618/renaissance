@@ -103,6 +103,20 @@ QUELLEN = {
         "pflicht": ["code/grog3d/inference/pipeline.py", "weights/ss_flow.pt", "weights/geo_flow.pt",
                     "weights/tex_flow.pt", "weights/vggt_omega_1b_512.pt", "venv/Scripts/python.exe"],
     },
+    # FLiTo 1-step (Apple, image -> 3D): research port in scripts\flito.py. One local folder with the Apple code
+    # (github.com/apple-aiml-research/ml-flito), the weights (huggingface.co/apple/FLiTo: flito_1step.ckpt,
+    # lito_new_ft_voxel.ckpt), DINOv2 ViT-L/14-reg (code + weights, Apache-2.0), TRELLIS at the commit FLiTo pins with
+    # FlexiCubes (MIT / Apache-2.0) and TRELLIS's sparse-structure decoder (MIT). No Hub download from the server.
+    "flito-laufzeit": {
+        "repo": "apple/FLiTo", "gated": False,
+        "lizenz": "Apple Machine Learning Research Model License (research purposes only)",
+        "dateien": ["*"],
+        "pflicht": ["code/src/lito/trainers/lito_dit_trainer.py", "weights/flito_1step.ckpt",
+                    "weights/lito_new_ft_voxel.ckpt", "dinov2/hubconf.py",
+                    "dinov2_weights/dinov2_vitl14_reg4_pretrain.pth", "trellis/trellis/__init__.py",
+                    "trellis/trellis/representations/mesh/flexicubes/flexicubes.py",
+                    "trellis_ss/ss_dec_conv3d_16l8_fp16.safetensors"],
+    },
     # MOSS-SoundEffect v2.0 (OpenMOSS / MOSS AI): text -> sound effect, 48 kHz mono, up to 30 s. Our own runner
     # (scripts\moss_sfx.py) needs only the weights, not the MOSS-TTS package.
     "moss-sfx-v2": {
@@ -221,6 +235,16 @@ MODELLE = {
                         "License.",
         "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": True,
     },
+    "flito": {
+        "name": "FLiTo 1-step (image to 3D, research only)", "aufgabe": "3d", "quellen": ["flito-laufzeit"],
+        "beschreibung": "Apple FLiTo: one image of an object becomes a 3D mesh (GLB with vertex colours) and 3D "
+                        "Gaussians (PLY) in a few seconds. Best input: the object alone, frontal, on a plain solid "
+                        "green (chroma key) background or as PNG with transparency; on white, soft shadows become "
+                        "part of the object. LICENCE: Apple Machine Learning Research Model License - research "
+                        "purposes only, no commercial use or product development; this also covers what you make "
+                        "with it.",
+        "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": True,
+    },
     "moss-sfx": {
         "name": "MOSS-SoundEffect v2 (text to sound)", "aufgabe": "audio", "quellen": ["moss-sfx-v2"],
         "beschreibung": "Sound effects and ambience from a text prompt (English or Chinese): 48 kHz mono WAV, 0.1 to "
@@ -312,7 +336,7 @@ def katalog(cfg=None):
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
                "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7,
-               "grog3d": 24.8, "moss-sfx": 11.2, "ace-step": 30.0,
+               "grog3d": 24.8, "flito": 7.2, "moss-sfx": 11.2, "ace-step": 30.0,
                "qwen3-tts": 13.6}
 
 

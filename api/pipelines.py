@@ -1163,11 +1163,104 @@ def qwen3_tts(t):
             "duration_s": round(time.time() - t_start, 2)}
 
 
+# --- FLiTo 1-step (Apple, image -> 3D; research only) ----------------------------------------------------------------
+def flito(t):
+    """One image -> GLB mesh with vertex colours (+ optional 3DGS .ply) with FLiTo (scripts\\flito.py): 1-step mean
+    flow for the LiTo tokens, LiTo's Gaussian decoder, SDF mesh head + FlexiCubes. Resident after the first job
+    (~5 GB; with the PBR decoders ~9 GB). "mesh": "pbr" decodes Apple's PBR mesh instead (base colour, metallic,
+    roughness per vertex; their preview, can make triangle soups). flito is imported before anything else of FLiTo; it replaces the training-only packages by placeholders,
+    forces weights_only loading and routes attention to the gfx906 flash kernel - all in this process only (each model
+    has its own pipeline process). Licence of the weights: Apple ML Research Model License, research purposes only."""
+    os.environ.setdefault("FT_FLITO", modelle.pfade("flito")["flito-laufzeit"])
+    import flito as fl
+
+    z = ZUSTAND.setdefault("flito", {})
+    if "m" not in z:
+        fortschritt(0, 1000, "Loading FLiTo (first job; stays loaded)")
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+        gesamt = torch.cuda.get_device_properties(device).total_memory
+        torch.cuda.set_per_process_memory_fraction((gesamt - 2 * 2**30) / gesamt, device)
+        m = fl.laden(device)
+        fl.mesh_laden(m)
+        fl.rocblas_ohne_atomics()   # same seed -> same GLB (FlexiCubes runs on the CPU for the same reason)
+        z["m"] = m
+        frei()
+    m = z["m"]
+    if t.get("task_id") == "vorladen":
+        return {"vram_gb": round(torch.cuda.memory_allocated() / 2**30, 2)}
+    t0 = time.time()
+    bilder = list(t.get("ref_images") or [])
+    if len(bilder) != 1:
+        raise RuntimeError("FLiTo needs exactly one image.")
+    with Image.open(bilder[0]) as b:
+        cond = fl.vorbereiten(b.copy())
+    ziel = t["out_path"]
+    stamm = os.path.splitext(ziel)[0]
+    vorschau = stamm + ".jpg"   # preview: the object as FLiTo sees it (cut out, cropped, 518 px), on grey
+    c = cond.numpy()
+    Image.fromarray(((c[..., :3] * c[..., 3:] + 0.85 * (1 - c[..., 3:])) * 255).round().astype(np.uint8)).save(
+        vorschau, quality=90)
+    zeiten = {}
+    fortschritt(100, 1000, "Shape tokens")
+    torch.manual_seed(int(t.get("seed") or 0) % (2**63))
+    a = time.time()
+    out = fl.erzeugen(m, cond)
+    torch.cuda.synchronize()
+    zeiten["tokens_s"] = round(time.time() - a, 2)
+    fortschritt(400, 1000, "Gaussians")
+    a = time.time()
+    g = fl.gaussians(m, out)
+    torch.cuda.synchronize()
+    zeiten["gaussians_s"] = round(time.time() - a, 2)
+    dateien = {}
+    if t.get("gaussians"):
+        n = fl.ply_schreiben(stamm + "_gaussians.ply", g)
+        dateien["gaussians_ply"] = stamm + "_gaussians.ply"
+    art_mesh = t.get("mesh") or "sdf"
+    pbr = art_mesh == "pbr"
+    if art_mesh in ("pbr", "sdf_pbr"):   # O-Voxel head + TRELLIS.2 decoders, loaded on first use
+        if getattr(m, "pbr", None) is None:
+            fortschritt(450, 1000, "Loading the PBR decoders (first PBR job)")
+            fl.pbr_laden(m)
+    if pbr:
+        schritte = {"cells": 500, "head": 550, "shape": 600, "material": 700, "mesh": 800, "simplify": 850, "glb": 950}
+    elif art_mesh == "sdf_pbr":
+        schritte = {"cells": 500, "network": 550, "flexicubes": 600, "gaussians": 620, "colours": 640, "glb": 660,
+                    "material": 700}
+    else:
+        schritte = {"cells": 550, "network": 650, "flexicubes": 800, "gaussians": 860, "colours": 880, "glb": 950}
+    melden = (lambda schritt, pct, sek=None: fortschritt(schritte.get(schritt, 900), 1000, f"Mesh: {schritt}")
+              if pct == 0 else None)
+    if pbr:
+        r = fl.pbr(m, out, flaechen=int(t.get("faces") or 1000000), fortschritt=melden)
+    elif art_mesh == "sdf_pbr":   # SDF mesh with its Gaussian colours + metallic/roughness from the PBR decoder
+        glb, stats, zeit = fl.mesh_mit_pbr(m, out, g, fortschritt=melden)
+        r = {"glb": glb, "stats": stats, "timings": dict(zeit, material=stats.get("material_s"))}
+    else:
+        r = fl.mesh(m, out, g, farbe=t.get("colour", True), fortschritt=melden)
+    zeiten.update({f"mesh_{k}_s": v for k, v in r["timings"].items() if v})
+    tmp = ziel + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(r["glb"])
+    os.replace(tmp, ziel)
+    dateien["glb"] = ziel
+    del out, g
+    frei()
+    fortschritt(1000, 1000, "done")
+    zeiten["total_s"] = round(time.time() - t0, 2)
+    return {**t.get("meta", {}), "preview": vorschau, "views": 1, "faces": r["stats"].get("num_faces"),
+            "cells": r["stats"].get("num_cells"), "mesh": art_mesh,
+            "colour": True if art_mesh != "sdf" else bool(t.get("colour", True)), "files": dateien,
+            "timings": zeiten, "license": "Apple Machine Learning Research Model License: research purposes only "
+                                          "(no commercial use or product development)"}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
              "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text,
              "grog3d": grog3d, "moss-sfx": moss_sfx, "ace-step": ace_step,
-             "qwen3-tts": qwen3_tts}
+             "qwen3-tts": qwen3_tts, "flito": flito}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
@@ -1214,6 +1307,14 @@ def dienst():
                 zeilen.put(z)
         zeilen.put("ende")
 
+    # scipy (in the Grog3D venv, which runs FLiTo) must be imported before the stdin reader blocks: imported later,
+    # it hangs for good (16.12.2026, FLiTo's plibs import scipy.stats; Windows serialises synchronous pipe handles,
+    # and scipy's native runtime touches the standard handles when it loads). venv-zluda has no scipy: nothing happens.
+    for _m in ("scipy.stats", "scipy.spatial", "scipy.sparse.csgraph"):
+        try:
+            __import__(_m)
+        except ImportError:
+            break
     threading.Thread(target=lesen, daemon=True).start()
     melde(event="ready")
     while True:
