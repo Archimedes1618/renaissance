@@ -1058,6 +1058,12 @@ def _partner_fuer(wid):
     return None
 
 
+# Pipeline models that may run on both cards at the same time once each worker has them loaded (sound, music,
+# speech: 23-45 s jobs that a batch sends by the dozen)
+PARALLEL_PIPELINES = {"moss-sfx", "ace-step", "qwen3-tts"}
+PARALLEL_AB = 3  # queued jobs of such a model from which a second card loads it as well
+
+
 def _waehle_task(cache, dit=None, aktiv=None, wid=None):
     queued = [Z.tasks[t] for t in Z.reihenfolge if Z.tasks[t]["status"] == "queued"]
     # models of api\pipelines.py (chat and media: FLUNG, Ideogram, FLUX 3, 9B, Wan, LongCat): leave a job to the worker
@@ -1065,11 +1071,24 @@ def _waehle_task(cache, dit=None, aktiv=None, wid=None):
     # cache lives in that worker's pipeline process), and these jobs run one at a time anyway, so waiting for that
     # worker costs nothing. Only a worker that has the model, or any worker if none has it, takes the job.
     geladen_bei = {w.get("dit") for x, w in WORKER.items() if x != wid and w.get("state") in ("ready", "busy")}
+    # Exception: sound, music and speech batches (PARALLEL_PIPELINES) with at least PARALLEL_AB queued jobs: a second
+    # card loads the model too, then both work through the queue at once
+    anzahl = {}
+    for t in queued:
+        if t["params"].get("kind"):
+            anzahl[t["params"].get("model")] = anzahl.get(t["params"].get("model"), 0) + 1
+    viele = {m for m in PARALLEL_PIPELINES if anzahl.get(m, 0) >= PARALLEL_AB}
     queued = [t for t in queued if not t["params"].get("kind") or t["params"].get("model") == dit
-              or t["params"].get("model") not in geladen_bei]
-    gross_laeuft = any(t["status"] == "running" and t["params"].get("kind") for t in Z.tasks.values())
-    if gross_laeuft:  # models of api\pipelines.py load through the 32 GB of RAM: one at a time
-        queued = [t for t in queued if not t["params"].get("kind")]
+              or t["params"].get("model") not in geladen_bei or t["params"].get("model") in viele]
+    laufend = {t["params"].get("model") for t in Z.tasks.values() if t["status"] == "running" and t["params"].get("kind")}
+    if laufend:  # models of api\pipelines.py load through the 32 GB of RAM: one at a time ...
+        # ... unless this worker has the model loaded already and it may run on both cards at once (no loading, and
+        # all running pipeline jobs are of such models). Grog3D and FLiTo stay one at a time: two Grog3D processes
+        # at once corrupted integer tensors (12.12.2026); FLiTo shares its runtime and has not been checked.
+        zugleich = laufend <= PARALLEL_PIPELINES
+        queued = [t for t in queued if not t["params"].get("kind")
+                  or (zugleich and t["params"].get("model") in PARALLEL_PIPELINES
+                      and (t["params"].get("model") == dit or t["params"].get("model") in viele))]
     if not queued:
         return None
     standard = CFG["model"]["model_version"]
