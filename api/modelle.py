@@ -132,6 +132,31 @@ QUELLEN = {
         "pflicht": ["config.json", "model-00001-of-00004.safetensors", "model-00004-of-00004.safetensors",
                     "silence_latent.pt"],
     },
+    # Qwen3-TTS 12Hz 1.7B (Qwen): speech in 10 languages. Three checkpoints (voice design from a description, 9 preset
+    # voices, voice cloning) plus a local runtime: the Qwen3-TTS code (github.com/QwenLM/Qwen3-TTS) and the
+    # transformers 4.57.3 it needs, installed with pip --target into pydeps\ (venv-zluda keeps transformers 5.x);
+    # set up as in scripts\qwen_tts.py. The runtime has no Hub download.
+    "qwen3-tts-laufzeit": {
+        "repo": "QwenLM/Qwen3-TTS", "gated": False, "lizenz": "Apache-2.0",
+        "dateien": ["*"],
+        "pflicht": ["code/qwen_tts/core/models/modeling_qwen3_tts.py", "pydeps/transformers/__init__.py",
+                    "pydeps/huggingface_hub/__init__.py", "pydeps/tokenizers/__init__.py"],
+    },
+    "qwen3-tts-voicedesign": {
+        "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "gated": False, "lizenz": "Apache-2.0",
+        "dateien": ["*"],
+        "pflicht": ["model.safetensors", "config.json", "vocab.json", "speech_tokenizer/model.safetensors"],
+    },
+    "qwen3-tts-customvoice": {
+        "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "gated": False, "lizenz": "Apache-2.0",
+        "dateien": ["*"],
+        "pflicht": ["model.safetensors", "config.json", "vocab.json", "speech_tokenizer/model.safetensors"],
+    },
+    "qwen3-tts-base": {
+        "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "gated": False, "lizenz": "Apache-2.0",
+        "dateien": ["*"],
+        "pflicht": ["model.safetensors", "config.json", "vocab.json", "speech_tokenizer/model.safetensors"],
+    },
 }
 
 # --- models as the user sees them ---------------------------------------------------------------------------------
@@ -213,6 +238,15 @@ MODELLE = {
                         "per song (mostly the planner). MIT; generated music may be used commercially.",
         "schritte": 8, "guidance": 1.0, "loras": False, "referenzen": False,
     },
+    "qwen3-tts": {
+        "name": "Qwen3-TTS 1.7B (speech)", "aufgabe": "speech",
+        "quellen": ["qwen3-tts-laufzeit", "qwen3-tts-voicedesign", "qwen3-tts-customvoice", "qwen3-tts-base"],
+        "beschreibung": "Speech in 10 languages (incl. German and English), 24 kHz mono WAV. Three modes: design a "
+                        "voice from a description, 9 preset voices with style instructions, or clone a voice from a "
+                        "reference WAV (for a fixed character voice: design once, then clone). Own decode kernels: "
+                        "about 3-4x faster than real time. Apache 2.0.",
+        "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": False,
+    },
 }
 
 
@@ -278,7 +312,8 @@ def katalog(cfg=None):
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
                "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7,
-               "grog3d": 24.8, "moss-sfx": 11.2, "ace-step": 30.0}
+               "grog3d": 24.8, "moss-sfx": 11.2, "ace-step": 30.0,
+               "qwen3-tts": 13.6}
 
 
 def pfade(mid, cfg=None):

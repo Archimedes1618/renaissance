@@ -174,7 +174,7 @@ class ModelsSeite(QtWidgets.QWidget):
         for i, m in enumerate(self.katalog):
             d = self.downloads.get(m["id"])
             werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar", "text": "Chat", "3d": "3D",
-                                 "audio": "Audio", "music": "Music"}.get(m["task"], m["task"]),
+                                 "audio": "Audio", "music": "Music", "speech": "Speech"}.get(m["task"], m["task"]),
                      f"~{m['download_gb']:.0f} GB" if m.get("download_gb") else "–",
                      ", ".join(sorted({q["license"] + (" · gated" if q["gated"] else "") for q in m["sources"]}))]
             for j, w in enumerate(werte):
@@ -406,6 +406,35 @@ class CreateSeite(QtWidgets.QWidget):
         self.variante.setToolTip("Size of the diffusion model. Both stay loaded once used; the planner takes most of "
                                  "the time either way.")
         f.addRow("Model size", self.variante)
+        # speech (Qwen3-TTS): mode, voice description / preset speaker / reference WAV, language
+        self.tts_modus = QtWidgets.QComboBox()
+        for text, wert in (("Design a voice from a description", "design"), ("Preset voice", "preset"),
+                           ("Clone a voice from a WAV", "clone")):
+            self.tts_modus.addItem(text, wert)
+        self.tts_modus.setToolTip("For a character that speaks many lines: design a voice once, keep a good result "
+                                  "as reference WAV, then clone it for every further line.")
+        self.tts_modus.currentIndexChanged.connect(lambda *_: self._sichtbarkeit(self._m()))
+        f.addRow("Voice", self.tts_modus)
+        self.stimme = QtWidgets.QLineEdit()
+        self.stimme.setPlaceholderText("e.g. an old, cackling witch with a high, scratchy voice")
+        f.addRow("Description", self.stimme)
+        self.sprecher = QtWidgets.QComboBox()
+        for sp in ("serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric", "dylan"):
+            self.sprecher.addItem(sp)
+        f.addRow("Speaker", self.sprecher)
+        self.anweisung = QtWidgets.QLineEdit()
+        self.anweisung.setPlaceholderText("optional style, e.g. speak calmly and a little mysterious")
+        f.addRow("Style", self.anweisung)
+        self.ref_wav = self._datei_zeile("Reference voice (WAV, 3-15 s, clean speech)", "WAV (*.wav)")
+        f.addRow("Reference", self.ref_wav)
+        self.ref_text = QtWidgets.QLineEdit()
+        self.ref_text.setPlaceholderText("optional: exact words spoken in the reference (better similarity)")
+        f.addRow("Ref. text", self.ref_text)
+        self.tts_sprache = QtWidgets.QComboBox()
+        for code in ("auto", "english", "german", "french", "spanish", "italian", "portuguese", "russian", "japanese",
+                     "korean", "chinese"):
+            self.tts_sprache.addItem(code)
+        f.addRow("Speech language", self.tts_sprache)
         self.planer = QtWidgets.QCheckBox("Planner (recommended)")
         self.planer.setChecked(True)
         self.planer.setToolTip("A 1.7B language model first writes the arrangement and plans the structure (about "
@@ -587,15 +616,24 @@ class CreateSeite(QtWidgets.QWidget):
         for feld in (self.foto, self.audio, self.max_s):
             self._zeile(feld, art == "avatar")
         self._zeile(self.laenge_audio, art == "audio")
-        self._zeile(self.normal_audio, art in ("audio", "music"))
+        self._zeile(self.normal_audio, art in ("audio", "music", "speech"))
+        tm = self.tts_modus.currentData() if hasattr(self, "tts_modus") else "design"
+        self._zeile(self.tts_modus, art == "speech")
+        self._zeile(self.tts_sprache, art == "speech")
+        self._zeile(self.stimme, art == "speech" and tm == "design")
+        self._zeile(self.sprecher, art == "speech" and tm == "preset")
+        self._zeile(self.anweisung, art == "speech" and tm == "preset")
+        self._zeile(self.ref_wav, art == "speech" and tm == "clone")
+        self._zeile(self.ref_text, art == "speech" and tm == "clone")
         for feld in (self.lyrics, self.sprache, self.laenge_musik, self.bpm, self.tonart, self.takt, self.variante,
                      self.planer):
             self._zeile(feld, art == "music")
         self._zeile(self.negativ, art in ("video", "audio") or (m is not None and m["id"] == "flux2-klein-base-4b"))
         self._zeile(self.lora, fl4)
         self._zeile(self.referenz, art == "image" and m is not None and bool(m.get("references")))
-        self._zeile(self.schritte, art not in ("avatar", "3d", "music"))
-        self._zeile(self.guidance, art not in ("avatar", "3d", "music") and (m is None or m["default_guidance"] != 1.0))
+        self._zeile(self.schritte, art not in ("avatar", "3d", "music", "speech"))
+        self._zeile(self.guidance, art not in ("avatar", "3d", "music", "speech") and
+                    (m is None or m["default_guidance"] != 1.0))
         if art == "music":
             self.normal_audio.setChecked(True)
 
@@ -637,7 +675,8 @@ class CreateSeite(QtWidgets.QWidget):
         self.schritte.setValue(m["default_steps"])
         self.guidance.setValue(m["default_guidance"])
         self.stufe.clear()
-        nur = {"avatar": ("speed", "superspeed"), "audio": ("hd", "speed"), "music": ("speed",)}.get(m["task"])
+        nur = {"avatar": ("speed", "superspeed"), "audio": ("hd", "speed"), "music": ("speed",),
+               "speech": ("speed",)}.get(m["task"])
         erlaubt = [s for s in STUFEN if nur is None or s[0] in nur]
         for wert, text in erlaubt:
             self.stufe.addItem(text, wert)
@@ -693,6 +732,25 @@ class CreateSeite(QtWidgets.QWidget):
                 body["turbo"] = "standard"
                 body["reference_images"] = [self._b64(pf, "image/png") for pf in fotos]
                 body["texture"] = self.textur3d.isChecked()
+            elif m["task"] == "speech":
+                tm = self.tts_modus.currentData()
+                body.update(mode=tm, language=self.tts_sprache.currentText(), normalize=self.normal_audio.isChecked())
+                if tm == "design":
+                    if not self.stimme.text().strip():
+                        self.info.setText("Describe the voice (Description), e.g. 'a deep, calm old man'.")
+                        return
+                    body["voice"] = self.stimme.text().strip()
+                elif tm == "preset":
+                    body["speaker"] = self.sprecher.currentText()
+                    if self.anweisung.text().strip():
+                        body["instruct"] = self.anweisung.text().strip()
+                else:
+                    if not self.ref_wav.feld.text().strip():
+                        self.info.setText("Choose a reference WAV for cloning.")
+                        return
+                    body["ref_audio"] = self._b64(self.ref_wav.feld.text().strip(), "audio/wav")
+                    if self.ref_text.text().strip():
+                        body["ref_text"] = self.ref_text.text().strip()
             elif m["task"] == "music":
                 body.update(seconds=self.laenge_musik.value(), lyrics=self.lyrics.toPlainText().strip(),
                             language=self.sprache.currentText().strip() or "unknown",
@@ -814,17 +872,17 @@ class CreateSeite(QtWidgets.QWidget):
         if b.get("kind") == "3d":
             text += f" · {meta.get('views')} photos · {meta.get('faces') or '?'} faces" + \
                     (" · textured" if meta.get("texture") else "")
-        if b.get("kind") in ("audio", "music"):
+        if b.get("kind") in ("audio", "music", "speech"):
             text += f" · {meta.get('seconds')} s, {(meta.get('sample_rate') or 48000) // 1000} kHz WAV"
         if b.get("kind") == "music" and (meta.get("metas") or {}).get("bpm"):
             ms = meta["metas"]
             text += f" · {ms.get('bpm')} BPM" + (f", {ms.get('keyscale')}" if ms.get("keyscale") else "")
         self.info.setText(text)
         self.ergebnis_url = self._url(b["url"])
-        self.b_play.setVisible(b.get("kind") in ("video", "avatar", "audio", "music"))   # play/pause for videos and sounds
+        self.b_play.setVisible(b.get("kind") in ("video", "avatar", "audio", "music", "speech"))   # play/pause for videos and sounds
         if b.get("kind") == "3d":
             self._zeige_3d(self.ergebnis_url)
-        elif b.get("kind") in ("audio", "music"):
+        elif b.get("kind") in ("audio", "music", "speech"):
             self.pixmap = None
             self.bild.setPixmap(QtGui.QPixmap())
             self.bild.setText(f"♪  {b.get('prompt') or ''}\n\n{meta.get('seconds')} s sound · Play / pause or "

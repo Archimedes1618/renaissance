@@ -260,7 +260,7 @@ def bild_antwort(bid):
     a = {"id": bid, "url": bild_url(bid), "seed": m.get("seed"), "prompt": m.get("prompt"),
          "width": m.get("width"), "height": m.get("height"), "duration_s": m.get("duration_s"), "metadata": m,
          "kind": m.get("kind", "image")}
-    if m.get("kind") in ("audio", "music"):
+    if m.get("kind") in ("audio", "music", "speech"):
         a["seconds"], a["sample_rate"] = m.get("seconds"), m.get("sample_rate")
     if m.get("preview"):
         a["preview_url"] = f"/api/files/{bid}.jpg"
@@ -334,10 +334,14 @@ def _audio_speichern(daten):
 
 # Stages per model family: LongCat does not fit on one card with fp16 weights (hd/hdfast/quality)
 MEDIA_STUFEN = {"image": TURBO_STUFEN, "video": TURBO_STUFEN, "avatar": ("speed", "superspeed"), "3d": ("standard",),
-                "audio": ("hd", "speed"), "music": ("speed",)}
+                "audio": ("hd", "speed"), "music": ("speed",), "speech": ("speed",)}
 MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed", "3d": "standard", "audio": "speed",
-                        "music": "speed"}
-ENDUNG = {"video": ".mp4", "avatar": ".mp4", "3d": ".glb", "audio": ".wav", "music": ".wav"}  # result file per kind (default .png)
+                        "music": "speed", "speech": "speed"}
+ENDUNG = {"video": ".mp4", "avatar": ".mp4", "3d": ".glb", "audio": ".wav", "music": ".wav", "speech": ".wav"}  # result file per kind (default .png)
+SPRECHER = ("serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric", "dylan")  # Qwen3-TTS presets
+SPRACHEN = {"auto": "auto", "en": "english", "de": "german", "zh": "chinese", "ja": "japanese", "ko": "korean",
+            "fr": "french", "ru": "russian", "pt": "portuguese", "es": "spanish", "it": "italian"}
+SPRACHE_TEXT_MAX = 2000  # characters per line
 MUSIK_LYRICS_MAX = 8000  # characters (the lyric encoder sees at most 2048 tokens)
 AUDIO_PROMPTS_MAX = 64  # audio jobs may carry a list of prompts (one clip per prompt/seed pair)
 
@@ -357,16 +361,18 @@ def baue_media_tasks(body, job_id, mid):
         prompt = "A person is talking naturally, looking at the camera."
     if art == "3d" and not (isinstance(prompt, str) and prompt.strip()):
         prompt = "3D reconstruction from photos"
+    if art == "speech":  # the text to speak: "text" (or "prompt"), several lines: "texts" (or "prompts")
+        prompt = body.get("text") if body.get("text") not in (None, "") else prompt
     prompts = None
-    if art == "audio" and body.get("prompts") is not None:  # several sounds in one job, like images
-        prompts = _als_liste(body.get("prompts"))
+    if art in ("audio", "speech") and (body.get("prompts") is not None or body.get("texts") is not None):
+        prompts = _als_liste(body.get("texts") if body.get("texts") is not None else body.get("prompts"))
         if not prompts or not all(isinstance(p, str) and p.strip() for p in prompts):
             raise HTTPException(400, "prompts must be a list of non-empty strings")
         prompt = prompts[0]
     if not isinstance(prompt, str) or not prompt.strip():
         raise HTTPException(400, "prompt missing")
     seeds = _als_liste(body.get("seeds")) or _als_liste(body.get("seed")) or [secrets.randbelow(2**32)]
-    if len(seeds) > 16 and not (art == "audio" and prompts and len(seeds) == len(prompts)):
+    if len(seeds) > 16 and not (art in ("audio", "speech") and prompts and len(seeds) == len(prompts)):
         raise HTTPException(400, "at most 16 seeds per request for this model")
     if prompts and len(prompts) > 1 and len(seeds) > 1 and len(prompts) != len(seeds):
         raise HTTPException(400, "prompts and seeds must have the same length (one clip per pair)")
@@ -471,6 +477,46 @@ def baue_media_tasks(body, job_id, mid):
         params["planner"] = body.get("planner", body.get("thinking", True)) not in (False, "false", "0", 0, "no")
         params["normalize"] = body.get("normalize", True) not in (False, "false", "0", 0, "no")
         params["steps"], params["guidance"] = 8, 1.0  # turbo: 8 steps, CFG-distilled
+    elif art == "speech":  # Qwen3-TTS (api\\pipelines.py qwen3_tts): design / preset / clone
+        for t_ in (prompts or [prompt]):
+            if len(t_) > SPRACHE_TEXT_MAX:
+                raise HTTPException(400, f"text: at most {SPRACHE_TEXT_MAX} characters per line")
+        modus = str(body.get("mode") or ("clone" if body.get("ref_audio") else
+                                         ("preset" if body.get("speaker") else "design"))).strip().lower()
+        if modus not in ("design", "preset", "clone"):
+            raise HTTPException(400, "mode: design (voice from a description), preset (speaker) or clone (ref_audio)")
+        params["mode"] = modus
+        sprache = str(body.get("language") or "auto").strip().lower()
+        sprache = SPRACHEN.get(sprache, sprache)
+        if sprache not in SPRACHEN.values():
+            raise HTTPException(400, f"language: one of {', '.join(sorted(set(SPRACHEN.values())))} (or en, de, ...)")
+        params["language"] = sprache
+        if modus == "design":
+            stimme = body.get("voice") or body.get("instruct")
+            if not isinstance(stimme, str) or not stimme.strip():
+                raise HTTPException(400, "mode design needs voice: a description of the voice "
+                                         "(e.g. 'an old, cackling witch with a high, scratchy voice')")
+            if len(stimme) > 600:
+                raise HTTPException(400, "voice: at most 600 characters")
+            params["voice"] = stimme.strip()
+        elif modus == "preset":
+            sp = str(body.get("speaker") or "").strip().lower()
+            if sp not in SPRECHER:
+                raise HTTPException(400, f"speaker: one of {', '.join(SPRECHER)}")
+            params["speaker"] = sp
+            anw = body.get("instruct")
+            params["instruct"] = anw.strip()[:600] if isinstance(anw, str) and anw.strip() else None
+        else:
+            if not body.get("ref_audio"):
+                raise HTTPException(400, "mode clone needs ref_audio: a WAV file as Base64 or data: URL")
+            audio = _audio_speichern(body["ref_audio"])
+            if not audio[0].lower().endswith(".wav"):
+                raise HTTPException(400, "ref_audio: only WAV is supported for cloning")
+            rt = body.get("ref_text")
+            params["ref_text"] = rt.strip()[:2000] if isinstance(rt, str) and rt.strip() else None
+        params["max_seconds"] = zahl("max_seconds", float, 0, 0, 160)  # 0 = from the text length
+        params["normalize"] = body.get("normalize") in (True, "true", "1", 1, "yes")
+        params["steps"], params["guidance"] = 1, 1.0
     else:  # avatar
         bilder = (_als_liste(body.get("init_image")) or []) + (_als_liste(body.get("reference_images")) or [])
         if len(bilder) != 1:
@@ -488,7 +534,7 @@ def baue_media_tasks(body, job_id, mid):
     if body.get("two_cards") in (True, "true", "1", 1):
         karten = 2
     if karten == 2:
-        if art in ("image", "3d", "audio", "music"):
+        if art in ("image", "3d", "audio", "music", "speech"):
             raise HTTPException(400, "two cards are only used for video (Wan CFG) and avatar (LongCat context parallel)")
         if art == "video" and params["guidance"] == 1.0:
             raise HTTPException(400, "two cards only help Wan with guidance above 1 (the second card runs the "

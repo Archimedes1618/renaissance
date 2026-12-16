@@ -1092,10 +1092,82 @@ def ace_step(t):
             "format": "wav pcm16", **info, "duration_s": round(time.time() - t_start, 2)}
 
 
+# --- Qwen3-TTS 12Hz 1.7B (text -> speech) ------------------------------------------------------------------------
+def qwen3_tts(t):
+    """Speech (scripts\\qwen_tts.py + qwen_tts_kern.py): 24 kHz mono WAV in three modes - "design" (voice from a
+    description), "preset" (9 speakers, optional instruct), "clone" (reference WAV, with ref_text: in-context, else
+    speaker vector only). The Qwen3-TTS code needs transformers 4.57.3 from its own pydeps folder: qwen_tts is imported
+    first and this process does NOT call karte() (that imports the worker and with it transformers 5.x via musubi);
+    each model runs in its own pipeline process, so the two versions never meet. Models load on first use and stay
+    (after abspecken ~6 GB each, all three fit); rocBLAS atomics off (same seed -> same audio)."""
+    lauf = modelle.pfade("qwen3-tts")
+    os.environ.setdefault("FT_QWEN_TTS_PYDEPS", os.path.join(lauf["qwen3-tts-laufzeit"], "pydeps"))
+    os.environ.setdefault("FT_QWEN_TTS_CODE", os.path.join(lauf["qwen3-tts-laufzeit"], "code", "qwen_tts"))
+    import qwen_tts as qt
+
+    z = ZUSTAND.setdefault("qwen3-tts", {"modelle": {}, "klon": {}})
+    if "device" not in z:
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+        gesamt = torch.cuda.get_device_properties(device).total_memory
+        torch.cuda.set_per_process_memory_fraction((gesamt - 2 * 2**30) / gesamt, device)
+        z["device"] = device
+    device = z["device"]
+    t_start = time.time()
+    modus = t.get("mode") or "design"
+    variante = {"design": "design", "preset": "custom", "clone": "clone"}[modus]
+    quelle = {"design": "qwen3-tts-voicedesign", "custom": "qwen3-tts-customvoice", "clone": "qwen3-tts-base"}[variante]
+    if variante not in z["modelle"]:
+        fortschritt(0, 1, "load")
+        m = qt.einbauen(qt.laden(variante, device, ordner=lauf[quelle]))  # schaltet auch die rocBLAS-Atomics ab
+        z["modelle"][variante] = qt.abspecken(m)
+        frei()
+    m = z["modelle"][variante]
+    text = t["prompt"]
+    sprache = t.get("language") or "auto"
+    # Laenge begrenzen: ohne max_seconds ~0,2 s je Zeichen + 5 s (greedy kann sonst endlos laufen); 12,5 Frames/s
+    sek = float(t.get("max_seconds") or 0) or min(160.0, 5.0 + 0.2 * len(text))
+    max_frames = max(16, min(2048, int(sek * 12.5)))
+    gen = dict(max_new_tokens=max_frames)
+    talker = m.model.talker
+    talker.generate = lambda **kw: qt.kern_generieren(
+        talker, melden=lambda i: fortschritt(i, max_frames, "denoise") if i % 25 == 0 else None, **kw)
+    torch.manual_seed(int(t["seed"]) % (2**63))
+    if modus == "design":
+        wavs, sr = m.generate_voice_design(text=text, instruct=t["voice"], language=sprache, **gen)
+    elif modus == "preset":
+        wavs, sr = m.generate_custom_voice(text=text, speaker=t["speaker"], language=sprache,
+                                           instruct=t.get("instruct"), **gen)
+    else:
+        schl = (t.get("audio_sha256"), t.get("ref_text"))
+        if schl not in z["klon"]:
+            ref, ref_sr = qt.wav_lesen(t["audio_path"])
+            z["klon"][schl] = m.create_voice_clone_prompt(ref_audio=(ref, ref_sr), ref_text=t.get("ref_text"),
+                                                         x_vector_only_mode=not t.get("ref_text"))
+            while len(z["klon"]) > 32:
+                z["klon"].pop(next(iter(z["klon"])))
+        wavs, sr = m.generate_voice_clone(text=text, language=sprache, voice_clone_prompt=z["klon"][schl], **gen)
+    fortschritt(1, 1, "decode")
+    audio = np.asarray(wavs[0], dtype=np.float32)
+    spitze = float(np.abs(audio).max()) if audio.size else 0.0
+    if t.get("normalize") and spitze > 1e-4:
+        audio = audio * (0.891 / spitze)
+    os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
+    tmp = t["out_path"] + ".tmp"
+    qt.wav_schreiben(tmp, audio, sr)
+    os.replace(tmp, t["out_path"])
+    frames = int(round(len(audio) / sr * 12.5))
+    return {**t.get("meta", {}), "seconds": round(len(audio) / sr, 2), "sample_rate": int(sr), "channels": 1,
+            "format": "wav pcm16", "mode": modus, "frames": frames, "frame_limit": max_frames,
+            "hit_limit": frames >= max_frames - 1, "peak": round(spitze, 4),
+            "duration_s": round(time.time() - t_start, 2)}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
              "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text,
-             "grog3d": grog3d, "moss-sfx": moss_sfx, "ace-step": ace_step}
+             "grog3d": grog3d, "moss-sfx": moss_sfx, "ace-step": ace_step,
+             "qwen3-tts": qwen3_tts}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
