@@ -537,7 +537,8 @@ STARTMODELLE = [("FLUX.2 klein base 4B (default)", "flux2"), ("Nothing – load 
                 ("FLUX.2 klein 4B (distilled)", "flux2-klein-4b"), ("FLUX.2 klein 9B", "flux2-klein-9b"),
                 ("FLUX 3 Image Klein", "flux3-image-klein"), ("Ideogram 4.6 dev", "ideogram-4.6-dev"),
                 ("FLUNG 8B (chat)", "flung-8b"), ("ZAYA1.5 8B (chat)", "zaya1.5-8b"),
-                ("Grog3D (photos to 3D)", "grog3d"), ("MOSS-SoundEffect v2 (text to sound)", "moss-sfx")]
+                ("Grog3D (photos to 3D)", "grog3d"), ("MOSS-SoundEffect v2 (text to sound)", "moss-sfx"),
+                ("ACE-Step 1.5 XL (text to music)", "ace-step")]
 
 
 class EinstellungenSeite(QtWidgets.QWidget):

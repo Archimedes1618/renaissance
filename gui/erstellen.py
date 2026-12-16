@@ -174,7 +174,7 @@ class ModelsSeite(QtWidgets.QWidget):
         for i, m in enumerate(self.katalog):
             d = self.downloads.get(m["id"])
             werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar", "text": "Chat", "3d": "3D",
-                                 "audio": "Audio"}.get(m["task"], m["task"]),
+                                 "audio": "Audio", "music": "Music"}.get(m["task"], m["task"]),
                      f"~{m['download_gb']:.0f} GB" if m.get("download_gb") else "–",
                      ", ".join(sorted({q["license"] + (" · gated" if q["gated"] else "") for q in m["sources"]}))]
             for j, w in enumerate(werte):
@@ -372,6 +372,45 @@ class CreateSeite(QtWidgets.QWidget):
         self.laenge_audio.setToolTip("Length of the sound (48 kHz mono WAV). The time per clip hardly depends on it: "
                                      "the model always computes a 30 s window.")
         f.addRow("Length", self.laenge_audio)
+        # music (ACE-Step): lyrics, language, length, optional tempo/key/metre, planner
+        self.lyrics = QtWidgets.QPlainTextEdit()
+        self.lyrics.setPlaceholderText("Lyrics with section tags, e.g.\n[Verse]\n…\n[Chorus]\n…\n\nEmpty = instrumental")
+        self.lyrics.setMinimumHeight(110)
+        f.addRow("Lyrics", self.lyrics)
+        self.sprache = QtWidgets.QComboBox()
+        self.sprache.setEditable(True)
+        for code in ("unknown", "en", "de", "ja", "zh", "ko", "es", "fr", "it", "pt", "ru"):
+            self.sprache.addItem(code)
+        self.sprache.setToolTip("Language of the lyrics (code). 'unknown' lets the model decide.")
+        f.addRow("Language", self.sprache)
+        self.laenge_musik = QtWidgets.QSpinBox()
+        self.laenge_musik.setRange(10, 300)
+        self.laenge_musik.setSingleStep(10)
+        self.laenge_musik.setValue(60)
+        self.laenge_musik.setSuffix(" s")
+        f.addRow("Length", self.laenge_musik)
+        self.bpm = QtWidgets.QSpinBox()
+        self.bpm.setRange(0, 300)
+        self.bpm.setSpecialValueText("auto")
+        f.addRow("Tempo (BPM)", self.bpm)
+        self.tonart = QtWidgets.QLineEdit()
+        self.tonart.setPlaceholderText("auto, e.g. C major or F# minor")
+        f.addRow("Key", self.tonart)
+        self.takt = QtWidgets.QComboBox()
+        for text, wert in (("auto", None), ("4/4", "4"), ("3/4", "3"), ("6/8", "6"), ("2/4", "2")):
+            self.takt.addItem(text, wert)
+        f.addRow("Metre", self.takt)
+        self.variante = QtWidgets.QComboBox()
+        self.variante.addItem("XL-turbo 4B (best)", "xl-turbo")
+        self.variante.addItem("turbo 2B (a few seconds faster)", "turbo")
+        self.variante.setToolTip("Size of the diffusion model. Both stay loaded once used; the planner takes most of "
+                                 "the time either way.")
+        f.addRow("Model size", self.variante)
+        self.planer = QtWidgets.QCheckBox("Planner (recommended)")
+        self.planer.setChecked(True)
+        self.planer.setToolTip("A 1.7B language model first writes the arrangement and plans the structure (about "
+                               "30-50 s). Without it the result sounds clearly weaker.")
+        f.addRow("Planner", self.planer)
         self.normal_audio = QtWidgets.QCheckBox("Normalize (peak −1 dBFS)")
         self.normal_audio.setToolTip("The model's levels vary a lot (a door creak can peak at 2 %, a sword hit at "
                                      "100 %). Ticked: the clip is scaled so its peak sits at −1 dBFS.")
@@ -548,12 +587,17 @@ class CreateSeite(QtWidgets.QWidget):
         for feld in (self.foto, self.audio, self.max_s):
             self._zeile(feld, art == "avatar")
         self._zeile(self.laenge_audio, art == "audio")
-        self._zeile(self.normal_audio, art == "audio")
+        self._zeile(self.normal_audio, art in ("audio", "music"))
+        for feld in (self.lyrics, self.sprache, self.laenge_musik, self.bpm, self.tonart, self.takt, self.variante,
+                     self.planer):
+            self._zeile(feld, art == "music")
         self._zeile(self.negativ, art in ("video", "audio") or (m is not None and m["id"] == "flux2-klein-base-4b"))
         self._zeile(self.lora, fl4)
         self._zeile(self.referenz, art == "image" and m is not None and bool(m.get("references")))
-        self._zeile(self.schritte, art not in ("avatar", "3d"))
-        self._zeile(self.guidance, art not in ("avatar", "3d") and (m is None or m["default_guidance"] != 1.0))
+        self._zeile(self.schritte, art not in ("avatar", "3d", "music"))
+        self._zeile(self.guidance, art not in ("avatar", "3d", "music") and (m is None or m["default_guidance"] != 1.0))
+        if art == "music":
+            self.normal_audio.setChecked(True)
 
     def katalog_setzen(self, katalog):
         aktuell = self.modell.currentData()
@@ -593,7 +637,7 @@ class CreateSeite(QtWidgets.QWidget):
         self.schritte.setValue(m["default_steps"])
         self.guidance.setValue(m["default_guidance"])
         self.stufe.clear()
-        nur = {"avatar": ("speed", "superspeed"), "audio": ("hd", "speed")}.get(m["task"])
+        nur = {"avatar": ("speed", "superspeed"), "audio": ("hd", "speed"), "music": ("speed",)}.get(m["task"])
         erlaubt = [s for s in STUFEN if nur is None or s[0] in nur]
         for wert, text in erlaubt:
             self.stufe.addItem(text, wert)
@@ -649,6 +693,17 @@ class CreateSeite(QtWidgets.QWidget):
                 body["turbo"] = "standard"
                 body["reference_images"] = [self._b64(pf, "image/png") for pf in fotos]
                 body["texture"] = self.textur3d.isChecked()
+            elif m["task"] == "music":
+                body.update(seconds=self.laenge_musik.value(), lyrics=self.lyrics.toPlainText().strip(),
+                            language=self.sprache.currentText().strip() or "unknown",
+                            planner=self.planer.isChecked(), normalize=self.normal_audio.isChecked(),
+                            variant=self.variante.currentData())
+                if self.bpm.value():
+                    body["bpm"] = self.bpm.value()
+                if self.tonart.text().strip():
+                    body["key"] = self.tonart.text().strip()
+                if self.takt.currentData():
+                    body["time_signature"] = self.takt.currentData()
             elif m["task"] == "audio":
                 body.update(seconds=round(self.laenge_audio.value(), 1), steps=self.schritte.value(),
                             guidance=round(self.guidance.value(), 2), normalize=self.normal_audio.isChecked())
@@ -719,7 +774,8 @@ class CreateSeite(QtWidgets.QWidget):
             t = (erg.get("tasks") or [{}])[0]
             lauf = time.time() - self.job["start"]
             p = t.get("progress") or {}
-            phase = {"text": "encoding the prompt", "audio": "reading the audio", "load": "loading the model",
+            phase = {"plan": "planner: writing the arrangement", "codes": "planner: composing",
+                     "text": "encoding the prompt", "audio": "reading the audio", "load": "loading the model",
                      "image": "encoding the start image",
                      "model": "loading the model", "prepare": "preparing", "denoise": "denoising",
                      "decode": "decoding", "section": "video sections", "queued": "waiting for a card"}.get(
@@ -758,14 +814,17 @@ class CreateSeite(QtWidgets.QWidget):
         if b.get("kind") == "3d":
             text += f" · {meta.get('views')} photos · {meta.get('faces') or '?'} faces" + \
                     (" · textured" if meta.get("texture") else "")
-        if b.get("kind") == "audio":
+        if b.get("kind") in ("audio", "music"):
             text += f" · {meta.get('seconds')} s, {(meta.get('sample_rate') or 48000) // 1000} kHz WAV"
+        if b.get("kind") == "music" and (meta.get("metas") or {}).get("bpm"):
+            ms = meta["metas"]
+            text += f" · {ms.get('bpm')} BPM" + (f", {ms.get('keyscale')}" if ms.get("keyscale") else "")
         self.info.setText(text)
         self.ergebnis_url = self._url(b["url"])
-        self.b_play.setVisible(b.get("kind") in ("video", "avatar", "audio"))   # play/pause for videos and sounds
+        self.b_play.setVisible(b.get("kind") in ("video", "avatar", "audio", "music"))   # play/pause for videos and sounds
         if b.get("kind") == "3d":
             self._zeige_3d(self.ergebnis_url)
-        elif b.get("kind") == "audio":
+        elif b.get("kind") in ("audio", "music"):
             self.pixmap = None
             self.bild.setPixmap(QtGui.QPixmap())
             self.bild.setText(f"♪  {b.get('prompt') or ''}\n\n{meta.get('seconds')} s sound · Play / pause or "

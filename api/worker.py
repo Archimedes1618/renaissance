@@ -696,7 +696,7 @@ def main():
 # restart; "startup" applies at the next worker start.
 VORLADBAR = {"flux2-klein-9b": "image", "flux3-image-klein": "image", "ideogram-4.6-dev": "image",
              "flung-8b": "text", "zaya1.5-8b": "text", "grog3d": "3d",
-             "moss-sfx": "audio"}   # resident pipeline models (preloadable)
+             "moss-sfx": "audio", "ace-step": "music"}   # resident pipeline models (preloadable)
 FLUX2_START = {"flux2-klein-base-4b": "klein-base-4b", "flux2-klein-4b": "klein-4b"}
 _RESIDENZ = {"mtime": None, "wert": {}}
 
@@ -738,6 +738,10 @@ def pipeline_vorladen(mid, wid, max_s=1800):
         t = {"task_id": "vorladen", "model": mid, "kind": "audio", "prompt": "warmup", "negative_prompt": "",
              "seed": 0, "seconds": 1.0, "steps": 2, "guidance": 4.0, "turbo": "speed",
              "out_path": os.path.join(log_dir, f"vorladen_{wid}.wav"), "meta": {}}
+    elif VORLADBAR[mid] == "music":   # 10 s with planner: loads planner, text encoder, XL DiT and VAE
+        t = {"task_id": "vorladen", "model": mid, "kind": "music", "prompt": "warmup", "lyrics": "[Instrumental]",
+             "language": "unknown", "seed": 0, "seconds": 10.0, "steps": 8, "guidance": 1.0, "turbo": "speed",
+             "planner": True, "normalize": True, "out_path": os.path.join(log_dir, f"vorladen_{wid}.wav"), "meta": {}}
     else:
         t = {"task_id": "vorladen", "model": mid, "kind": "image", "prompt": "warmup", "negative_prompt": "",
              "seed": 0, "width": 256, "height": 256, "steps": 2, "guidance": 1.0, "turbo": "speed",
@@ -781,7 +785,7 @@ def pipeline_vorladen(mid, wid, max_s=1800):
 
 
 PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "ideogram-4.6-dev", "wan22-ti2v-5b", "longcat-avatar-1.6",
-                    "flung-8b", "zaya1.5-8b", "grog3d", "moss-sfx")
+                    "flung-8b", "zaya1.5-8b", "grog3d", "moss-sfx", "ace-step")
 PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
 
 

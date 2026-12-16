@@ -260,7 +260,7 @@ def bild_antwort(bid):
     a = {"id": bid, "url": bild_url(bid), "seed": m.get("seed"), "prompt": m.get("prompt"),
          "width": m.get("width"), "height": m.get("height"), "duration_s": m.get("duration_s"), "metadata": m,
          "kind": m.get("kind", "image")}
-    if m.get("kind") == "audio":
+    if m.get("kind") in ("audio", "music"):
         a["seconds"], a["sample_rate"] = m.get("seconds"), m.get("sample_rate")
     if m.get("preview"):
         a["preview_url"] = f"/api/files/{bid}.jpg"
@@ -334,9 +334,11 @@ def _audio_speichern(daten):
 
 # Stages per model family: LongCat does not fit on one card with fp16 weights (hd/hdfast/quality)
 MEDIA_STUFEN = {"image": TURBO_STUFEN, "video": TURBO_STUFEN, "avatar": ("speed", "superspeed"), "3d": ("standard",),
-                "audio": ("hd", "speed")}
-MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed", "3d": "standard", "audio": "speed"}
-ENDUNG = {"video": ".mp4", "avatar": ".mp4", "3d": ".glb", "audio": ".wav"}  # result file per kind (default .png)
+                "audio": ("hd", "speed"), "music": ("speed",)}
+MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed", "3d": "standard", "audio": "speed",
+                        "music": "speed"}
+ENDUNG = {"video": ".mp4", "avatar": ".mp4", "3d": ".glb", "audio": ".wav", "music": ".wav"}  # result file per kind (default .png)
+MUSIK_LYRICS_MAX = 8000  # characters (the lyric encoder sees at most 2048 tokens)
 AUDIO_PROMPTS_MAX = 64  # audio jobs may carry a list of prompts (one clip per prompt/seed pair)
 
 
@@ -439,6 +441,36 @@ def baue_media_tasks(body, job_id, mid):
         params["seconds"] = round(zahl("seconds", float, 5.0 if sek in (None, "") else sek, 0.1, 30.0), 1)
         # peak normalisation to -1 dBFS (the model's own levels vary a lot: a door creak peaks at 0.02, a sword at 1)
         params["normalize"] = body.get("normalize") in (True, "true", "1", 1, "yes")
+    elif art == "music":  # ACE-Step 1.5: description (+ lyrics) -> stereo WAV (api\\pipelines.py ace_step)
+        sek = body.get("seconds") if body.get("seconds") not in (None, "") else body.get("duration")
+        params["seconds"] = round(zahl("seconds", float, 60.0 if sek in (None, "") else sek, 10.0, 300.0), 1)
+        lyrics = body.get("lyrics")
+        lyrics = lyrics.strip() if isinstance(lyrics, str) and lyrics.strip() else "[Instrumental]"
+        if len(lyrics) > MUSIK_LYRICS_MAX:
+            raise HTTPException(400, f"lyrics: at most {MUSIK_LYRICS_MAX} characters")
+        params["lyrics"] = lyrics
+        sprache = str(body.get("language") or "unknown").strip().lower()
+        if not (sprache == "unknown" or (2 <= len(sprache) <= 5 and sprache.replace("-", "").isalpha())):
+            raise HTTPException(400, "language: a language code like en, de, ja, or unknown")
+        params["language"] = sprache
+        params["bpm"] = None if body.get("bpm") in (None, "", 0) else zahl("bpm", int, 120, 30, 300)
+        tonart = body.get("key") or body.get("keyscale")
+        if tonart not in (None, ""):
+            tonart = str(tonart).strip()
+            if len(tonart) > 20:
+                raise HTTPException(400, "key: e.g. 'C major' or 'F# minor'")
+        params["key"] = tonart or None
+        takt = body.get("time_signature") or body.get("timesignature")
+        params["time_signature"] = None if takt in (None, "", 0) else str(zahl("time_signature", int, 4, 2, 12))
+        variante = str(body.get("variant") or "xl-turbo").strip().lower().replace("_", "-")
+        variante = {"xl": "xl-turbo", "xl-turbo": "xl-turbo", "4b": "xl-turbo", "turbo": "turbo", "2b": "turbo",
+                    "small": "turbo"}.get(variante)
+        if variante is None:
+            raise HTTPException(400, "variant: xl-turbo (4B, default) or turbo (2B)")
+        params["variant"] = variante
+        params["planner"] = body.get("planner", body.get("thinking", True)) not in (False, "false", "0", 0, "no")
+        params["normalize"] = body.get("normalize", True) not in (False, "false", "0", 0, "no")
+        params["steps"], params["guidance"] = 8, 1.0  # turbo: 8 steps, CFG-distilled
     else:  # avatar
         bilder = (_als_liste(body.get("init_image")) or []) + (_als_liste(body.get("reference_images")) or [])
         if len(bilder) != 1:
@@ -456,7 +488,7 @@ def baue_media_tasks(body, job_id, mid):
     if body.get("two_cards") in (True, "true", "1", 1):
         karten = 2
     if karten == 2:
-        if art in ("image", "3d", "audio"):
+        if art in ("image", "3d", "audio", "music"):
             raise HTTPException(400, "two cards are only used for video (Wan CFG) and avatar (LongCat context parallel)")
         if art == "video" and params["guidance"] == 1.0:
             raise HTTPException(400, "two cards only help Wan with guidance above 1 (the second card runs the "

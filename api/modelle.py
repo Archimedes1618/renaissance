@@ -113,6 +113,25 @@ QUELLEN = {
                     "text_encoder/model-00001-of-00002.safetensors", "text_encoder/model-00002-of-00002.safetensors",
                     "tokenizer/tokenizer.json", "vae/vae_128d_48k.pth"],
     },
+    # ACE-Step 1.5 (ACE-Music): text (+ lyrics) -> music, 48 kHz stereo. The bundle holds the text encoder
+    # (Qwen3-Embedding-0.6B), the 5 Hz planner LM, the VAE and the 2B turbo DiT; the 4B XL-turbo DiT is a separate
+    # repository. Our own runner (scripts\ace_step.py) needs only these files, not the ACE-Step package.
+    "ace-step-1.5": {
+        "repo": "ACE-Music/Ace-Step1.5", "gated": False, "lizenz": "MIT",
+        "dateien": ["Qwen3-Embedding-0.6B/*", "acestep-5Hz-lm-1.7B/*", "acestep-v15-turbo/*", "vae/*", "config.json",
+                    "README.md"],
+        "pflicht": ["Qwen3-Embedding-0.6B/model.safetensors", "Qwen3-Embedding-0.6B/tokenizer.json",
+                    "acestep-5Hz-lm-1.7B/model.safetensors", "acestep-5Hz-lm-1.7B/tokenizer.json",
+                    "acestep-v15-turbo/model.safetensors", "acestep-v15-turbo/silence_latent.pt",
+                    "vae/diffusion_pytorch_model.safetensors"],
+    },
+    "ace-step-1.5-xl-turbo": {
+        "repo": "ACE-Music/acestep-v15-xl-turbo", "gated": False, "lizenz": "MIT",
+        "dateien": ["model-*.safetensors", "model.safetensors.index.json", "config.json", "silence_latent.pt",
+                    "README.md"],
+        "pflicht": ["config.json", "model-00001-of-00004.safetensors", "model-00004-of-00004.safetensors",
+                    "silence_latent.pt"],
+    },
 }
 
 # --- models as the user sees them ---------------------------------------------------------------------------------
@@ -184,6 +203,16 @@ MODELLE = {
                         "22 s per clip with 50 steps. Apache 2.0.",
         "schritte": 50, "guidance": 4.0, "loras": False, "referenzen": False,
     },
+    "ace-step": {
+        "name": "ACE-Step 1.5 XL (text to music)", "aufgabe": "music",
+        "quellen": ["ace-step-1.5", "ace-step-1.5-xl-turbo"],
+        "beschreibung": "Songs and instrumentals from a description and optional lyrics: 48 kHz stereo WAV, 10 s to "
+                        "5 min. A 1.7B planner first writes tempo, key and a detailed arrangement and plans the "
+                        "structure (5 codes per second), then the 4B XL-turbo diffusion transformer renders it in 8 "
+                        "steps (variant \"turbo\": the 2B model, a few seconds faster, somewhat weaker). About 30-60 s "
+                        "per song (mostly the planner). MIT; generated music may be used commercially.",
+        "schritte": 8, "guidance": 1.0, "loras": False, "referenzen": False,
+    },
 }
 
 
@@ -249,7 +278,7 @@ def katalog(cfg=None):
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
                "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7,
-               "grog3d": 24.8, "moss-sfx": 11.2}
+               "grog3d": 24.8, "moss-sfx": 11.2, "ace-step": 30.0}
 
 
 def pfade(mid, cfg=None):

@@ -1055,10 +1055,47 @@ def moss_sfx(t):
             "timings": {**zeiten, "total_s": round(time.time() - t_start, 2)}}
 
 
+# --- ACE-Step 1.5 XL-turbo (text -> music) -----------------------------------------------------------------------
+def ace_step(t):
+    """Song or instrumental (scripts\\ace_step.py): 48 kHz stereo WAV. "variant": "xl-turbo" (4B, default) or "turbo"
+    (2B, a few seconds faster; the planner dominates the time); both may stay loaded side by side. Planner LM (fp32, ~7 GB), text encoder (fp32),
+    XL-turbo DiT (block linears fp16, ~10 GB) and VAE stay on the card between jobs. The planner writes metadata and a
+    detailed caption (CoT) and 5 audio codes per second; the DiT renders in 8 steps. Without "planner" the DiT works
+    from the text alone (clearly weaker; the user chose XL + planner after listening, 16.12.2026)."""
+    import ace_step as ac
+
+    p = modelle.pfade("ace-step")
+    device = karte()
+    t_start = time.time()
+    z = ZUSTAND.get("ace-step")
+    if z is None:
+        fortschritt(0, 1, "load")
+        z = ZUSTAND["ace-step"] = {"musik": ac.Musik(device, variante=t.get("variant") or "xl-turbo",
+                                                     wurzel=p["ace-step-1.5"], planer=True,
+                                                     dit_ordner={"xl-turbo": p["ace-step-1.5-xl-turbo"]})}
+        frei()
+    ac.GOLD = False
+
+    def melden(phase, i, n):
+        fortschritt(i, n, phase)  # plan (CoT), codes (planner), denoise, decode
+
+    audio, info = z["musik"].erzeugen(t["prompt"], t.get("lyrics") or "[Instrumental]", t.get("language") or "unknown",
+                                      float(t["seconds"]), t.get("bpm"), t.get("key"), t.get("time_signature"),
+                                      int(t["seed"]), planer=bool(t.get("planner", True)),
+                                      normalisieren=bool(t.get("normalize", True)), melden=melden,
+                                      variante=t.get("variant") or "xl-turbo")
+    os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
+    tmp = t["out_path"] + ".tmp"
+    ac.wav_schreiben(tmp, audio)
+    os.replace(tmp, t["out_path"])
+    return {**t.get("meta", {}), "seconds": float(t["seconds"]), "sample_rate": ac.SR, "channels": 2,
+            "format": "wav pcm16", **info, "duration_s": round(time.time() - t_start, 2)}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
              "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text,
-             "grog3d": grog3d, "moss-sfx": moss_sfx}
+             "grog3d": grog3d, "moss-sfx": moss_sfx, "ace-step": ace_step}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
