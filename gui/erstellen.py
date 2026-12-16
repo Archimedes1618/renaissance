@@ -173,7 +173,8 @@ class ModelsSeite(QtWidgets.QWidget):
             self.tabelle.setRowCount(len(self.katalog))
         for i, m in enumerate(self.katalog):
             d = self.downloads.get(m["id"])
-            werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar", "text": "Chat", "3d": "3D"}.get(m["task"], m["task"]),
+            werte = [m["name"], {"image": "Image", "video": "Video", "avatar": "Avatar", "text": "Chat", "3d": "3D",
+                                 "audio": "Audio"}.get(m["task"], m["task"]),
                      f"~{m['download_gb']:.0f} GB" if m.get("download_gb") else "–",
                      ", ".join(sorted({q["license"] + (" · gated" if q["gated"] else "") for q in m["sources"]}))]
             for j, w in enumerate(werte):
@@ -290,7 +291,7 @@ class CreateSeite(QtWidgets.QWidget):
         self.beschreibung.setStyleSheet(f"color: {self.C['dim']};")
         f.addRow("", self.beschreibung)
         self.prompt = QtWidgets.QPlainTextEdit()
-        self.prompt.setPlaceholderText("Describe the image or video …")
+        self.prompt.setPlaceholderText("Describe the image, video or sound …")
         self.prompt.setMinimumHeight(90)
         f.addRow("Prompt", self.prompt)
         self.negativ = QtWidgets.QLineEdit()
@@ -361,6 +362,20 @@ class CreateSeite(QtWidgets.QWidget):
         self.textur3d = QtWidgets.QCheckBox("Texture (PBR, about 4 min more)")
         self.textur3d.setToolTip("Without: grey mesh (repaired). With: texture flow and bake to a 2048² PBR texture.")
         f.addRow("Texture", self.textur3d)
+        # audio (MOSS-SoundEffect): length of the sound
+        self.laenge_audio = QtWidgets.QDoubleSpinBox()
+        self.laenge_audio.setRange(0.1, 30.0)
+        self.laenge_audio.setSingleStep(0.5)
+        self.laenge_audio.setDecimals(1)
+        self.laenge_audio.setValue(5.0)
+        self.laenge_audio.setSuffix(" s")
+        self.laenge_audio.setToolTip("Length of the sound (48 kHz mono WAV). The time per clip hardly depends on it: "
+                                     "the model always computes a 30 s window.")
+        f.addRow("Length", self.laenge_audio)
+        self.normal_audio = QtWidgets.QCheckBox("Normalize (peak −1 dBFS)")
+        self.normal_audio.setToolTip("The model's levels vary a lot (a door creak can peak at 2 %, a sword hit at "
+                                     "100 %). Ticked: the clip is scaled so its peak sits at −1 dBFS.")
+        f.addRow("Level", self.normal_audio)
         # video and avatar: both cards (Wan: CFG split, LongCat: context parallel)
         self.zwei = QtWidgets.QCheckBox("Use both cards")
         f.addRow("Cards", self.zwei)
@@ -532,7 +547,9 @@ class CreateSeite(QtWidgets.QWidget):
             self.zwei.setChecked(False)
         for feld in (self.foto, self.audio, self.max_s):
             self._zeile(feld, art == "avatar")
-        self._zeile(self.negativ, art == "video" or (m is not None and m["id"] == "flux2-klein-base-4b"))
+        self._zeile(self.laenge_audio, art == "audio")
+        self._zeile(self.normal_audio, art == "audio")
+        self._zeile(self.negativ, art in ("video", "audio") or (m is not None and m["id"] == "flux2-klein-base-4b"))
         self._zeile(self.lora, fl4)
         self._zeile(self.referenz, art == "image" and m is not None and bool(m.get("references")))
         self._zeile(self.schritte, art not in ("avatar", "3d"))
@@ -576,7 +593,8 @@ class CreateSeite(QtWidgets.QWidget):
         self.schritte.setValue(m["default_steps"])
         self.guidance.setValue(m["default_guidance"])
         self.stufe.clear()
-        erlaubt = [s for s in STUFEN if m["task"] != "avatar" or s[0] in ("speed", "superspeed")]
+        nur = {"avatar": ("speed", "superspeed"), "audio": ("hd", "speed")}.get(m["task"])
+        erlaubt = [s for s in STUFEN if nur is None or s[0] in nur]
         for wert, text in erlaubt:
             self.stufe.addItem(text, wert)
         standard = "superspeed" if m["task"] == "avatar" else ("hd" if m["id"] in FLUX2_4B else "speed")
@@ -631,6 +649,11 @@ class CreateSeite(QtWidgets.QWidget):
                 body["turbo"] = "standard"
                 body["reference_images"] = [self._b64(pf, "image/png") for pf in fotos]
                 body["texture"] = self.textur3d.isChecked()
+            elif m["task"] == "audio":
+                body.update(seconds=round(self.laenge_audio.value(), 1), steps=self.schritte.value(),
+                            guidance=round(self.guidance.value(), 2), normalize=self.normal_audio.isChecked())
+                if self.negativ.text().strip():
+                    body["negative_prompt"] = self.negativ.text().strip()
             else:
                 if not self.foto.feld.text().strip() or not self.audio.feld.text().strip():
                     self.info.setText("The avatar needs a photo and an audio clip.")
@@ -735,11 +758,25 @@ class CreateSeite(QtWidgets.QWidget):
         if b.get("kind") == "3d":
             text += f" · {meta.get('views')} photos · {meta.get('faces') or '?'} faces" + \
                     (" · textured" if meta.get("texture") else "")
+        if b.get("kind") == "audio":
+            text += f" · {meta.get('seconds')} s, {(meta.get('sample_rate') or 48000) // 1000} kHz WAV"
         self.info.setText(text)
         self.ergebnis_url = self._url(b["url"])
-        self.b_play.setVisible(b.get("kind") in ("video", "avatar"))   # play/pause only for videos
+        self.b_play.setVisible(b.get("kind") in ("video", "avatar", "audio"))   # play/pause for videos and sounds
         if b.get("kind") == "3d":
             self._zeige_3d(self.ergebnis_url)
+        elif b.get("kind") == "audio":
+            self.pixmap = None
+            self.bild.setPixmap(QtGui.QPixmap())
+            self.bild.setText(f"♪  {b.get('prompt') or ''}\n\n{meta.get('seconds')} s sound · Play / pause or "
+                              "Open file")
+            self.stapel.setCurrentWidget(self.bild)
+            if self.player is not None:
+                self.player.setLoops(1)   # a sound plays once (videos loop)
+                self.player.setSource(QtCore.QUrl(self.ergebnis_url))
+                self.player.play()
+            else:
+                self._extern()
         elif b.get("kind", "image") == "image":
             def laden():
                 return requests.get(self.ergebnis_url, timeout=60).content
@@ -756,7 +793,9 @@ class CreateSeite(QtWidgets.QWidget):
 
             im_hintergrund(laden, fertig)
         elif self.player is not None:
+            from PySide6 import QtMultimedia
             self.stapel.setCurrentWidget(self.video_widget)
+            self.player.setLoops(QtMultimedia.QMediaPlayer.Infinite)
             self.player.setSource(QtCore.QUrl(self.ergebnis_url))
             self.player.play()
         else:

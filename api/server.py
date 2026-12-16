@@ -260,6 +260,8 @@ def bild_antwort(bid):
     a = {"id": bid, "url": bild_url(bid), "seed": m.get("seed"), "prompt": m.get("prompt"),
          "width": m.get("width"), "height": m.get("height"), "duration_s": m.get("duration_s"), "metadata": m,
          "kind": m.get("kind", "image")}
+    if m.get("kind") == "audio":
+        a["seconds"], a["sample_rate"] = m.get("seconds"), m.get("sample_rate")
     if m.get("preview"):
         a["preview_url"] = f"/api/files/{bid}.jpg"
     return a
@@ -331,9 +333,11 @@ def _audio_speichern(daten):
 
 
 # Stages per model family: LongCat does not fit on one card with fp16 weights (hd/hdfast/quality)
-MEDIA_STUFEN = {"image": TURBO_STUFEN, "video": TURBO_STUFEN, "avatar": ("speed", "superspeed"), "3d": ("standard",)}
-MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed", "3d": "standard"}
-ENDUNG = {"video": ".mp4", "avatar": ".mp4", "3d": ".glb"}  # result file per kind (default .png)
+MEDIA_STUFEN = {"image": TURBO_STUFEN, "video": TURBO_STUFEN, "avatar": ("speed", "superspeed"), "3d": ("standard",),
+                "audio": ("hd", "speed")}
+MEDIA_STANDARD_STUFE = {"image": "speed", "video": "speed", "avatar": "superspeed", "3d": "standard", "audio": "speed"}
+ENDUNG = {"video": ".mp4", "avatar": ".mp4", "3d": ".glb", "audio": ".wav"}  # result file per kind (default .png)
+AUDIO_PROMPTS_MAX = 64  # audio jobs may carry a list of prompts (one clip per prompt/seed pair)
 
 
 def baue_media_tasks(body, job_id, mid):
@@ -351,11 +355,21 @@ def baue_media_tasks(body, job_id, mid):
         prompt = "A person is talking naturally, looking at the camera."
     if art == "3d" and not (isinstance(prompt, str) and prompt.strip()):
         prompt = "3D reconstruction from photos"
+    prompts = None
+    if art == "audio" and body.get("prompts") is not None:  # several sounds in one job, like images
+        prompts = _als_liste(body.get("prompts"))
+        if not prompts or not all(isinstance(p, str) and p.strip() for p in prompts):
+            raise HTTPException(400, "prompts must be a list of non-empty strings")
+        prompt = prompts[0]
     if not isinstance(prompt, str) or not prompt.strip():
         raise HTTPException(400, "prompt missing")
     seeds = _als_liste(body.get("seeds")) or _als_liste(body.get("seed")) or [secrets.randbelow(2**32)]
-    if len(seeds) > 16:
+    if len(seeds) > 16 and not (art == "audio" and prompts and len(seeds) == len(prompts)):
         raise HTTPException(400, "at most 16 seeds per request for this model")
+    if prompts and len(prompts) > 1 and len(seeds) > 1 and len(prompts) != len(seeds):
+        raise HTTPException(400, "prompts and seeds must have the same length (one clip per pair)")
+    if prompts and max(len(prompts), len(seeds)) > AUDIO_PROMPTS_MAX:
+        raise HTTPException(400, f"at most {AUDIO_PROMPTS_MAX} clips per request")
 
     def zahl(name, typ, standard, lo, hi):
         wert = body.get(name)
@@ -420,6 +434,11 @@ def baue_media_tasks(body, job_id, mid):
             refs.append(_ref_speichern(b))
         params["texture"] = body.get("texture") in (True, "true", "1", 1, "yes")
         params["steps"] = 1000  # progress in thousandths of the whole run (the runner reports its stages)
+    elif art == "audio":  # MOSS-SoundEffect: text -> WAV (api\\pipelines.py moss_sfx)
+        sek = body.get("seconds") if body.get("seconds") not in (None, "") else body.get("duration")
+        params["seconds"] = round(zahl("seconds", float, 5.0 if sek in (None, "") else sek, 0.1, 30.0), 1)
+        # peak normalisation to -1 dBFS (the model's own levels vary a lot: a door creak peaks at 0.02, a sword at 1)
+        params["normalize"] = body.get("normalize") in (True, "true", "1", 1, "yes")
     else:  # avatar
         bilder = (_als_liste(body.get("init_image")) or []) + (_als_liste(body.get("reference_images")) or [])
         if len(bilder) != 1:
@@ -437,7 +456,7 @@ def baue_media_tasks(body, job_id, mid):
     if body.get("two_cards") in (True, "true", "1", 1):
         karten = 2
     if karten == 2:
-        if art in ("image", "3d"):
+        if art in ("image", "3d", "audio"):
             raise HTTPException(400, "two cards are only used for video (Wan CFG) and avatar (LongCat context parallel)")
         if art == "video" and params["guidance"] == 1.0:
             raise HTTPException(400, "two cards only help Wan with guidance above 1 (the second card runs the "
@@ -445,9 +464,14 @@ def baue_media_tasks(body, job_id, mid):
         if len(CFG["gpus"]) < 2:
             raise HTTPException(400, "two-card jobs need two cards in config.json \"gpus\" (e.g. [0, 1])")
         params["cards"] = 2
+    if prompts:
+        n = max(len(prompts), len(seeds))
+        paare = [(prompts[i if len(prompts) > 1 else 0].strip(), seeds[i if len(seeds) > 1 else 0]) for i in range(n)]
+    else:
+        paare = [(params["prompt"], s) for s in seeds]
     tasks = []
-    for seed in seeds:
-        p = {**params, "seed": int(seed)}
+    for prompt_i, seed in paare:
+        p = {**params, "prompt": prompt_i, "seed": int(seed)}
         # same result on one or two cards (bit-identical for Wan; LongCat within rounding): same cache key
         key = hashlib.sha256(json.dumps({k: v for k, v in p.items() if k != "cards"}, sort_keys=True).encode()).hexdigest()
         tasks.append({
@@ -1399,12 +1423,14 @@ async def katalog_download_abbrechen(mid: str):
     return _download_antwort(mid)
 
 
-MEDIENTYP = {".png": "image/png", ".jpg": "image/jpeg", ".mp4": "video/mp4", ".glb": "model/gltf-binary"}
+MEDIENTYP = {".png": "image/png", ".jpg": "image/jpeg", ".mp4": "video/mp4", ".glb": "model/gltf-binary",
+             ".wav": "audio/wav"}
 
 
 @app.get("/api/files/{name}")
 async def medien_datei(name: str):
-    """Result files of all models: {id}.png, {id}.mp4, {id}.glb and the preview {id}.jpg of videos and 3D scenes."""
+    """Result files of all models: {id}.png, {id}.mp4, {id}.glb, {id}.wav and the preview {id}.jpg of videos and 3D
+    scenes."""
     bid, endung = os.path.splitext(name)
     b = Z.bilder.get(bid)
     if not b:

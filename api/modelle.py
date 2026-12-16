@@ -103,6 +103,16 @@ QUELLEN = {
         "pflicht": ["code/grog3d/inference/pipeline.py", "weights/ss_flow.pt", "weights/geo_flow.pt",
                     "weights/tex_flow.pt", "weights/vggt_omega_1b_512.pt", "venv/Scripts/python.exe"],
     },
+    # MOSS-SoundEffect v2.0 (OpenMOSS / MOSS AI): text -> sound effect, 48 kHz mono, up to 30 s. Our own runner
+    # (scripts\moss_sfx.py) needs only the weights, not the MOSS-TTS package.
+    "moss-sfx-v2": {
+        "repo": "OpenMOSS-Team/MOSS-SoundEffect-v2.0", "gated": False, "lizenz": "Apache-2.0",
+        "dateien": ["transformer/*", "text_encoder/*", "tokenizer/*", "vae/*", "scheduler/*", "model_index.json",
+                    "README.md"],
+        "pflicht": ["transformer/diffusion_pytorch_model.safetensors", "transformer/config.json",
+                    "text_encoder/model-00001-of-00002.safetensors", "text_encoder/model-00002-of-00002.safetensors",
+                    "tokenizer/tokenizer.json", "vae/vae_128d_48k.pth"],
+    },
 }
 
 # --- models as the user sees them ---------------------------------------------------------------------------------
@@ -166,6 +176,13 @@ MODELLE = {
                         "1 min without and 2 min with texture for 4 photos. Licence: FAIR Noncommercial Research "
                         "License.",
         "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": True,
+    },
+    "moss-sfx": {
+        "name": "MOSS-SoundEffect v2 (text to sound)", "aufgabe": "audio", "quellen": ["moss-sfx-v2"],
+        "beschreibung": "Sound effects and ambience from a text prompt (English or Chinese): 48 kHz mono WAV, 0.1 to "
+                        "30 s. Wan-style 1.3B diffusion transformer with int8 weights (speed) or fp16 (hd); about "
+                        "22 s per clip with 50 steps. Apache 2.0.",
+        "schritte": 50, "guidance": 4.0, "loras": False, "referenzen": False,
     },
 }
 
@@ -232,7 +249,7 @@ def katalog(cfg=None):
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
                "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7,
-               "grog3d": 24.8}
+               "grog3d": 24.8, "moss-sfx": 11.2}
 
 
 def pfade(mid, cfg=None):

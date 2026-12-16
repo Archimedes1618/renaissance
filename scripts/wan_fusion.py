@@ -93,24 +93,24 @@ __device__ inline float gelu_tanh(float x) {  /* wie PyTorch GeluCUDAKernelImpl 
     return 0.5f * x * (1.0f + tanhf(inner));
 }
 
-/* LayerNorm + y*A + B; C Vielfaches von 1024, hoechstens 12288. modus 0: int8 X8 + SX; 1: fp16 O */
+/* LayerNorm + y*A + B; C Vielfaches von 256, hoechstens 12288. modus 0: int8 X8 + SX; 1: fp16 O */
 extern "C" __global__ __launch_bounds__(256)
 void ln_ab(const float* __restrict__ X, int C, float eps, const float* __restrict__ A, const float* __restrict__ B,
            int modus, unsigned int* __restrict__ X8, float* __restrict__ SX, f16* __restrict__ O, int had) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const float* x = X + row * C;
-    const int nj = C / 1024;
+    /* Spalten je Thread: 4 * threadIdx.x + j * 1024 < C (C Vielfaches von 256: ganze Wavefronts aktiv) */
     f4 w[12];
     float s = 0.0f;
     #pragma unroll
     for (int j = 0; j < 12; ++j)
-        if (j < nj) { w[j] = *(const f4*)(x + 4 * threadIdx.x + j * 1024); s += (w[j].x + w[j].y) + (w[j].z + w[j].w); }
+        if (4 * (int)threadIdx.x + j * 1024 < C) { w[j] = *(const f4*)(x + 4 * threadIdx.x + j * 1024); s += (w[j].x + w[j].y) + (w[j].z + w[j].w); }
     const float mean = blocksum(s, red) / (float)C;
     float q = 0.0f;
     #pragma unroll
     for (int j = 0; j < 12; ++j)
-        if (j < nj) {
+        if (4 * (int)threadIdx.x + j * 1024 < C) {
             const float a = w[j].x - mean, b = w[j].y - mean, c = w[j].z - mean, d = w[j].w - mean;
             q += (a * a + b * b) + (c * c + d * d);
         }
@@ -119,7 +119,7 @@ void ln_ab(const float* __restrict__ X, int C, float eps, const float* __restric
     float m = 0.0f;
     #pragma unroll
     for (int j = 0; j < 12; ++j)
-        if (j < nj) {
+        if (4 * (int)threadIdx.x + j * 1024 < C) {
             const int k = 4 * threadIdx.x + j * 1024;
             float v[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
             #pragma unroll
@@ -130,13 +130,13 @@ void ln_ab(const float* __restrict__ X, int C, float eps, const float* __restric
                 v[e] = z;
             }
             w[j].x = v[0]; w[j].y = v[1]; w[j].z = v[2]; w[j].w = v[3];
-            if (had) w[j] = fwht128(w[j]);  /* nj gleich fuer alle Threads: alle Lanes aktiv */
+            if (had) w[j] = fwht128(w[j]);  /* C Vielfaches von 256: jede Wavefront ganz aktiv oder ganz inaktiv */
             m = fmaxf(m, fmaxf(fmaxf(fabsf(w[j].x), fabsf(w[j].y)), fmaxf(fabsf(w[j].z), fabsf(w[j].w))));
         }
     if (modus == 1) {
         #pragma unroll
         for (int j = 0; j < 12; ++j)
-            if (j < nj) { const int k = 4 * threadIdx.x + j * 1024; speichere16(O + row * C + k, w[j].x, w[j].y, w[j].z, w[j].w); }
+            if (4 * (int)threadIdx.x + j * 1024 < C) { const int k = 4 * threadIdx.x + j * 1024; speichere16(O + row * C + k, w[j].x, w[j].y, w[j].z, w[j].w); }
         return;
     }
     m = blockmax(m, red);
@@ -144,7 +144,7 @@ void ln_ab(const float* __restrict__ X, int C, float eps, const float* __restric
     unsigned int* d = X8 + row * (C / 4);
     #pragma unroll
     for (int j = 0; j < 12; ++j)
-        if (j < nj) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
+        if (4 * (int)threadIdx.x + j * 1024 < C) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
     if (threadIdx.x == 0) SX[row] = m / 127.0f;
 }
 
@@ -155,19 +155,19 @@ void rms_rope(const f16* __restrict__ Y, i64 ldy, int C, float eps, const float*
     __shared__ float red[4];
     const i64 row = blockIdx.x;
     const f16* y = Y + row * ldy;
-    const int nj = C / 1024;
+    /* wie ln_ab: Spalte 4 * threadIdx.x + j * 1024 < C */
     f4 w[12];
     float s = 0.0f;
     #pragma unroll
     for (int j = 0; j < 12; ++j)
-        if (j < nj) {
+        if (4 * (int)threadIdx.x + j * 1024 < C) {
             w[j] = lade16(y + 4 * threadIdx.x + j * 1024);
             s += (w[j].x * w[j].x + w[j].y * w[j].y) + (w[j].z * w[j].z + w[j].w * w[j].w);
         }
     const float r = __builtin_amdgcn_rsqf(blocksum(s, red) / (float)C + eps);
     #pragma unroll
     for (int j = 0; j < 12; ++j)
-        if (j < nj) {
+        if (4 * (int)threadIdx.x + j * 1024 < C) {
             const int k = 4 * threadIdx.x + j * 1024;
             float a = (w[j].x * r) * W[k], b = (w[j].y * r) * W[k + 1];
             float c = (w[j].z * r) * W[k + 2], d = (w[j].w * r) * W[k + 3];
@@ -224,19 +224,19 @@ void res_f16(const f16* __restrict__ Y, const float* __restrict__ G, int M, i64 
     *(f4*)(X + i) = x;
 }
 
-/* Zeile: fp16(Y32 * SX * SW + B) -> GELU -> fp16 -> int8 X8 + SXo; K Vielfaches von 1024, hoechstens 16384 */
+/* Zeile: fp16(Y32 * SX * SW + B) -> GELU -> fp16 -> int8 X8 + SXo; K Vielfaches von 256, hoechstens 16384 */
 extern "C" __global__ __launch_bounds__(256)
 void gelu_quant(const int* __restrict__ Y32, const float* __restrict__ SX, const float* __restrict__ SW,
                 const float* __restrict__ B, int K, unsigned int* __restrict__ X8, float* __restrict__ SXo, int had) {
     __shared__ float red[4];
     const i64 row = blockIdx.x;
-    const int nj = K / 1024;
+    /* Spalte 4 * threadIdx.x + j * 1024 < K (K Vielfaches von 256) */
     const float sx = SX[row];
     f4 w[16];
     float m = 0.0f;
     #pragma unroll
     for (int j = 0; j < 16; ++j)
-        if (j < nj) {
+        if (4 * (int)threadIdx.x + j * 1024 < K) {
             const int k = 4 * threadIdx.x + j * 1024;
             const i4 v = *(const i4*)(Y32 + row * K + k);
             float a[4] = {(float)v.x * sx * SW[k], (float)v.y * sx * SW[k + 1],
@@ -255,7 +255,7 @@ void gelu_quant(const int* __restrict__ Y32, const float* __restrict__ SX, const
     unsigned int* d = X8 + row * (K / 4);
     #pragma unroll
     for (int j = 0; j < 16; ++j)
-        if (j < nj) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
+        if (4 * (int)threadIdx.x + j * 1024 < K) { const int k = 4 * threadIdx.x + j * 1024; d[k / 4] = pack4(w[j].x, w[j].y, w[j].z, w[j].w, inv); }
     if (threadIdx.x == 0) SXo[row] = m / 127.0f;
 }
 """.replace("/*FWHT128*/", w8a8.FWHT128)
@@ -402,7 +402,7 @@ def block(blk, x, e, cos, sin, ctx):
     (n0, e_erstes, e_rest) fuer Bild-zu-Video: Zeilen 0..n0 mit e_erstes moduliert). None = nicht anwendbar."""
     if not (AN and x.dim() == 3 and x.shape[0] == 1 and x.is_contiguous() and x.dtype == torch.float32
             and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.float16
-            and x.shape[-1] % 1024 == 0 and x.shape[-1] <= 12288 and not torch.is_grad_enabled()):
+            and x.shape[-1] % 256 == 0 and x.shape[-1] <= 12288 and not torch.is_grad_enabled()):
         return None
     _init()
     sa, ca = blk.self_attn, blk.cross_attn
@@ -467,7 +467,7 @@ def block(blk, x, e, cos, sin, ctx):
     # FFN
     f0, f2 = blk.ffn[0], blk.ffn[2]
     l0, l2 = _int8(f0), _int8(f2)
-    if l0 is not None and l2 is not None and f0.out_features % 1024 == 0 and f0.out_features <= 16384:
+    if l0 is not None and l2 is not None and f0.out_features % 256 == 0 and f0.out_features <= 16384:
         h8, hs = ln_mod(7, 3, True, had(f0))
         g8, gs = gelu_quant(w8a8.gemm_i8(h8, l0[0]), hs, l0[1], l0[2], had(f2))
         if isinstance(l2[0], w8a8.Paneele):  # eigener GEMM: Dequant + Bias + Gate + Residual im Epilog

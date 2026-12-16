@@ -695,7 +695,8 @@ def main():
 # Read again whenever config.json changes (Settings tab: Save), so keep_loaded and idle_unload_s apply without a
 # restart; "startup" applies at the next worker start.
 VORLADBAR = {"flux2-klein-9b": "image", "flux3-image-klein": "image", "ideogram-4.6-dev": "image",
-             "flung-8b": "text", "zaya1.5-8b": "text", "grog3d": "3d"}   # resident pipeline models (preloadable)
+             "flung-8b": "text", "zaya1.5-8b": "text", "grog3d": "3d",
+             "moss-sfx": "audio"}   # resident pipeline models (preloadable)
 FLUX2_START = {"flux2-klein-base-4b": "klein-base-4b", "flux2-klein-4b": "klein-4b"}
 _RESIDENZ = {"mtime": None, "wert": {}}
 
@@ -733,6 +734,10 @@ def pipeline_vorladen(mid, wid, max_s=1800):
     elif VORLADBAR[mid] == "text":
         t = {"task_id": "vorladen", "model": mid, "kind": "text", "messages": [{"role": "user", "content": "Hi"}],
              "max_tokens": 1, "steps": 1, "stage": "speed", "meta": {}}
+    elif VORLADBAR[mid] == "audio":   # 1 s, 2 steps: loads text encoder, DiT (int8) and VAE, compiles the kernels
+        t = {"task_id": "vorladen", "model": mid, "kind": "audio", "prompt": "warmup", "negative_prompt": "",
+             "seed": 0, "seconds": 1.0, "steps": 2, "guidance": 4.0, "turbo": "speed",
+             "out_path": os.path.join(log_dir, f"vorladen_{wid}.wav"), "meta": {}}
     else:
         t = {"task_id": "vorladen", "model": mid, "kind": "image", "prompt": "warmup", "negative_prompt": "",
              "seed": 0, "width": 256, "height": 256, "steps": 2, "guidance": 1.0, "turbo": "speed",
@@ -776,7 +781,7 @@ def pipeline_vorladen(mid, wid, max_s=1800):
 
 
 PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "ideogram-4.6-dev", "wan22-ti2v-5b", "longcat-avatar-1.6",
-                    "flung-8b", "zaya1.5-8b", "grog3d")
+                    "flung-8b", "zaya1.5-8b", "grog3d", "moss-sfx")
 PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
 
 

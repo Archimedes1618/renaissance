@@ -988,10 +988,77 @@ def grog3d(t):
             "timings": {"total_s": round(time.time() - t0, 2), "geometry_s": info.get("gesamt_s"),
                         **((info.get("textur") or {}).get("zeiten") or {})}}
 
+# --- MOSS-SoundEffect v2.0 (text -> sound) -----------------------------------------------------------------------
+def moss_sfx(t):
+    """Sound effect from a prompt (scripts\\moss_sfx.py): 48 kHz mono WAV. Everything stays on the card between jobs
+    (Qwen3-1.7B text encoder in fp32 ~8 GB, DiT ~1.5 GB int8 or ~2.7 GB fp16, DAC decoder ~0.4 GB); prompts are
+    cached. Stage "speed": block linears int8 (W8A8 + Hadamard, own GEMM), "hd": fp16. CFG runs as a batch of 2.
+    The latent always covers 30 s like the original (the user chose this over a shorter window after listening,
+    16.12.2026); the result is cut to the requested length."""
+    import moss_sfx as ms
+    import w8a8
+    import wan_dit as wd
+
+    wurzel = modelle.pfade("moss-sfx")["moss-sfx-v2"]
+    stufe = t.get("turbo") or "speed"
+    satz = "fp16" if stufe == "hd" else "int8"
+    schritte, sek, cfg = int(t["steps"]), float(t["seconds"]), float(t["guidance"])
+    device = karte()
+    t_start = time.time()
+    z = ZUSTAND.setdefault("moss-sfx", {})
+    fortschritt(0, schritte, "text")
+    if "text" not in z:
+        z["text"], z["kodiere"] = ms.text_laden(device, wurzel=wurzel)
+        z["cache"] = {}
+    vorlage = f"{t['prompt'].strip()} duration: {sek:.1f}s"
+    negativ = t.get("negative_prompt") or ""
+    for p in (vorlage, negativ):
+        if p not in z["cache"]:
+            z["cache"][p] = z["kodiere"](p)
+            while len(z["cache"]) > TEXT_CACHE:
+                z["cache"].pop(next(iter(z["cache"])))
+    ctx, neg = z["cache"][vorlage], z["cache"][negativ]
+    if z.get("modell") is None or z.get("satz") != satz:
+        z["modell"] = None
+        frei()
+        fortschritt(0, schritte, "load")
+        modell = ms.dit_laden(device, wurzel=wurzel)
+        w8a8.einbauen(modell, danach_fp16=True, praefixe=("blocks.",), had=HADAMARD)
+        if satz == "int8":
+            w8a8.paneele_einbauen(modell)  # own int8 GEMM (scripts\w8a8_gemm.py)
+            for m in modell.modules():  # the fp16 copies of the block linears are not needed any more
+                if getattr(m, "_w8_eingebaut", False):
+                    m.weight.data = torch.empty(0, dtype=torch.float16, device=device)
+        frei()
+        z.update(modell=modell, satz=satz)
+    if z.get("vae") is None:
+        z["vae"], _ = ms.vae_laden(device, wurzel=wurzel)
+    wd.GOLD = False
+    w8a8.AKTIV, w8a8.GLATT = satz == "int8", False
+    try:
+        audio, _, zeiten = ms.erzeugen(z["modell"], z["vae"], ctx, neg, sek, schritte, cfg, int(t["seed"]),
+                                       batch=True, melden=lambda i, n: fortschritt(i, n, "denoise"))
+    finally:
+        w8a8.AKTIV = False
+    fortschritt(schritte, schritte, "decode")
+    verstaerkung = 1.0
+    if t.get("normalize") and zeiten["peak"] > 1e-4:  # peak to -1 dBFS (0.891)
+        verstaerkung = 0.891 / zeiten["peak"]
+        audio = audio * verstaerkung
+    os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
+    tmp = t["out_path"] + ".tmp"
+    ms.wav_schreiben(tmp, audio)
+    os.replace(tmp, t["out_path"])
+    return {**t.get("meta", {}), "seconds": sek, "sample_rate": ms.SR, "channels": 1, "format": "wav pcm16",
+            "gain": round(verstaerkung, 3),
+            "duration_s": round(time.time() - t_start, 2),
+            "timings": {**zeiten, "total_s": round(time.time() - t_start, 2)}}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
              "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text,
-             "grog3d": grog3d}
+             "grog3d": grog3d, "moss-sfx": moss_sfx}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
