@@ -58,6 +58,7 @@ Reports with all numbers, settings and image comparisons (German):
 [Ideogram 4.6 dev](docs/ideogram46_messung.md) ·
 [Wan 2.2](docs/wan5b_messung.md) ·
 [LongCat-Video-Avatar](docs/longcat_avatar_messung.md) ·
+[FLiTo vs. B200 / M5 Max](docs/flito_messung.md) ·
 [all measurements](MESSWERTE.md).
 
 Sample outputs: [LongCat avatar showcase video](docs/results/avatar_showcase_superspeed.mp4),
@@ -112,6 +113,12 @@ hair. The reports show side-by-side comparisons.
   In the GUI, the result opens in a small WebGL viewer.
 
   ![Grog3D in the Create tab: four photos, the textured room in the 3D viewer](docs/results/readme_grog3d_gui.jpg)
+- **FLiTo (Apple) image to 3D**, research use only (Apple Machine Learning Research Model License): one image becomes
+  3D Gaussians and a vertex-coloured mesh (GLB), optionally with metallic/roughness or as Apple's preview PBR mesh.
+  From image to 3D Gaussians takes about 3.8 s on one MI60, against 0.2 s on a B200 and 3.2 s on an M5 Max
+  (Apple's figures); the SDF mesh about 3.8 s, against 0.5 s and about 6 s. **These numbers are only a rough
+  guide**: the B200 and M5 Max values are Apple's, over other objects and with another precision and compiler
+  ([report, German](docs/flito_messung.md), `scripts\flito.py`).
 - **GUI and HTTP API server** for all models: images, videos, talking avatars and 3D scenes from one Create tab, a job queue
   over both cards, and a Models tab that downloads every model from Hugging Face. When something is missing, the
   GUI says what: a licence not accepted, no login, a full disk. The FLUX.2 endpoints are compatible with the Unsloth
