@@ -125,6 +125,8 @@ hair. The reports show side-by-side comparisons.
   The flow transformers compute with fp16 weights and an fp32 residual, closer to fp32 than the original bf16
   (relative error about 0.1 % instead of 1–2.5 %). Same seed, same file. Microsoft's code stays unchanged; CUDA
   extensions, nvdiffrast and the non-commercial background removal are replaced (`scripts\trellis2_zluda.py`).
+
+  ![TRELLIS.2 at 512³: chest, teapot and helmet, each with the input image, two views and the shape alone](docs/results/trellis2_beispiele.jpg)
 - **GUI and HTTP API server** for all models: images, videos, talking avatars and 3D scenes from one Create tab, a job queue
   over both cards, and a Models tab that downloads every model from Hugging Face. When something is missing, the
   GUI says what: a licence not accepted, no login, a full disk. The FLUX.2 endpoints are compatible with the Unsloth

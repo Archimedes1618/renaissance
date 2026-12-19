@@ -64,6 +64,9 @@ PyTorch3D's farthest point sampling (BSD-3-Clause) without its code.
 (image model "Nano Banana") for an earlier app of this project. They are AI-generated and may carry Google's SynthID
 watermark. No third-party photographs are included.
 
+The input images in `docs\results\trellis2_beispiele.jpg` (chest, teapot, helmet) were generated with this project's own
+server (FLUX.2 klein base 4B); the 3D models shown next to them with TRELLIS.2.
+
 ### Ideas and methods (no code taken)
 
 - Turbo attention (int8 Q·Kᵀ with K smoothing) follows the method of SageAttention (Zhang et al., 2024).
