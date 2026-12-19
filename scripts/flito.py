@@ -45,6 +45,8 @@ import torch  # noqa: E402
 from torch import nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
+from freisteller import freistellen  # noqa: E402
+
 # ---------------------------------------------------------------- placeholders for training-only packages
 class _FehltMeta(type):
     def __getattr__(cls, name):  # o3d.geometry.TriangleMesh in annotations
@@ -405,50 +407,6 @@ torch.autocast = _Autocast
 
 
 # ---------------------------------------------------------------- input image
-def freistellen(bild, schwelle=24):
-    """RGBA from an image: its own alpha if it has some; else the background is the colour of the image border,
-    flood-filled from the edges. On a coloured (chroma-key) background, e.g. plain green, every border-connected pixel
-    of that hue counts as background, shadows included, and the colour spill on the edges is removed. On white or
-    grey only near-background pixels are removed (soft shadows stay). No neural background removal (BRIA RMBG is
-    non-commercial)."""
-    import cv2
-    import numpy as np
-    from PIL import Image
-    if bild.mode == "RGBA" and np.asarray(bild)[..., 3].min() < 255:
-        return bild
-    rgb = np.asarray(bild.convert("RGB")).astype(np.float32)
-    rand = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
-    hg = np.median(rand, axis=0)
-    grau = rgb.mean(-1, keepdims=True)
-    chroma = rgb - grau
-    hg_chroma = hg - hg.mean()
-    staerke = float(np.linalg.norm(hg_chroma))
-    if staerke > 40:  # coloured background: by hue (shadows keep it), not by brightness
-        richtung = hg_chroma / staerke
-        anteil = (chroma @ richtung) / staerke  # 1: as coloured as the background, 0: neutral
-        quer = np.linalg.norm(chroma - (chroma @ richtung)[..., None] * richtung, axis=-1)
-        nah = (anteil > 0.6) & (quer < 0.35 * staerke)
-        innen = (anteil > 0.85) & (quer < 0.25 * staerke)  # enclosed background (helmet visor): nearly pure key colour
-    else:
-        innen = None
-        nah = np.abs(rgb - hg).max(-1) <= schwelle
-    _, lab = cv2.connectedComponents(nah.astype(np.uint8), connectivity=4)
-    randlab = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
-    hintergrund = np.isin(lab, randlab[randlab > 0]).astype(np.uint8)
-    kreuz = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
-    hintergrund = cv2.morphologyEx(hintergrund, cv2.MORPH_OPEN, kreuz).astype(bool)
-    if innen is not None:
-        hintergrund |= cv2.morphologyEx(innen.astype(np.uint8), cv2.MORPH_OPEN, kreuz).astype(bool)
-    alpha = cv2.GaussianBlur((~hintergrund).astype(np.float32), (0, 0), 0.7)
-    if staerke > 40:  # spill: pull the key hue out of the object (reflections on shiny or white surfaces, edges)
-        richtung = hg_chroma / staerke
-        an = np.clip(chroma @ richtung, 0, None)[..., None]
-        rgb = rgb - an * richtung
-    rgb = np.clip(rgb, 0, 255)
-    return Image.fromarray(np.concatenate([rgb.round().astype(np.uint8),
-                                           (alpha[..., None] * 255).round().astype(np.uint8)], -1), "RGBA")
-
-
 def vorbereiten(bild, groesse=518, fill_ratio=0.8):
     """As the demo's preprocess_image (crop to the object, pad, square, alpha-weighted INTER_AREA resize):
     returns (groesse, groesse, 4) float32 in [0, 1], rgb straight."""

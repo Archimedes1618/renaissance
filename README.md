@@ -119,6 +119,12 @@ hair. The reports show side-by-side comparisons.
   (Apple's figures); the SDF mesh about 3.8 s, against 0.5 s and about 6 s. **These numbers are only a rough
   guide**: the B200 and M5 Max values are Apple's, over other objects and with another precision and compiler
   ([report, German](docs/flito_messung.md), `scripts\flito.py`).
+- **TRELLIS.2 4B (Microsoft) image to 3D**, MIT licence: one image of an object becomes a GLB with PBR texture (base
+  colour, metallic, roughness) and real geometry. On one MI60, 500,000 faces and a 2048² texture: 1.4 to 2.5 min per
+  object at 512³ (three objects, peak 15 GB), 5.5 and 18 min at 1024³ (a teapot and a chest, peak 22 GB).
+  The flow transformers compute with fp16 weights and an fp32 residual, closer to fp32 than the original bf16
+  (relative error about 0.1 % instead of 1–2.5 %). Same seed, same file. Microsoft's code stays unchanged; CUDA
+  extensions, nvdiffrast and the non-commercial background removal are replaced (`scripts\trellis2_zluda.py`).
 - **GUI and HTTP API server** for all models: images, videos, talking avatars and 3D scenes from one Create tab, a job queue
   over both cards, and a Models tab that downloads every model from Hugging Face. When something is missing, the
   GUI says what: a licence not accepted, no login, a full disk. The FLUX.2 endpoints are compatible with the Unsloth

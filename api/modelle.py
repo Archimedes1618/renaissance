@@ -117,6 +117,24 @@ QUELLEN = {
                     "trellis/trellis/representations/mesh/flexicubes/flexicubes.py",
                     "trellis_ss/ss_dec_conv3d_16l8_fp16.safetensors"],
     },
+    # TRELLIS.2-4B (Microsoft, image -> textured 3D mesh), runner scripts\trellis2_zluda.py. One local folder: code\ =
+    # github.com/microsoft/TRELLIS.2 (75fbf01), weights\ = microsoft/TRELLIS.2-4B plus ss_dec_conv3d_16l8_fp16 from
+    # microsoft/TRELLIS-image-large in ckpts\ and the DINOv3 ViT-L/16 folder. Runs with the Python of the Grog3D venv
+    # (trimesh, xatlas, scipy, fast-simplification). No Hub download from the server.
+    "trellis2-laufzeit": {
+        "repo": "microsoft/TRELLIS.2-4B", "gated": False, "lizenz": "MIT (image features: DINOv3 License)",
+        "dateien": ["*"],
+        "pflicht": ["code/trellis2/pipelines/trellis2_image_to_3d.py", "code/o-voxel/o_voxel/postprocess.py",
+                    "weights/pipeline.json", "weights/ckpts/ss_flow_img_dit_1_3B_64_bf16.safetensors",
+                    "weights/ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
+                    "weights/ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
+                    "weights/ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.safetensors",
+                    "weights/ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors",
+                    "weights/ckpts/ss_dec_conv3d_16l8_fp16.safetensors",
+                    "weights/ckpts/shape_dec_next_dc_f16c32_fp16.safetensors",
+                    "weights/ckpts/tex_dec_next_dc_f16c32_fp16.safetensors",
+                    "weights/dinov3-vitl16-pretrain-lvd1689m/model.safetensors"],
+    },
     # MOSS-SoundEffect v2.0 (OpenMOSS / MOSS AI): text -> sound effect, 48 kHz mono, up to 30 s. Our own runner
     # (scripts\moss_sfx.py) needs only the weights, not the MOSS-TTS package.
     "moss-sfx-v2": {
@@ -245,6 +263,15 @@ MODELLE = {
                         "with it.",
         "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": True,
     },
+    "trellis2": {
+        "name": "TRELLIS.2 4B (image to 3D)", "aufgabe": "3d", "quellen": ["trellis2-laufzeit"],
+        "beschreibung": "Microsoft TRELLIS.2: one image of an object becomes a textured 3D mesh (GLB with PBR texture: "
+                        "base colour, metallic, roughness). Real geometry instead of painted detail; about 1.5 to 2.5 "
+                        "min at 512, 5 to 20 min at 1024 (finer texture). Best input: the object alone on a plain "
+                        "solid green (chroma key) background or as PNG with transparency. MIT licence: the models may "
+                        "be used commercially.",
+        "schritte": 1, "guidance": 1.0, "loras": False, "referenzen": True,
+    },
     "moss-sfx": {
         "name": "MOSS-SoundEffect v2 (text to sound)", "aufgabe": "audio", "quellen": ["moss-sfx-v2"],
         "beschreibung": "Sound effects and ambience from a text prompt (English or Chinese): 48 kHz mono WAV, 0.1 to "
@@ -336,7 +363,7 @@ def katalog(cfg=None):
 # approximate download sizes (GB) for the GUI before any network request; exact sizes come from the Hub
 GROESSEN_GB = {"flux2-klein-base-4b": 16.0, "flux2-klein-4b": 7.8, "flux2-klein-9b": 34.6, "flux3-image-klein": 20.3, "ideogram-4.6-dev": 35.1,
                "wan22-ti2v-5b": 34.2, "longcat-avatar-1.6": 63.2, "flung-8b": 18.1, "zaya1.5-8b": 17.7,
-               "grog3d": 24.8, "flito": 7.2, "moss-sfx": 11.2, "ace-step": 30.0,
+               "grog3d": 24.8, "flito": 7.2, "trellis2": 16.2, "moss-sfx": 11.2, "ace-step": 30.0,
                "qwen3-tts": 13.6}
 
 

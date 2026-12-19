@@ -1256,11 +1256,66 @@ def flito(t):
                                           "(no commercial use or product development)"}
 
 
+# --- TRELLIS.2-4B (Microsoft, image -> textured 3D mesh; MIT) --------------------------------------------------------
+def trellis2(t):
+    """One image -> GLB with PBR texture with TRELLIS.2 (scripts\\trellis2_zluda.py). "resolution" 512 (default) or
+    1024, "faces" (target count), "texture_size". The flow models are loaded on demand and stay on the card; a 1024 job
+    releases them before decoding, so the job after it loads them again."""
+    import importlib.util as iu
+
+    fehlt = [m for m in ("trimesh", "xatlas", "scipy", "fast_simplification", "cv2") if iu.find_spec(m) is None]
+    if fehlt:
+        raise RuntimeError(f"TRELLIS.2 needs the Python environment of Grog3D (missing here: {', '.join(fehlt)}); see "
+                           "scripts\\grog3d_zluda\\README.md, section on the venv, and the model path \"grog3d\".")
+    os.environ.setdefault("FT_TRELLIS2", modelle.pfade("trellis2")["trellis2-laufzeit"])
+    z = ZUSTAND.setdefault("trellis2", {})
+    if "m" not in z:
+        fortschritt(0, 1000, "Loading TRELLIS.2 (first job; stays loaded)")
+    import trellis2_zluda as tz
+
+    if "m" not in z:
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+        gesamt = torch.cuda.get_device_properties(device).total_memory
+        torch.cuda.set_per_process_memory_fraction((gesamt - 2 * 2**30) / gesamt, device)
+        z["m"] = tz.Bild3D(device)
+        tz.rocblas_ohne_atomics()   # same seed -> same mesh
+        frei()
+    m = z["m"]
+    if t.get("task_id") == "vorladen":
+        m.flows_laden(512)
+        return {"vram_gb": round(torch.cuda.memory_allocated() / 2**30, 2)}
+    t0 = time.time()
+    bilder = list(t.get("ref_images") or [])
+    if len(bilder) != 1:
+        raise RuntimeError("TRELLIS.2 needs exactly one image.")
+    with Image.open(bilder[0]) as b:
+        eingang = m.eingang(b.copy())
+    ziel = t["out_path"]
+    vorschau = os.path.splitext(ziel)[0] + ".jpg"   # preview: the object as the model sees it (cut out, on black)
+    v = eingang.copy()
+    v.thumbnail((768, 768))
+    v.save(vorschau, quality=90)
+    glb, st = m.erzeugen(eingang, seed=int(t.get("seed") or 0), res=int(t.get("resolution") or 512),
+                         faces=int(t.get("faces") or 500000), textur=int(t.get("texture_size") or 2048),
+                         melden=lambda a, text: fortschritt(round(a * 1000), 1000, text))
+    tmp = ziel + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(glb)
+    os.replace(tmp, ziel)
+    fortschritt(1000, 1000, "done")
+    return {**t.get("meta", {}), "preview": vorschau, "views": 1, "faces": st["num_faces"], "texture": True,
+            "resolution": int(t.get("resolution") or 512), "texture_size": int(t.get("texture_size") or 2048),
+            "raw_faces": st["raw_faces"], "tokens": st["tokens"], "vram_peak_gb": st["vram_peak_gb"],
+            "files": {"glb": ziel}, "timings": {**st["timings"], "total_s": round(time.time() - t0, 2)},
+            "license": "TRELLIS.2: MIT"}
+
+
 PIPELINES = {"flux2-klein-9b": flux2_9b, "flux3-image-klein": flux3_klein, "ideogram-4.6-dev": ideogram46,
              "wan22-ti2v-5b": wan22,
              "longcat-avatar-1.6": longcat_avatar, "flung-8b": flung_text, "zaya1.5-8b": zaya_text,
              "grog3d": grog3d, "moss-sfx": moss_sfx, "ace-step": ace_step,
-             "qwen3-tts": qwen3_tts, "flito": flito}
+             "qwen3-tts": qwen3_tts, "flito": flito, "trellis2": trellis2}
 # second card of a two-card job (api\worker.py starts it with --partner); rank 1 of LongCat runs the same function
 PARTNER = {"wan22-ti2v-5b": wan22_partner, "longcat-avatar-1.6": longcat_avatar}
 
@@ -1269,6 +1324,8 @@ def ein_auftrag(t):
     """Runs one job and reports done/error; returns True on success."""
     _AKTUELL["id"] = t.get("task_id")
     try:
+        if t.get("out_path"):   # one folder per day: the first job after midnight must create it, whatever the model
+            os.makedirs(os.path.dirname(t["out_path"]), exist_ok=True)
         meta = PIPELINES[t["model"]](t)
         if t.get("task_id") == "vorladen" and torch.cuda.is_initialized() and not (meta or {}).get("vram_gb"):
             # worker start: report this process's VRAM (Grog3D reports its own child process)
@@ -1307,7 +1364,7 @@ def dienst():
                 zeilen.put(z)
         zeilen.put("ende")
 
-    # scipy (in the Grog3D venv, which runs FLiTo) must be imported before the stdin reader blocks: imported later,
+    # scipy (in the Grog3D venv, which runs FLiTo and TRELLIS.2) must be imported before the stdin reader blocks: imported later,
     # it hangs for good (16.12.2026, FLiTo's plibs import scipy.stats; Windows serialises synchronous pipe handles,
     # and scipy's native runtime touches the standard handles when it loads). venv-zluda has no scipy: nothing happens.
     for _m in ("scipy.stats", "scipy.spatial", "scipy.sparse.csgraph"):

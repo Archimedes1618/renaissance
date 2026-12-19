@@ -326,6 +326,7 @@ Besides FLUX.2 klein 4B, the server runs every model of the catalogue in `api\mo
 | `wan22-ti2v-5b` | video (MP4, 24 fps) | `width`, `height` (multiples of 32, default 1280×704), `frames` (4k+1, 5–121) or `duration` (s), `steps` (50), `guidance` (5.0), `negative_prompt`, optional `init_image` = start image (image-to-video) |
 | `longcat-avatar-1.6` | avatar (MP4 with sound, 25 fps) | `init_image` (one photo), `audio` (Base64/data URL of WAV, MP3, FLAC, OGG or M4A), `max_seconds` (0 = whole clip) |
 | `grog3d` | 3D scene (GLB) | `reference_images` (also `init_images`): 1–16 photos of the same room or object, the first sets the start view; `texture` (`true`: PBR texture, about 4 min more); `turbo` = `standard`; no prompt needed |
+| `trellis2` | 3D object (GLB with PBR texture) | `init_image`: exactly one image of the object, best on a plain green background or as PNG with transparency; `resolution` (`512` default, about 2 min; `1024`, 5 to 20 min depending on the object); `faces` (1,000–2,000,000, default 500,000); `texture_size` (`1024`, `2048` default, `4096`); `turbo` = `standard`; no prompt needed |
 
 - **Stages** (`turbo`): `hd`, `hdfast`, `quality`, `speed`, `superspeed`.
   - Images and video: default `speed`.
@@ -388,6 +389,20 @@ that venv under ZLUDA and passes its stages on as progress (thousandths of the r
 `/api/files/<id>.glb` (`model/gltf-binary`), the preview `/api/files/<id>.jpg` is the first photo; next to the GLB the
 folder `<id>_grog3d\` keeps the raw mesh (`single.ply`), the repaired mesh (`single_repaired.ply`) and the runner log.
 Since 13.12.2026 the Grog3D process stays resident (`lauf.py --dienst`): the first job (or preloading at worker start, Settings) loads all models in about 2 min, later jobs only compute, about 1 min without and under 2 min with texture for 4 photos. About 16.6 GB stay on the card; if a job runs out of memory, the texture models leave the card and the job runs again (they then load per texture job). Log: `api\logs\grog3d_dienst.log`.
+
+**TRELLIS.2 (image → 3D, since 19.12.2026):** runs from a local folder (`model_paths`
+`"trellis2-laufzeit": "D:\\models\\trellis2"`):
+- `code\`: [microsoft/TRELLIS.2](https://github.com/microsoft/TRELLIS.2) at `75fbf01`, unchanged.
+- `weights\`: `pipeline.json` and `ckpts\` of [microsoft/TRELLIS.2-4B](https://huggingface.co/microsoft/TRELLIS.2-4B)
+  (the encoders are not needed), in `ckpts\` also `ss_dec_conv3d_16l8_fp16.json` and `.safetensors` from
+  [microsoft/TRELLIS-image-large](https://huggingface.co/microsoft/TRELLIS-image-large), and the folder
+  `dinov3-vitl16-pretrain-lvd1689m\` ([facebook](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m)).
+- Python: the venv of Grog3D (`scripts\grog3d_zluda\README.md`), because of trimesh, xatlas, scipy and
+  fast-simplification.
+
+The preview `/api/files/<id>.jpg` shows the object as the model sees it (cut out). The direction the object faces in the
+GLB is the model's choice, not the camera of the photo. A 1024 job releases the flow models before decoding; the next
+job loads them again.
 
 **Where models are found:**
 - **Hugging Face cache:** the default; another folder can be set with `hf_cache_dir` in `config.json`.

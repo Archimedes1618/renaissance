@@ -19,6 +19,8 @@ Always start it as a normal user, never as administrator.
     view). Texture on: PBR texture (about 4 min more). The result opens in a small WebGL viewer in the tab
     (`viewer3d.html`, Qt WebEngine): drag to rotate, right drag or Shift to pan, wheel to zoom, double click for the
     start view, T switches the texture off and on. "Open file" downloads the GLB.
+    TRELLIS.2 takes one image of an object instead and returns a textured GLB; resolution, face count and texture
+    size can be set.
   - **Use both cards** (video and avatar, when both cards are ticked in Settings): Wan computes the CFG passes on
     both cards at once (about 2× faster), LongCat splits every step (about 1.8× faster). The other card's worker
     lends its card for that job and shows the state `lent`.

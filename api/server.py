@@ -457,6 +457,21 @@ def baue_media_tasks(body, job_id, mid):
         params["mesh"] = art_mesh
         params["faces"] = zahl("faces", int, 1000000, 10000, 3000000)  # pbr: target face count (200,000 visibly crumples)
         params["steps"] = 1000
+    elif art == "3d" and mid == "trellis2":  # TRELLIS.2: one image -> GLB with PBR texture (pipelines.py trellis2)
+        bilder = (_als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []) + \
+            (_als_liste(body.get("reference_images")) or [])
+        if len(bilder) != 1:
+            raise HTTPException(400, "TRELLIS.2 takes exactly one image of the object (init_image); best on a plain "
+                                     "green background or as PNG with transparency")
+        params["resolution"] = zahl("resolution", int, 512, 512, 1024)
+        if params["resolution"] not in (512, 1024):
+            raise HTTPException(400, "resolution: 512 (default, about 2 min) or 1024 (5 to 20 min)")
+        params["texture_size"] = zahl("texture_size", int, 2048, 1024, 4096)
+        if params["texture_size"] not in (1024, 2048, 4096):
+            raise HTTPException(400, "texture_size: 1024, 2048 (default) or 4096")
+        params["faces"] = zahl("faces", int, 500000, 1000, 2000000)
+        refs.append(_ref_speichern(bilder[0]))
+        params["steps"] = 1000
     elif art == "3d":  # Grog3D: 1-16 photos -> GLB (api\\pipelines.py grog3d)
         bilder = (_als_liste(body.get("init_images")) or _als_liste(body.get("init_image")) or []) + \
             (_als_liste(body.get("reference_images")) or [])
@@ -1084,7 +1099,7 @@ def _waehle_task(cache, dit=None, aktiv=None, wid=None):
     if laufend:  # models of api\pipelines.py load through the 32 GB of RAM: one at a time ...
         # ... unless this worker has the model loaded already and it may run on both cards at once (no loading, and
         # all running pipeline jobs are of such models). Grog3D and FLiTo stay one at a time: two Grog3D processes
-        # at once corrupted integer tensors (12.12.2026); FLiTo shares its runtime and has not been checked.
+        # at once corrupted integer tensors (12.12.2026); FLiTo and TRELLIS.2 share its runtime, not checked.
         zugleich = laufend <= PARALLEL_PIPELINES
         queued = [t for t in queued if not t["params"].get("kind")
                   or (zugleich and t["params"].get("model") in PARALLEL_PIPELINES

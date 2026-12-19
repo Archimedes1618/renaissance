@@ -695,7 +695,7 @@ def main():
 # Read again whenever config.json changes (Settings tab: Save), so keep_loaded and idle_unload_s apply without a
 # restart; "startup" applies at the next worker start.
 VORLADBAR = {"flux2-klein-9b": "image", "flux3-image-klein": "image", "ideogram-4.6-dev": "image",
-             "flung-8b": "text", "zaya1.5-8b": "text", "grog3d": "3d", "flito": "3d",
+             "flung-8b": "text", "zaya1.5-8b": "text", "grog3d": "3d", "flito": "3d", "trellis2": "3d",
              "moss-sfx": "audio", "ace-step": "music", "qwen3-tts": "speech"}   # resident pipeline models (preloadable)
 FLUX2_START = {"flux2-klein-base-4b": "klein-base-4b", "flux2-klein-4b": "klein-4b"}
 _RESIDENZ = {"mtime": None, "wert": {}}
@@ -729,7 +729,7 @@ def pipeline_vorladen(mid, wid, max_s=1800):
         pipeline_stoppen()
         _pipeline_starten(mid)
     log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-    if VORLADBAR[mid] == "3d":   # Grog3D: starts its resident process; FLiTo: loads its models
+    if VORLADBAR[mid] == "3d":   # Grog3D: starts its resident process; FLiTo, TRELLIS.2: load their models
         t = {"task_id": "vorladen", "model": mid, "kind": "3d", "meta": {}}
     elif VORLADBAR[mid] == "text":
         t = {"task_id": "vorladen", "model": mid, "kind": "text", "messages": [{"role": "user", "content": "Hi"}],
@@ -789,7 +789,8 @@ def pipeline_vorladen(mid, wid, max_s=1800):
 
 
 PIPELINE_MODELLE = ("flux2-klein-9b", "flux3-image-klein", "ideogram-4.6-dev", "wan22-ti2v-5b", "longcat-avatar-1.6",
-                    "flung-8b", "zaya1.5-8b", "grog3d", "moss-sfx", "ace-step", "qwen3-tts", "flito")
+                    "flung-8b", "zaya1.5-8b", "grog3d", "moss-sfx", "ace-step", "qwen3-tts", "flito",
+                    "trellis2")
 PP = {}  # running pipeline process of this worker: {"model", "proc", "zeilen"}
 
 
@@ -814,8 +815,9 @@ def pipeline_stoppen():
 def _pipeline_python(mid):
     """FLiTo runs with the Python of the Grog3D venv (venv-zluda plus scipy, numpy 2 and fast-simplification, see
     pyvenv/.pth there): the PBR mesh simplifies with fast-simplification and the colours use scipy's KD-tree. Without
-    that venv it runs here too (own stand-ins for scipy, PBR meshes unsimplified)."""
-    if mid == "flito":
+    that venv it runs here too (own stand-ins for scipy, PBR meshes unsimplified). TRELLIS.2 needs that venv (trimesh,
+    xatlas, scipy, fast-simplification for mesh clean-up and UVs); pipelines.trellis2 says so if it is missing."""
+    if mid in ("flito", "trellis2"):
         try:
             py = os.path.join(modelle.pfade("grog3d")["grog3d"], "venv", "Scripts", "python.exe")
         except Exception:  # noqa: BLE001  (Grog3D not set up)

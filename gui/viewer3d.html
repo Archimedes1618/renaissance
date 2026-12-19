@@ -2,8 +2,10 @@
 <!-- Small WebGL2 viewer for the GLB results of Grog3D (13.12.2026). No third-party code: reads the GLB itself
      (meshes, node transforms, TEXCOORD_0, baseColorTexture), draws two-sided with a head light.
      The GUI (gui\erstellen.py) loads this file with setHtml and a base URL of the API server and calls
-     zeige("<url of the .glb>"). Grog3D scenes are in the frame of the first camera (OpenCV: x right, y down,
-     z forward); the start view looks from that camera, so it matches the first photo. -->
+     zeige("<url of the .glb>", lage). lage = which way is up in the file:
+     "kamera" (default, Grog3D): frame of the first camera (OpenCV: x right, y down, z forward); the start view looks
+     from that camera, so it matches the first photo. "y" (TRELLIS.2): y up as in the glTF standard. "z" (FLiTo): z up.
+     Objects ("y", "z") start in a three-quarter view from slightly above. -->
 <html>
 <head>
 <meta charset="utf-8">
@@ -113,6 +115,8 @@ async function ladeGlb(url) {
 }
 
 let teile = [], mitte = [0,0,0], groesse = 1, startAuge = [0,0,-1], texturAn = true;
+const LAGEN = { y: { oben: [0, 1, 0], von: [0.7, 0.45, 1] }, z: { oben: [0, 0, 1], von: [1, -0.5, 0.4] } };
+let lage = "kamera";
 let auge, ziel, oben;
 
 async function bildTextur(j, bin, idx) {
@@ -185,11 +189,12 @@ async function aufbauen(j, bin) {
   for (const ni of szene.nodes) await besuch(ni, M.ident());
   mitte = mal(add(lo, hi), 0.5);
   groesse = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1;
-  startAuge = [mitte[0], mitte[1], lo[2] - 0.35 * (hi[2] - lo[2])];   // from the first camera's side
+  startAuge = LAGEN[lage] ? add(mitte, mal(norm(LAGEN[lage].von), 1.5 * groesse))
+                          : [mitte[0], mitte[1], lo[2] - 0.35 * (hi[2] - lo[2])];   // from the first camera's side
   startansicht();
 }
 
-function startansicht() { auge = startAuge.slice(); ziel = mitte.slice(); oben = [0, -1, 0]; zeichnenVoll(); }
+function startansicht() { auge = startAuge.slice(); ziel = mitte.slice(); oben = LAGEN[lage] ? LAGEN[lage].oben : [0, -1, 0]; zeichnenVoll(); }
 
 // --- drawing: at most one frame per display refresh; while the view moves, a thinned mesh if a full frame is slow
 // (Qt WebEngine often falls back to software WebGL / SwiftShader, where 1 M triangles take seconds per frame)
@@ -307,12 +312,13 @@ if (gl) {
   renderer = String(renderer).replace(/^ANGLE \((.*)\)$/, "$1").slice(0, 60);
 }
 
-async function zeige(url) {
+async function zeige(url, neueLage) {
   if (!gl) return;
   statusEl.style.display = ""; statusEl.textContent = "Loading 3D scene …";
   try {
     const { j, bin } = await ladeGlb(url);
     lodK = 1;
+    lage = neueLage || "kamera";
     await aufbauen(j, bin);
     statusEl.style.display = "none";
     infoZeigen();

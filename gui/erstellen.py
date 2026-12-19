@@ -374,6 +374,27 @@ class CreateSeite(QtWidgets.QWidget):
                               "custom attributes _METALLIC/_ROUGHNESS, not shown by most viewers). PBR mesh: Apple's "
                               "preview, 1 million faces, less colour detail, complex geometry can become triangle soup.")
         f.addRow("Mesh", self.pbr3d)
+        # TRELLIS.2: resolution of the shape, face count and texture size of the GLB
+        self.aufl3d = QtWidgets.QComboBox()
+        for text, wert in (("512 (about 2 min)", 512), ("1024 (5 to 20 min)", 1024)):
+            self.aufl3d.addItem(text, wert)
+        self.aufl3d.setToolTip("Voxel resolution the model works at. 512 is enough for most objects; 1024 mainly gives "
+                               "finer surface texture and takes far longer. The job after a 1024 job loads the models "
+                               "again.")
+        f.addRow("Resolution", self.aufl3d)
+        self.faces3d = QtWidgets.QSpinBox()
+        self.faces3d.setRange(1000, 2000000)
+        self.faces3d.setSingleStep(10000)
+        self.faces3d.setGroupSeparatorShown(True)
+        self.faces3d.setValue(500000)
+        self.faces3d.setToolTip("Target number of triangles of the finished mesh. Game assets often need far fewer "
+                                "(e.g. 20,000, about 3 MB); complex objects then show dents at edges and rivets.")
+        f.addRow("Faces", self.faces3d)
+        self.texgr3d = QtWidgets.QComboBox()
+        for wert in (1024, 2048, 4096):
+            self.texgr3d.addItem(f"{wert} × {wert}", wert)
+        self.texgr3d.setCurrentIndex(1)
+        f.addRow("Texture size", self.texgr3d)
         # audio (MOSS-SoundEffect): length of the sound
         self.laenge_audio = QtWidgets.QDoubleSpinBox()
         self.laenge_audio.setRange(0.1, 30.0)
@@ -602,12 +623,17 @@ class CreateSeite(QtWidgets.QWidget):
     def _sichtbarkeit(self, m):
         art = m["task"] if m else "image"
         flito = bool(m) and m["id"] == "flito"
+        trellis = bool(m) and m["id"] == "trellis2"
         self._zeile(self.fotos3d_zeile, art == "3d")
-        self._zeile(self.textur3d, art == "3d" and not flito)
+        self._zeile(self.textur3d, art == "3d" and not flito and not trellis)
         self._zeile(self.gauss3d, art == "3d" and flito)
         self._zeile(self.pbr3d, art == "3d" and flito)
+        for feld in (self.aufl3d, self.faces3d, self.texgr3d):
+            self._zeile(feld, art == "3d" and trellis)
         self.fotos3d.setToolTip("FLiTo: one image of the object (the first in the list), frontal, best on a plain green "
                                 "background or as PNG with transparency. Research use only (Apple licence)." if flito else
+                                "TRELLIS.2: one image of the object (the first in the list), best on a plain green "
+                                "background or as PNG with transparency." if trellis else
                                 "Photos of the same room or object from different viewpoints (1-16). The first photo "
                                 "sets the start view of the result.")
         self._zeile(self.prompt, art != "3d")
@@ -753,6 +779,10 @@ class CreateSeite(QtWidgets.QWidget):
                     body["init_image"] = self._b64(fotos[0], "image/png")
                     body["gaussians"] = self.gauss3d.isChecked()
                     body["mesh"] = self.pbr3d.currentData()
+                elif m["id"] == "trellis2":   # one image
+                    body["init_image"] = self._b64(fotos[0], "image/png")
+                    body.update(resolution=self.aufl3d.currentData(), faces=self.faces3d.value(),
+                                texture_size=self.texgr3d.currentData())
                 else:
                     body["reference_images"] = [self._b64(pf, "image/png") for pf in fotos]
                     body["texture"] = self.textur3d.isChecked()
@@ -896,7 +926,7 @@ class CreateSeite(QtWidgets.QWidget):
         if b.get("kind") == "3d":
             text += f" · {meta.get('views')} photos · {meta.get('faces') or '?'} faces" + \
                     (" · textured" if meta.get("texture") else "") + \
-                    (" · research use only" if meta.get("model") == "flito" else "")
+                    (" · research use only" if meta.get("model_version") == "flito" else "")
         if b.get("kind") in ("audio", "music", "speech"):
             text += f" · {meta.get('seconds')} s, {(meta.get('sample_rate') or 48000) // 1000} kHz WAV"
         if b.get("kind") == "music" and (meta.get("metas") or {}).get("bpm"):
@@ -906,7 +936,8 @@ class CreateSeite(QtWidgets.QWidget):
         self.ergebnis_url = self._url(b["url"])
         self.b_play.setVisible(b.get("kind") in ("video", "avatar", "audio", "music", "speech"))   # play/pause for videos and sounds
         if b.get("kind") == "3d":
-            self._zeige_3d(self.ergebnis_url)
+            # which way is up in the GLB: Grog3D camera frame (y down), TRELLIS.2 glTF standard (y up), FLiTo z up
+            self._zeige_3d(self.ergebnis_url, {"trellis2": "y", "flito": "z"}.get(meta.get("model_version"), "kamera"))
         elif b.get("kind") in ("audio", "music", "speech"):
             self.pixmap = None
             self.bild.setPixmap(QtGui.QPixmap())
@@ -943,7 +974,7 @@ class CreateSeite(QtWidgets.QWidget):
         else:
             self._extern()
 
-    def _zeige_3d(self, url):
+    def _zeige_3d(self, url, lage="kamera"):
         """GLB in the WebGL viewer (gui\\viewer3d.html); without Qt WebEngine it opens in the browser."""
         if QtWebEngineWidgets is None:
             self._extern()
@@ -955,7 +986,7 @@ class CreateSeite(QtWidgets.QWidget):
             self.viewer3d.loadFinished.connect(self._viewer_bereit)
             self._viewer_geladen = False
         self.stapel.setCurrentWidget(self.viewer3d)
-        self._viewer_url = url
+        self._viewer_url, self._viewer_lage = url, lage
         if not self._viewer_geladen:
             with open(VIEWER_HTML, encoding="utf-8") as fh:
                 html = fh.read()
@@ -967,7 +998,7 @@ class CreateSeite(QtWidgets.QWidget):
     def _viewer_bereit(self, ok):
         self._viewer_geladen = bool(ok)
         if ok and getattr(self, "_viewer_url", None):
-            self.viewer3d.page().runJavaScript(f"zeige({json.dumps(self._viewer_url)})")
+            self.viewer3d.page().runJavaScript(f"zeige({json.dumps(self._viewer_url)}, {json.dumps(self._viewer_lage)})")
 
     def _skalieren(self):
         if self.pixmap and not self.pixmap.isNull():
