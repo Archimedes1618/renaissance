@@ -519,8 +519,21 @@ def textur_schritt(models, scene, result, args, pipeline, config):
             "stuecke": [p.record for p in pieces]}
 
 
+def rocblas_ohne_atomics():
+    """Wie api\\worker.rocblas_ohne_atomics: Mit Atomics addiert rocBLAS Teilsummen je Lauf in anderer Reihenfolge,
+    gleicher Seed liefert dann ein anderes Mesh. FT_GROG_ATOMICS=1 laesst sie an (Vergleiche)."""
+    import ctypes
+
+    rb = ctypes.CDLL(os.path.join(os.environ["HIP_PATH"], "bin", "rocblas.dll"))
+    h, modus = ctypes.c_void_p(torch.cuda.current_blas_handle()), ctypes.c_int(-1)
+    st = rb.rocblas_set_atomics_mode(h, ctypes.c_int(0))   # 0 = rocblas_atomics_not_allowed
+    rb.rocblas_get_atomics_mode(h, ctypes.byref(modus))
+    if st != 0 or modus.value != 0:
+        raise RuntimeError(f"rocBLAS-Atomics lassen sich nicht abschalten (Status {st}, Modus {modus.value})")
+
+
 def einrichten(dtype):
-    """Einmal je Prozess: Speichergrenze, Sortier-Reparatur, Perceiver-Block, DINOv3-Alias, Autocast-Typ."""
+    """Einmal je Prozess: Speichergrenze, rocBLAS ohne Atomics, Sortier-Reparatur, Perceiver-Block, DINOv3-Alias, Autocast-Typ."""
     # Obergrenze fuer den Grafikspeicher: ohne sie ueberzieht PyTorch unter ZLUDA die Karte ohne Fehlermeldung, und
     # Windows lagert schlagartig in den Hauptspeicher aus (12.12.2026 zweimal, Rechner hing). Wie lauf_kern.py.
     if not getattr(torch.cuda, "_grog_grenze", False):
@@ -529,6 +542,9 @@ def einrichten(dtype):
         torch.cuda.set_per_process_memory_fraction(min(1.0, grenze * 2 ** 30 / gesamt), 0)
         torch.cuda._grog_grenze = True
         log(f"Grenze fuer reservierten Grafikspeicher: {grenze:.1f} GB von {gesamt / 2 ** 30:.1f} GB")
+    if os.environ.get("FT_GROG_ATOMICS", "0") != "1":
+        rocblas_ohne_atomics()
+        log("rocBLAS-Atomics aus (gleicher Seed, gleiches Mesh)")
     if os.environ.get("FT_GROG_SORT_REPARATUR", "1") == "1":
         import einzig   # torch.sort-Indizes unter ZLUDA fuer Schluessel <= 32 Bit falsch, siehe shim\einzig.py
         einzig.einbauen()
@@ -537,6 +553,10 @@ def einrichten(dtype):
         import perceiver_kern   # Norm und k/v-Projektion der Punkte stueckweise (W4A4-Session)
 
         perceiver_kern.block_einbauen()
+    import _attn   # waehlt den Flash-Kernel v7 fuer den ganzen Prozess. Frueher geschah das erst im SS-Flow: VGGT-Omegas
+    # Kamera-Kopf (head_dim 128, ueber die SDPA-Umleitung aus sitecustomize) rechnete im ersten Auftrag noch mit der
+    # Variante des Servers (v6), danach mit v7, und der erste Auftrag lieferte ein anderes Mesh (19.12.2026).
+    _attn._flash()
     torch.cuda.is_bf16_supported = lambda *a, **k: dtype == "bfloat16"   # VGGT-Omega waehlt danach
     # Grog3D ist fuer transformers 4.57 geschrieben (model.layer); in 5.x liegen die Schichten unter model.model.layer
     from transformers.models.dinov3_vit import modeling_dinov3_vit as _dino
@@ -667,13 +687,17 @@ def dienst(args):
             cumesh.ZEITEN.clear()
             abschnitte_setzen(a.textur)
             fortschritt("laden", "Models are loaded")
+            erg = None
             try:
                 erg = auftrag(models, pipeline, config, a, list(j["bilder"]))
             except torch.cuda.OutOfMemoryError:
                 if "tex" not in RESIDENT:
                     raise
+            if erg is None:
                 # too little room with everything resident: drop the texture models and decoders (they then load per
-                # texture job, about 28 s), keep the geometry models, and run the job once more
+                # texture job, about 28 s), keep the geometry models, and run the job once more. Outside the except
+                # block: inside it the traceback keeps the tensors of the failed run alive, and the second run failed
+                # too (19.12.2026, Meta's example room with 1.53 million points).
                 log("Speicher knapp: Textur-Modelle und Dekoder verlassen die Karte, Auftrag wird wiederholt")
                 RESIDENT.pop("dekoder", None)
                 tex = RESIDENT.pop("tex")
@@ -682,6 +706,7 @@ def dienst(args):
                 caches_leeren()
                 gc.collect()
                 torch.cuda.empty_cache()
+                log(f"vor der Wiederholung: {speicher()}")
                 ZEITEN.clear()
                 cumesh.ZEITEN.clear()
                 erg = auftrag(models, pipeline, config, a, list(j["bilder"]))

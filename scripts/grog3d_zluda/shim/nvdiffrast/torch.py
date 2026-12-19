@@ -2,7 +2,8 @@
 
 rast[..., 0:2] = baryzentrische (u, v) mit Punkt = u*p0 + v*p1 + (1-u-v)*p2, rast[..., 2] = z/w, rast[..., 3] =
 Dreiecks-ID + 1 (0 = leer). Pixelmitte (x+0.5, y+0.5); Zeile y waechst mit der Clip-y-Koordinate (Zeile 0 bei y = -1).
-Ueberlappungen (nur an Kanten) gewinnt ein beliebiges Dreieck; Tiefentest entfaellt (alle z = 0).
+Ueberlappungen (nur an Kanten): je Buendel gewinnt das Dreieck mit der hoechsten Nummer (gleiche Eingabe, gleiche
+Textur); Tiefentest entfaellt (alle z = 0).
 Rasterung je Dreieck ueber seine Bounding Box, nach Boxgroesse gebuendelt."""
 import torch
 
@@ -61,6 +62,10 @@ def rasterize(glctx, pos, tri, resolution, ranges=None, grad_db=True):
                 continue
             tri_i = i[m]
             pix = (gy[m, r, 0] * W + gx[m, 0, c])
+            # gemeinsame Kanten: doppelte Pixel vor dem Schreiben aufloesen, sonst gewinnt je Lauf ein anderes Dreieck
+            sieger = torch.zeros(H * W, dtype=torch.long, device=dev).scatter_reduce_(0, pix, tri_i + 1, "amax")
+            k = torch.nonzero(sieger[pix] == tri_i + 1).flatten()
+            m, r, c, tri_i, pix = m[k], r[k], c[k], tri_i[k], pix[k]
             zz = w0[m, r, c] * z[t[tri_i, 0]] + w1[m, r, c] * z[t[tri_i, 1]] + w2[m, r, c] * z[t[tri_i, 2]]
             flat[pix] = torch.stack([w0[m, r, c], w1[m, r, c], zz, (tri_i + 1).float()], -1)
     return rast, None
