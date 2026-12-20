@@ -126,6 +126,7 @@ def _loecher(self, max_hole_perimeter=3e-2):
 
 
 _mesh.Mesh.fill_holes = _loecher
+cumesh.CuMesh.AGGRESSIV = (4, 5, 6, 7)   # careful simplification first: no spikes at 50,000 faces
 flow_euler.tqdm = lambda it, **_: it
 if not hasattr(_ife.DINOv3ViTModel, "layer"):   # transformers 5.x keeps the layers one level deeper
     _ife.DINOv3ViTModel.layer = property(lambda self: self.model.layer)

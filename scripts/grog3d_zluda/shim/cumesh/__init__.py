@@ -312,13 +312,20 @@ class CuMesh:
             self.f = np.concatenate([self.f] + [x.astype(np.int64) for x in neue_f])
         _t("Loecher", t0)
 
+    # Aggressivitaet von fast-simplification, der Reihe nach bis das Ziel erreicht ist. 7 (dessen Voreinstellung, fuer
+    # Grog3D belassen) macht bei starker Reduktion Zacken: Truhe 9,2 Mio. -> 50 000 Flaechen, groesste Abweichung 0,0124
+    # gegen 0,0032 mit (4, 5, 6, 7), das TRELLIS.2 nutzt, bei gleicher Zeit (20.12.2026).
+    AGGRESSIV = (7,)
+
     def simplify(self, target, verbose=False, *a, **k):
         t0 = time.time()
-        if len(self.f) > target:
+        for agg in self.AGGRESSIV:
+            if len(self.f) <= target * (1.0 if agg == self.AGGRESSIV[0] else 1.02):
+                break
             import fast_simplification
 
             v, f = fast_simplification.simplify(self.v.astype(np.float32), self.f.astype(np.int32),
-                                                target_reduction=1.0 - float(target) / len(self.f))
+                                                target_reduction=1.0 - float(target) / len(self.f), agg=agg)
             self.v, self.f = np.asarray(v, np.float32), np.asarray(f, np.int64)
         _t("Vereinfachen", t0)
 

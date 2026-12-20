@@ -387,8 +387,9 @@ class CreateSeite(QtWidgets.QWidget):
         self.faces3d.setSingleStep(10000)
         self.faces3d.setGroupSeparatorShown(True)
         self.faces3d.setValue(500000)
-        self.faces3d.setToolTip("Target number of triangles of the finished mesh. Game assets often need far fewer "
-                                "(e.g. 20,000, about 3 MB); complex objects then show dents at edges and rivets.")
+        self.faces3d.setToolTip("Target number of triangles of the finished mesh. 50,000 keeps the shape well and is a "
+                                "good choice for games, 20,000 for small or distant objects; below 10,000 complex "
+                                "objects fall apart.")
         f.addRow("Faces", self.faces3d)
         self.texgr3d = QtWidgets.QComboBox()
         for wert in (1024, 2048, 4096):
